@@ -673,7 +673,7 @@ impl Default for DetachedConfig {
     fn default() -> Self {
         Self {
             heartbeat_secs: 2,
-            stale_secs: 10,
+            stale_secs: 20,
         }
     }
 }

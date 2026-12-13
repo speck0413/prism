@@ -24,9 +24,6 @@ const TICK: Duration = Duration::from_millis(50);
 const IDLE_TICK: Duration = Duration::from_secs(20);
 /// How often an idle holder looks whether its program was replaced by an update.
 const HANDOVER_TICK: Duration = Duration::from_secs(2);
-/// Set once this holder has handed its session to a newer program: it writes nothing more, so
-/// the new holder's files are not overwritten by this one's last breath.
-static HANDED_OVER: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
 fn which(name: &str) -> Option<PathBuf> {
@@ -180,6 +177,7 @@ fn write_env_file(path: &Path) -> std::io::Result<()> {
 pub fn start(model: Option<&str>) -> Result<String> {
     start_in(
         &workspace()?,
+        None,
         &StartOpts {
             model,
             ..StartOpts::default()
@@ -202,8 +200,27 @@ pub struct StartOpts<'a> {
     pub chat: Option<&'a str>,
 }
 
-/// [`start`] in a given workspace.
-pub fn start_in(ws: &Workspace, o: &StartOpts) -> Result<String> {
+pub const START_LIMIT: Duration = Duration::from_secs(30);
+
+pub trait Clock {
+    fn elapsed(&self) -> Duration;
+    fn pause(&self);
+}
+
+impl Clock for Instant {
+    fn elapsed(&self) -> Duration {
+        Instant::elapsed(self)
+    }
+    fn pause(&self) {
+        std::thread::sleep(TICK);
+    }
+}
+
+/// RPC includes its preflight in the deadline. The CLI also returns the id
+/// of a failed holder so its error event can be attached to.
+pub fn start_in(ws: &Workspace, rpc: Option<&dyn Clock>, o: &StartOpts) -> Result<String> {
+    let now = Instant::now();
+    let clock = rpc.unwrap_or(&now);
     // A saved chat opened without a model keeps the choice its last holder had.
     let pinned = match (o.model, o.chat) {
         (None, Some(c)) if c != "new" => chat_pin(ws, c),
@@ -218,18 +235,22 @@ pub fn start_in(ws: &Workspace, o: &StartOpts) -> Result<String> {
     // is written, so the next one to look finds it.
     let _claim = match o.chat.filter(|c| *c != "new") {
         Some(chat) => {
-            let Some(lock) =
-                detached::lock(&detached::chat_lock(ws, chat), Duration::from_secs(40))?
-            else {
-                bail!("this chat is being opened elsewhere; try again in a moment");
+            let path = detached::chat_lock(ws, chat);
+            let lock = loop {
+                anyhow::ensure!(clock.elapsed() < START_LIMIT, "opening chat timed out");
+                if let Some(lock) = detached::lock(&path, Duration::from_millis(1))? {
+                    break lock;
+                }
+                clock.pause();
             };
-            if let Some(id) = chat_holder(ws, chat)? {
+            if let Some(id) = chat_holder(ws, chat, clock)? {
                 return Ok(id);
             }
             Some(lock)
         }
         None => None,
     };
+    anyhow::ensure!(clock.elapsed() < START_LIMIT, "opening chat timed out");
     let (id, paths) = detached::create(ws)?;
     let mut args: Vec<OsString> = vec!["session".into(), "serve".into(), id.clone().into()];
     if let Some(m) = o.model {
@@ -254,46 +275,106 @@ pub fn start_in(ws: &Workspace, o: &StartOpts) -> Result<String> {
         &paths.log(),
         Some(&format!("prism-{id}")),
     )?;
-    let end = Instant::now() + Duration::from_secs(15);
-    while paths.read_state().is_none() {
-        if Instant::now() > end {
-            bail!(
-                "the session holder did not start; see {}",
-                paths.log().display()
-            );
-        }
-        std::thread::sleep(TICK);
-    }
+    wait_ready(ws, &paths, &id, clock, rpc.is_none())
+        .with_context(|| format!("starting {id}, see {}", paths.log().display()))?;
     Ok(id)
 }
 
-/// The live holder of the saved chat `chat`, if one runs it. One that was told to stop is waited
-/// for (it ends; a new one is started after it).
-fn chat_holder(ws: &Workspace, chat: &str) -> Result<Option<String>> {
+// Revalidate after the process probe. A pid change or an old Idle snapshot
+// is never proof the replacement is ready.
+fn wait_ready(ws: &Workspace, paths: &Paths, id: &str, clock: &dyn Clock, cli: bool) -> Result<()> {
     let cfg = detached::settings(ws);
-    let end = Instant::now() + Duration::from_secs(15);
+    let mut reason = anyhow::anyhow!("startup timed out");
+    while clock.elapsed() < START_LIMIT {
+        let check = || -> Result<Option<State>> {
+            let before = paths.load_state()?;
+            anyhow::ensure!(before.id == id, "wrong session id");
+            let alive = before.pid != 0 && prism_core::runstate::probe_pid(before.pid)?;
+            let _lock = paths.try_state()?.context("session state is busy")?;
+            let current = paths.load_state()?;
+            if !current.same_owner(&before) {
+                return Ok(None);
+            }
+            if current.status.is_over() {
+                return Ok(Some(current));
+            }
+            if current.status == Status::Starting
+                || current.is_stale(&cfg)
+                || !alive
+                || stop_requested(paths)?
+            {
+                return Ok(None);
+            }
+            Ok(Some(current))
+        };
+        match check() {
+            Ok(Some(s)) if s.status.is_over() => {
+                if cli {
+                    return Ok(());
+                }
+                bail!("holder {}", s.status.name());
+            }
+            Ok(Some(_)) if clock.elapsed() < START_LIMIT => return Ok(()),
+            Ok(_) => reason = anyhow::anyhow!("startup timed out"),
+            Err(e) => reason = e,
+        }
+        clock.pause();
+    }
+    Err(reason)
+}
+
+fn chat_holder(ws: &Workspace, chat: &str, clock: &dyn Clock) -> Result<Option<String>> {
     loop {
-        let live = detached::list(ws)
-            .into_iter()
-            .find(|s| s.chat == chat && !s.status.is_over() && !s.is_gone(&cfg));
-        let Some(s) = live else { return Ok(None) };
-        let stopping = stop_requested(&Paths::new(ws, &s.id)?)?;
-        if !stopping {
-            return Ok(Some(s.id));
+        anyhow::ensure!(clock.elapsed() < START_LIMIT, "opening chat timed out");
+        let Some(s) = detached::list(ws).into_iter().find(|s| {
+            s.chat == chat
+                && !s.status.is_over()
+                && if s.pid == 0 {
+                    !s.is_stale(&detached::settings(ws))
+                } else {
+                    prism_core::runstate::pid_alive(s.pid)
+                }
+        }) else {
+            return Ok(None);
+        };
+        let paths = Paths::new(ws, &s.id)?;
+        if stop_requested(&paths)? {
+            clock.pause();
+            continue;
         }
-        if Instant::now() > end {
-            bail!("this chat's earlier session is still stopping; try again in a moment");
-        }
-        std::thread::sleep(TICK);
+        wait_ready(ws, &paths, &s.id, clock, false)
+            .with_context(|| format!("opening {}, see {}", s.id, paths.log().display()))?;
+        return Ok(Some(s.id));
     }
 }
 
-fn persist(paths: &Paths, state: &Mutex<State>) {
-    if HANDED_OVER.load(Ordering::SeqCst) {
-        return;
+// Keep these descriptors for the whole time a driver or its worker can
+// run. In particular, expiry of a heartbeat cannot release a frozen process's
+// locks. Opening a chat and owning it use different locks.
+struct Owner {
+    _session: std::fs::File,
+    chat: Option<(String, std::fs::File)>,
+}
+
+impl Owner {
+    fn claim(paths: &Paths) -> Result<Self> {
+        let file = detached::lock(&paths.dir.join("owner.lock"), Duration::from_secs(16))?
+            .context("session already owned")?;
+        Ok(Self {
+            _session: file,
+            chat: None,
+        })
     }
-    if let Ok(s) = state.lock() {
-        let _ = paths.write_state(&s);
+
+    fn bind(&mut self, ws: &Workspace, chat: &str) -> Result<()> {
+        if self.chat.as_ref().is_some_and(|(id, _)| id == chat) {
+            return Ok(());
+        }
+        prism_core::workspace::check_name(chat)?;
+        let path = ws.runs_dir().join("owners").join(chat);
+        let file = detached::lock(&path, Duration::from_secs(2))?.context("chat already owned")?;
+        self.chat = Some((chat.to_owned(), file));
+        Ok(())
     }
 }
 
@@ -307,6 +388,7 @@ fn touch(state: &Mutex<State>, f: impl FnOnce(&mut State)) {
 /// Everything a holder's pieces share.
 #[derive(Clone)]
 struct Ctx {
+    owner: Arc<Mutex<Option<Owner>>>,
     paths: Paths,
     log: Arc<Mutex<EventLog>>,
     state: Arc<Mutex<State>>,
@@ -327,9 +409,89 @@ struct Gate {
 }
 
 impl Ctx {
+    fn publish(&self) -> Result<()> {
+        let owner = self.owner.lock().unwrap();
+        anyhow::ensure!(owner.is_some(), "holder retired");
+        let s = self.state.lock().unwrap();
+        let lock = self.paths.lock_state()?;
+        let current = self.paths.load_state()?;
+        anyhow::ensure!(
+            current.same_owner(&s) && !current.status.is_over(),
+            "holder replaced"
+        );
+        lock.write(&s)
+    }
+
+    fn persist(&self) {
+        if let Err(e) = self.publish() {
+            eprintln!("{e:#}");
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.owner.lock().unwrap().is_some()
+    }
+
+    fn heartbeat(&self) {
+        touch(&self.state, |s| s.heartbeat = detached::now());
+        self.persist();
+    }
+
+    // The gate is frozen and the worker is idle. No publication or event
+    // append can cross the point where the lifetime locks change hands.
+    fn retire(&self, joining: &Path, clock: &dyn Clock) -> Result<()> {
+        while clock.elapsed() < Duration::from_secs(15) {
+            if joining.try_exists()? {
+                break;
+            }
+            clock.pause();
+        }
+        anyhow::ensure!(
+            clock.elapsed() < Duration::from_secs(15),
+            "handover timed out"
+        );
+        let mut owner = self.owner.lock().unwrap();
+        let s = self.state.lock().unwrap();
+        let lock = self.paths.lock_state()?;
+        let mut next = self.paths.load_state()?;
+        anyhow::ensure!(
+            next.same_owner(&s) && next.status == Status::Starting,
+            "expired handover"
+        );
+        next.pid = 0;
+        next.heartbeat = detached::now();
+        lock.write(&next)?;
+        owner.take();
+        Ok(())
+    }
+
+    fn ready(&self) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let mut s = self.state.lock().unwrap();
+            if let Some(lock) = self.paths.try_state()? {
+                anyhow::ensure!(self.paths.load_state()?.same_owner(&s), "holder replaced");
+                s.status = Status::Idle;
+                s.updated = detached::now();
+                return lock.write(&s);
+            }
+            drop(s);
+            anyhow::ensure!(start.elapsed() < START_LIMIT, "session state is busy");
+            std::thread::sleep(TICK);
+        }
+    }
+
     /// Log an event for every viewer.
     fn emit(&self, event: &Event) -> u64 {
-        let seq = self.log.lock().unwrap().append(event).unwrap_or(0);
+        let owner = self.owner.lock().unwrap();
+        if owner.is_none() {
+            return 0;
+        }
+        let seq = self.log.lock().unwrap().append(event).unwrap_or_else(|e| {
+            eprintln!("{e:#}");
+            0
+        });
+        drop(owner);
         self.tell(event);
         seq
     }
@@ -372,7 +534,7 @@ impl Ctx {
 
     fn set_status(&self, status: Status) {
         touch(&self.state, |s| s.status = status);
-        persist(&self.paths, &self.state);
+        self.persist();
     }
 
     /// Copy a session's events to the log and the state until they end; then `on_end`.
@@ -392,14 +554,14 @@ impl Ctx {
                     Event::Init { session_id, .. } => s.session_id = session_id.clone(),
                     Event::Done(d) => {
                         s.session_id = d.session_id.clone();
-                        if !control.is_busy() {
+                        if s.status != Status::Starting && !control.is_busy() {
                             s.status = Status::Idle;
                         }
                     }
                     Event::Error { .. } if seq == 1 => s.status = Status::Error,
                     _ => {}
                 });
-                persist(&cx.paths, &cx.state);
+                cx.persist();
             }
             on_end();
         })
@@ -411,7 +573,7 @@ impl Ctx {
                 s.status = Status::Stopped;
             }
         });
-        persist(&self.paths, &self.state);
+        self.persist();
         self.ended.store(true, Ordering::SeqCst);
     }
 }
@@ -437,6 +599,7 @@ pub struct Serve {
     /// This holder takes over a session from another one (`inbox,control` byte offsets): same
     /// session files, no replay of what its viewers already saw.
     pub takeover: Option<(u64, u64)>,
+    pub generation: Option<u64>,
     /// A line the new holder says at once (what a recovery had to decide for the person).
     pub note: Option<String>,
 }
@@ -553,12 +716,48 @@ fn chat_pin(ws: &Workspace, chat: &str) -> Option<String> {
 pub fn serve(id: &str, mut o: Serve) -> Result<()> {
     let ws = workspace()?;
     let paths = Paths::existing(&ws, id)?;
-    let log = Arc::new(Mutex::new(EventLog::open(&paths)));
-    let mut initial = match (o.takeover, paths.read_state()) {
-        (Some(_), Some(s)) => s,
-        _ => State::new(id, o.model.as_deref().unwrap_or("")),
+    if let Some(generation) = o.generation {
+        // Tell the frozen worker we reached serve before it gives up its locks.
+        let prior = paths.load_state()?;
+        anyhow::ensure!(
+            o.takeover.is_some()
+                && prior.generation + 1 == generation
+                && prior.status == Status::Starting,
+            "expired handover"
+        );
+        std::fs::write(paths.dir.join(format!("joining-{generation}")), [])?;
+    }
+    let mut owner = Owner::claim(&paths)?;
+    if let Some(chat) = o.chat.as_deref().filter(|c| *c != "new") {
+        owner.bind(&ws, chat)?;
+    }
+    let lock = paths.lock_state()?;
+    let mut initial = if o.takeover.is_some() {
+        let prior = paths.load_state()?;
+        // An older binary did not reserve a generation before launching us.
+        if let Some(generation) = o.generation {
+            anyhow::ensure!(
+                prior.generation + 1 == generation
+                    && prior.pid == 0
+                    && prior.status == Status::Starting,
+                "expired handover"
+            );
+        } else {
+            anyhow::ensure!(
+                prior.generation == 0 && !prior.status.is_over(),
+                "expired handover"
+            );
+        }
+        prior
+    } else {
+        anyhow::ensure!(!paths.state().try_exists()?, "session already started");
+        State::new(id, o.model.as_deref().unwrap_or(""))
     };
+    initial.generation = o.generation.unwrap_or(1);
+    initial.status = Status::Starting;
     initial.pid = std::process::id();
+    initial.heartbeat = detached::now();
+    initial.updated = initial.heartbeat;
     initial.message_choices = o.routed || o.chat.is_some();
     if let Some(exe) = detached::running_exe() {
         initial.build = detached::binary_stamp(&exe);
@@ -580,49 +779,75 @@ pub fn serve(id: &str, mut o: Serve) -> Result<()> {
         initial.model = pin.clone();
         initial.pin = Some(pin);
     }
-    // The first state releases the opener's lock. Other devices must already be able
-    // to find this holder while it loads the saved chat.
+    // Other devices can find this holder while it loads the saved chat.
     if let Some(chat) = o.chat.as_deref().filter(|c| *c != "new") {
         initial.chat = chat.to_string();
     }
-    let state = Arc::new(Mutex::new(initial));
-    persist(&paths, &state);
+    lock.write(&initial)?;
+    drop(lock);
     let cx = Ctx {
+        owner: Arc::new(Mutex::new(Some(owner))),
         paths: paths.clone(),
-        log,
-        state: state.clone(),
+        log: Arc::new(Mutex::new(EventLog::open(&paths))),
+        state: Arc::new(Mutex::new(initial)),
         ended: Arc::new(AtomicBool::new(false)),
         root: ws.root.clone(),
         gate: Arc::new(Mutex::new(Gate::default())),
     };
-    let beat = detached::settings(&ws).heartbeat_secs;
+    // Independent of config loading, backend startup and the frozen poll loop.
+    std::thread::scope(|scope| {
+        let (done, stop) = mpsc::channel::<u64>();
+        let holder = &cx;
+        scope.spawn(move || {
+            let mut secs = 2;
+            loop {
+                match stop.recv_timeout(Duration::from_secs(secs)) {
+                    Ok(configured) => {
+                        secs = configured.clamp(1, 5);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if !holder.active() || !holder.paths.dir.exists() {
+                    break;
+                }
+                holder.heartbeat();
+            }
+        });
+        let _ = done.send(detached::settings(&ws).heartbeat_secs);
+        let result = run_holder(&cx, ws, o);
+        drop(done);
+        result
+    })
+}
+
+fn run_holder(cx: &Ctx, ws: Workspace, o: Serve) -> Result<()> {
     if o.routed || o.chat.is_some() {
         let start = context::expose_binary_on_path().and_then(|()| Setup::load(&ws).map(drop));
         return match start {
             Ok(_) => {
                 let start = o.takeover;
-                let (driver, worker) = Routed::new(cx.clone(), ws, o);
-                cx.set_status(Status::Idle);
-                hold(&cx, beat, driver, start)?;
+                let (driver, worker) = Routed::new(cx.clone(), ws, o)?;
+                cx.ready()?;
+                hold(cx, driver, start)?;
                 // A deleted workspace can also end the poll loop, without a backend EOF.
                 if cx.ended.load(Ordering::SeqCst) {
                     let _ = worker.join();
                 }
                 Ok(())
             }
-            Err(e) => fail(&cx, &e),
+            Err(e) => fail(cx, &e),
         };
     }
     match open_session(&ws, o.model.as_deref()) {
         Ok((control, events, model_name)) => {
-            touch(&state, |s| s.model = model_name);
-            persist(&paths, &state);
-            cx.set_status(Status::Idle);
+            touch(&cx.state, |s| s.model = model_name);
+            cx.ready()?;
             let end = cx.clone();
             cx.pump(control.clone(), events, |_| {}, move || end.session_ended());
             hold(
-                &cx,
-                beat,
+                cx,
                 Plain {
                     cx: cx.clone(),
                     control,
@@ -631,7 +856,7 @@ pub fn serve(id: &str, mut o: Serve) -> Result<()> {
                 None,
             )
         }
-        Err(e) => fail(&cx, &e),
+        Err(e) => fail(cx, &e),
     }
 }
 
@@ -665,17 +890,11 @@ fn open_session(
     Ok((control, events, name))
 }
 
-fn hold(
-    cx: &Ctx,
-    heartbeat_secs: u64,
-    mut driver: impl Driver,
-    start: Option<(u64, u64)>,
-) -> Result<()> {
+fn hold(cx: &Ctx, mut driver: impl Driver, start: Option<(u64, u64)>) -> Result<()> {
     let (mut inbox, mut ctl) = match start {
         Some((i, c)) => (Tail::at(i), Tail::at(c)),
         None => (Tail::new(), Tail::new()),
     };
-    let mut beat = Instant::now();
     let mut counted = Instant::now();
     while !cx.ended.load(Ordering::SeqCst) {
         {
@@ -718,13 +937,8 @@ fn hold(
             let viewers = cx.paths.count_viewers();
             if cx.state.lock().is_ok_and(|s| s.viewers != viewers) {
                 touch(&cx.state, |s| s.viewers = viewers);
-                persist(&cx.paths, &cx.state);
+                cx.persist();
             }
-        }
-        if beat.elapsed() >= Duration::from_secs(heartbeat_secs) {
-            beat = Instant::now();
-            touch(&cx.state, |s| s.heartbeat = detached::now());
-            persist(&cx.paths, &cx.state);
         }
         std::thread::sleep(TICK);
     }
@@ -740,6 +954,9 @@ struct Plain {
 
 impl Driver for Plain {
     fn line(&mut self, line: &str) {
+        if !self.cx.active() {
+            return;
+        }
         if self.stopping {
             return;
         }
@@ -844,7 +1061,7 @@ struct Routed {
 }
 
 impl Routed {
-    fn prepare(cx: Ctx, ws: Workspace, o: Serve) -> (Self, Worker, mpsc::Receiver<Work>) {
+    fn prepare(cx: Ctx, ws: Workspace, o: Serve) -> Result<(Self, Worker, mpsc::Receiver<Work>)> {
         let live = Arc::new(Mutex::new(Live {
             model_override: o.model.filter(|m| !m.is_empty() && m != "auto"),
             effort_override: o.effort,
@@ -887,7 +1104,7 @@ impl Routed {
             handover_failed: false,
         };
         if let Some(chat) = o.chat {
-            worker.open_chat(&chat, o.resume.as_deref(), o.takeover.is_some());
+            worker.open_chat(&chat, o.resume.as_deref(), o.takeover.is_some())?;
             if let Some(n) = o.note.as_deref().filter(|n| !n.is_empty()) {
                 worker.note(n);
             }
@@ -897,11 +1114,11 @@ impl Routed {
             worker.mode = modes::chat_mode(&worker.ws, &worker.mode_key);
             worker.mode_event();
         }
-        (Self { cx, live, work }, worker, rx)
+        Ok((Self { cx, live, work }, worker, rx))
     }
 
-    fn new(cx: Ctx, ws: Workspace, o: Serve) -> (Self, std::thread::JoinHandle<()>) {
-        let (driver, worker, rx) = Self::prepare(cx, ws, o);
+    fn new(cx: Ctx, ws: Workspace, o: Serve) -> Result<(Self, std::thread::JoinHandle<()>)> {
+        let (driver, worker, rx) = Self::prepare(cx, ws, o)?;
         let thread = std::thread::spawn(move || {
             let mut w = worker;
             let mut compacted = Instant::now();
@@ -929,12 +1146,15 @@ impl Routed {
                 w.run(item);
             }
         });
-        (driver, thread)
+        Ok((driver, thread))
     }
 }
 
 impl Driver for Routed {
     fn line(&mut self, line: &str) {
+        if !self.cx.active() {
+            return;
+        }
         let choice = detached::inbox_model(line);
         let text = detached::inbox_text(line);
         let opts = detached::inbox_opts(line);
@@ -1018,7 +1238,7 @@ fn set_model(l: &mut Live, cx: &Ctx, cmd: &str) {
             s.model = model.to_string();
             s.pin = Some(pin);
         });
-        persist(&cx.paths, &cx.state);
+        cx.persist();
     }
 }
 
@@ -1151,6 +1371,9 @@ fn tool_line(name: &str, input: &serde_json::Value) -> String {
 
 impl Worker {
     fn run(&mut self, item: Work) {
+        if !self.cx.active() {
+            return;
+        }
         match item {
             Work::Stop => {
                 let control = self.live.lock().unwrap().control.clone();
@@ -1254,7 +1477,7 @@ impl Worker {
                 l.effort_override.clone(),
             )
         };
-        let args = HandOver {
+        let mut args = HandOver {
             id: &state.id,
             chat: Some(chat.as_deref().unwrap_or("new")),
             offsets: (inbox, ctl),
@@ -1275,28 +1498,26 @@ impl Worker {
             }
         }
         let exe = PathBuf::from(&state.exe);
-        match spawn_detached(&exe, &args, &self.ws.root, &self.cx.paths.log(), None) {
+        let generation = state.generation + 1;
+        args.extend(["--generation".into(), generation.to_string().into()]);
+        let paths = &self.cx.paths;
+        let joining = paths.dir.join(format!("joining-{generation}"));
+        let transfer = || -> Result<()> {
+            touch(&self.cx.state, |s| s.status = Status::Starting);
+            self.cx.publish()?;
+            spawn_detached(&exe, &args, &self.ws.root, &paths.log(), None)?;
+            self.cx.retire(&joining, &Instant::now())
+        };
+        let result = transfer();
+        let _ = std::fs::remove_file(joining);
+        match result {
             Ok(()) => {
-                HANDED_OVER.store(true, Ordering::SeqCst);
-                // This holder ends once the new one has written its state, so the session never
-                // shows a holder that is gone while it is handed over.
-                let me = std::process::id();
-                let end = Instant::now() + Duration::from_secs(15);
-                let up = |p: &Paths| p.read_state().is_some_and(|n| n.pid != me);
-                while !up(&self.cx.paths) && Instant::now() < end {
-                    std::thread::sleep(TICK);
-                }
-                if !up(&self.cx.paths) {
-                    // The new holder did not come up: the session is stopped, so it opens again.
-                    let mut s = state;
-                    s.status = Status::Stopped;
-                    s.updated = detached::now();
-                    let _ = self.cx.paths.write_state(&s);
-                }
                 self.cx.ended.store(true, Ordering::SeqCst);
                 true
             }
-            Err(_) => {
+            Err(e) => {
+                eprintln!("{e:#}");
+                self.cx.set_status(Status::Idle);
                 self.handover_failed = true;
                 self.cx.gate.lock().unwrap().frozen = false;
                 false
@@ -1307,7 +1528,7 @@ impl Worker {
     /// Open the chat (`new`, or a saved chat's id): its topics, the conversation so far of its
     /// topic (as events, so every viewer sees it), and the topic selector. `resume`: the session
     /// a new chat's record starts from; `quiet`: its viewers have the conversation already.
-    fn open_chat(&mut self, chat: &str, resume: Option<&str>, quiet: bool) {
+    fn open_chat(&mut self, chat: &str, resume: Option<&str>, quiet: bool) -> Result<()> {
         let mut c = Chat {
             reloadable: prism_core::reload::Reloadable::load(&self.ws).ok(),
             ..Chat::default()
@@ -1345,8 +1566,15 @@ impl Worker {
         }
         if let Some(t) = &c.topics {
             let (id, session) = (t.index.chat.clone(), t.index.current().session.clone());
+            self.cx
+                .owner
+                .lock()
+                .unwrap()
+                .as_mut()
+                .context("holder retired")?
+                .bind(&self.ws, &id)?;
             touch(&self.cx.state, |s| s.chat = id);
-            persist(&self.cx.paths, &self.cx.state);
+            self.cx.persist();
             let backend = t.index.current().backend.clone();
             let fork = t.index.current().fork_from.clone();
             {
@@ -1378,6 +1606,7 @@ impl Worker {
         self.chat = Some(c);
         self.topics_event();
         self.mode_event();
+        Ok(())
     }
 
     /// The chat's mode, for every viewer.
@@ -1707,7 +1936,10 @@ impl Worker {
         if !t.reload() {
             c.topics = None;
             self.switch(None);
-            self.open_chat("new", None, false);
+            if let Err(e) = self.open_chat("new", None, false) {
+                self.say_error(&format!("{e:#}"));
+                self.cx.session_ended();
+            }
             return;
         }
         let now_on = t.index.current().session.clone();
@@ -1793,7 +2025,7 @@ impl Worker {
             "model" if arg == "auto" => {
                 self.live.lock().unwrap().model_override = None;
                 touch(&self.cx.state, |s| s.pin = Some(String::new()));
-                persist(&self.cx.paths, &self.cx.state);
+                self.cx.persist();
                 self.note("Back to Auto: Prism picks the model.");
             }
             "remember" => match prism_core::settings::add(&self.ws, "memory", arg) {
@@ -2614,7 +2846,7 @@ impl Worker {
             s.model = f.to.setting.clone();
             s.pin = Some(f.to.setting.clone());
         });
-        persist(&self.cx.paths, &self.cx.state);
+        self.cx.persist();
         self.cx.set_status(Status::Working);
         self.turn(&f.text, f.kind);
     }
@@ -3535,13 +3767,13 @@ pub fn stop_requested(paths: &Paths) -> std::io::Result<bool> {
 pub fn stop_in(ws: &Workspace, id: &str) -> Result<String> {
     let paths = Paths::existing(ws, id)?;
     let lock = paths.lock_state()?;
-    let Some(mut st) = paths.read_state() else {
-        bail!("session {id} has no state.json");
-    };
+    let mut st = paths.load_state()?;
     if st.status.is_over() {
         return Ok(format!("session {id} is already {}", st.status.name()));
     }
-    if st.is_stale(&detached::settings(ws)) {
+    if st.is_stale(&detached::settings(ws))
+        && (st.pid == 0 || !prism_core::runstate::probe_pid(st.pid)?)
+    {
         st.status = Status::Stopped;
         st.updated = detached::now();
         lock.write(&st)?;
@@ -3719,6 +3951,80 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    #[test]
+    fn a_twelve_second_handover_does_not_expire() {
+        let mut s = State::new("s1", "");
+        s.heartbeat -= 12;
+        let mut cfg = prism_core::config::DetachedConfig::default();
+        cfg.stale_secs = 1;
+        assert!(!s.is_stale(&cfg));
+    }
+
+    #[test]
+    fn a_retired_holder_cannot_publish_or_deliver() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, _, rx) = paused_chat(dir.path());
+        let paths = &a.cx.paths.clone();
+        let mut b = paths.read_state().unwrap();
+        let joining = paths.dir.join("joining-1");
+        let clock = TestClock(Default::default(), |second| {
+            if second % 2 == 0 {
+                a.cx.heartbeat();
+            }
+            assert_eq!(paths.load_state().unwrap().status, Status::Starting);
+            if second == 12 {
+                let path = dir.path().join(".prism/runs/owners").join(&b.chat);
+                assert!(detached::lock(&path, Duration::ZERO).unwrap().is_none());
+                std::fs::write(&joining, []).unwrap();
+            }
+        });
+        a.cx.retire(&joining, &clock).unwrap();
+        assert_eq!(clock.elapsed().as_secs(), 12);
+        let mut replacement = Owner::claim(paths).unwrap();
+        replacement
+            .bind(&Workspace::at(dir.path()), &b.chat)
+            .unwrap();
+        b.generation += 1;
+        b.status = Status::Idle;
+        paths.write_state(&b).unwrap();
+        let before = std::fs::read(paths.events()).unwrap_or_default();
+        a.cx.heartbeat();
+        a.cx.emit(&Event::Text {
+            text: "late".into(),
+        });
+        a.line("late");
+        assert_eq!(paths.read_state().unwrap(), b);
+        assert_eq!(std::fs::read(paths.events()).unwrap_or_default(), before);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reuse_waits_for_a_ready_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path());
+        let (id, paths) = detached::create(&ws).unwrap();
+        let mut s = State::new(&id, "");
+        s.chat = "saved".into();
+        paths.write_state(&s).unwrap();
+        let clock = TestClock(Default::default(), |second| {
+            if second == 3 {
+                let mut ready = s.clone();
+                ready.status = Status::Idle;
+                paths.write_state(&ready).unwrap();
+            }
+        });
+        assert_eq!(chat_holder(&ws, "saved", &clock).unwrap(), Some(id.clone()));
+        assert_eq!(clock.elapsed().as_secs(), 3);
+
+        // Preflight and spawning have already spent 28 seconds. A locked
+        // state cannot buy another budget or report the prior Idle as ready.
+        let _lock = paths.lock_state().unwrap();
+        let clock = TestClock(28.into(), |_| {});
+        let err = wait_ready(&ws, &paths, &id, &clock, false).unwrap_err();
+        assert!(err.to_string().contains("busy"));
+        assert_eq!(clock.elapsed(), START_LIMIT);
+    }
+
     struct Nothing;
     impl Driver for Nothing {
         fn line(&mut self, _: &str) {}
@@ -3730,6 +4036,7 @@ mod tests {
         let ws = Workspace::at(root);
         let (id, paths) = detached::create(&ws).unwrap();
         let cx = Ctx {
+            owner: Arc::new(Mutex::new(Some(Owner::claim(&paths).unwrap()))),
             paths: paths.clone(),
             log: Arc::new(Mutex::new(EventLog::open(&paths))),
             state: Arc::new(Mutex::new(State::new(&id, ""))),
@@ -3737,6 +4044,7 @@ mod tests {
             root: root.to_owned(),
             gate: Arc::new(Mutex::new(Gate::default())),
         };
+        paths.write_state(&cx.state.lock().unwrap()).unwrap();
         Routed::prepare(
             cx,
             ws,
@@ -3745,6 +4053,7 @@ mod tests {
                 ..Serve::default()
             },
         )
+        .unwrap()
     }
 
     #[test]
@@ -3848,6 +4157,7 @@ mod tests {
         std::fs::create_dir_all(&live).unwrap();
         let paths = Paths { dir: live };
         let cx = Ctx {
+            owner: Arc::new(Mutex::new(Some(Owner::claim(&paths).unwrap()))),
             paths: paths.clone(),
             log: Arc::new(Mutex::new(EventLog::open(&paths))),
             state: Arc::new(Mutex::new(State::new("x", ""))),
@@ -3861,7 +4171,7 @@ mod tests {
             std::fs::remove_dir_all(gone).unwrap();
         });
         let start = Instant::now();
-        hold(&cx, 3600, Nothing, None).unwrap();
+        hold(&cx, Nothing, None).unwrap();
         t.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
     }
@@ -3986,7 +4296,7 @@ mod tests {
     fn a_saved_chat_lists_the_model_its_latest_holder_kept() {
         let dir = tempfile::tempdir().unwrap();
         let ws = Workspace::at(dir.path());
-        let mut put = |chat: &str, pin: Option<&str>, updated: u64| {
+        let put = |chat: &str, pin: Option<&str>, updated: u64| {
             let (id, paths) = detached::create(&ws).unwrap();
             let mut s = State::new(&id, "qwen4-35b-a3b");
             s.chat = chat.into();
@@ -4147,7 +4457,16 @@ pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
             let mut s = s;
             s.status = Status::Stopped;
             s.updated = detached::now();
-            let _ = paths.write_state(&s);
+            if let Ok(lock) = paths.lock_state() {
+                if paths
+                    .read_state()
+                    .is_some_and(|current| current.same_owner(&s))
+                {
+                    if let Err(e) = lock.write(&s) {
+                        eprintln!("{e:#}");
+                    }
+                }
+            }
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -4193,4 +4512,18 @@ fn unread_from(paths: &Paths) -> u64 {
         }
     }
     at
+}
+
+#[cfg(test)]
+pub struct TestClock<F>(pub std::cell::Cell<u64>, pub F);
+
+#[cfg(test)]
+impl<F: Fn(u64)> Clock for TestClock<F> {
+    fn elapsed(&self) -> Duration {
+        Duration::from_secs(self.0.get())
+    }
+    fn pause(&self) {
+        self.0.set(self.0.get() + 1);
+        (self.1)(self.0.get());
+    }
 }

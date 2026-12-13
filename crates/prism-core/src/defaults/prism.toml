@@ -126,7 +126,7 @@ search = "chat"                  # chat: the agent searches this chat's topics (
 
 [detached]                       # background sessions (`prism session`)
 heartbeat_secs = 2               # a session refreshes its heartbeat this often
-stale_secs = 10                  # a session whose heartbeat is older than this is stale
+stale_secs = 20                  # a session whose heartbeat is older than this is stale
 
 [temp]                           # temp files of calls and gates: one folder per call, removed when it ends
 dir = ""                         # where they go; empty = .prism/tmp in the workspace (never the system temp)

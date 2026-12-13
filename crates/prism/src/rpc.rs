@@ -534,6 +534,7 @@ fn chat_param<'a>(c: &'a Call, ws: &Workspace) -> Result<Option<&'a str>, RpcErr
 }
 
 fn session_start(c: &Call) -> Res {
+    let clock = Instant::now();
     let ws = c.ws()?;
     let model = c.opt_str("model")?;
     let effort = effort_param(c)?;
@@ -541,6 +542,7 @@ fn session_start(c: &Call) -> Res {
     check_claude(c, &ws)?;
     let id = sessions::start_in(
         &ws,
+        Some(&clock),
         &sessions::StartOpts {
             model,
             effort,
@@ -1074,7 +1076,7 @@ fn inspect<'a>(
     if s.status.is_over() {
         return Ok(Holder::Terminal);
     }
-    if s.pid != before.pid {
+    if !s.same_owner(&before) {
         return Ok(Holder::Starting);
     }
     if dead {

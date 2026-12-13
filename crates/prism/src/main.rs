@@ -423,6 +423,8 @@ enum SessionCommand {
         /// Take the session over from another holder: inbox and control byte offsets, `a,b`
         #[arg(long)]
         takeover: Option<String>,
+        #[arg(long)]
+        generation: Option<u64>,
         /// A line to say at once (what a recovery decided for the person)
         #[arg(long)]
         note: Option<String>,
@@ -764,6 +766,7 @@ fn main() -> Result<()> {
                 chat,
                 resume_sid,
                 takeover,
+                generation,
                 note,
             } => sessions::serve(
                 &id,
@@ -773,6 +776,7 @@ fn main() -> Result<()> {
                     routed,
                     chat,
                     resume: resume_sid,
+                    generation,
                     takeover: takeover.and_then(|t| {
                         let (a, b) = t.split_once(',')?;
                         Some((a.parse().ok()?, b.parse().ok()?))

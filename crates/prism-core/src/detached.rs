@@ -53,6 +53,9 @@ impl Status {
 pub struct State {
     pub id: String,
     pub pid: u32,
+    /// Increases on handover. Zero identifies the original file protocol.
+    #[serde(default)]
+    pub generation: u64,
     pub session_id: String,
     pub status: Status,
     pub model: String,
@@ -88,6 +91,7 @@ impl State {
         Self {
             id: id.to_string(),
             pid: std::process::id(),
+            generation: 0,
             session_id: String::new(),
             status: Status::Starting,
             model: model.to_string(),
@@ -102,9 +106,13 @@ impl State {
             message_choices: false,
         }
     }
-    /// No heartbeat for more than `[detached] stale_secs`.
+    pub fn same_owner(&self, other: &Self) -> bool {
+        self.id == other.id && self.generation == other.generation && self.pid == other.pid
+    }
+
+    /// Even an older workspace must allow the full handover window.
     pub fn is_stale(&self, cfg: &crate::config::DetachedConfig) -> bool {
-        !self.status.is_over() && now().saturating_sub(self.heartbeat) > cfg.stale_secs
+        !self.status.is_over() && now().saturating_sub(self.heartbeat) > cfg.stale_secs.max(20)
     }
     /// Not over, yet no holder runs it: its process is gone (a recorded pid that is no longer a
     /// running process), or its heartbeat ran out (a pid that was reused, or a holder that hangs).
