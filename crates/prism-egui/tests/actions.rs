@@ -269,7 +269,14 @@ fn branch_from_here_opens_a_new_chat_with_the_conversation_up_to_that_message() 
 fn the_handoff_is_suggested_past_sixty_percent_and_its_note_can_be_changed_and_used() {
     let env = Env::new();
     let mut h = open_main(&env);
-    // 2000 + 130000 of a 200k window: 66%.
+    // 2000 + 130000 of a 200k window: 66%. Let this turn reach the handoff threshold.
+    let cfg = env.ws_root().join(".prism/prism.toml");
+    let settings = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        settings.replace("max_prompt_tokens = 100000", "max_prompt_tokens = 150000"),
+    )
+    .unwrap();
     std::fs::write(env.path("t/tokens"), "130000").unwrap();
     for n in 1..6 {
         std::fs::write(

@@ -62,8 +62,9 @@ esac
 n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/starts"
 printf '%s\0' "$@" > "$D/argv.live.$n"
 sid="live-$n"; inited=0; turns=0
-content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
+content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/'; }
 while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$D/live-input"
   text=$(content "$line")
   echo "recv:$text" >> "$D/order.log"
   if [ $inited = 0 ]; then
