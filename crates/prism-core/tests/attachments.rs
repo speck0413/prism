@@ -228,3 +228,19 @@ fn older_uploads_without_sidecars_do_not_claim_to_be_readable() {
     let m = modes::with_attachments(Some(&ws), &[path.into()], "summarise");
     assert!(for_backend(&ws, &m, false).contains("cannot read"));
 }
+
+#[test]
+fn source_opens_as_text_and_upload_links_cannot_expose_chat_files() {
+    use prism_core::viewer::content_type;
+    let (_t, ws) = workspace();
+    let (p, _) = send(&ws, "main.rs", b"fn main(){}");
+    assert_eq!(content_type(&p), "text/plain; charset=utf-8");
+    #[cfg(unix)]
+    {
+        let secret = ws.dir().join("chats/chat1/index.json");
+        std::fs::write(&secret, "private").unwrap();
+        let link = format!("{p}.txt");
+        std::os::unix::fs::symlink(secret, ws.root.join(&link)).unwrap();
+        assert!(prism_core::viewer::confined(&ws.root, &link).is_none());
+    }
+}

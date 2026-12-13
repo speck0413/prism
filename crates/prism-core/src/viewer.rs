@@ -75,7 +75,11 @@ pub fn confined(root: &Path, rel: &str) -> Option<PathBuf> {
         return None;
     }
     let root = root.canonicalize().ok()?;
-    let abs = root.join(rel).canonicalize().ok()?;
+    let requested = root.join(rel);
+    let abs = requested.canonicalize().ok()?;
+    if (uploads || abs.starts_with(root.join(".prism"))) && abs != requested {
+        return None;
+    }
     (abs.starts_with(&root) && abs.is_file()).then_some(abs)
 }
 
@@ -114,6 +118,11 @@ pub fn content_type(name: &str) -> &'static str {
         "webm" => "video/webm",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
+        _ if crate::attachments::stored(name)
+            && !matches!(ext.as_str(), "docx" | "pptx" | "xlsx") =>
+        {
+            "text/plain; charset=utf-8"
+        }
         _ => "application/octet-stream",
     }
 }

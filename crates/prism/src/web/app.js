@@ -43,6 +43,9 @@ const ICONS = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   files: '<path d="M4 6h6l2 2h8v11H4z"/>',
   file: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>',
+  table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M3 14h18M10 9v11"/>',
+  slides: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4M8 21h8M7 12l3-3 3 3 4-5"/>',
+  document: '<path d="M6 3h12v18H6zM9 8h6M9 12h6M9 16h4"/>',
   image: '<rect x="4" y="5" width="16" height="14" rx="1.5"/><circle cx="9" cy="10" r="1.5"/><path d="M4 17l5-4 4 3 3-2 4 3"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7a2 2 0 002 2h3"/>',
   back: '<path d="M15 5l-7 7 7 7"/>',
@@ -833,7 +836,13 @@ function answer(text, partial) {
 // A sent file in a message: a picture as its thumbnail, anything else as a chip with its name.
 const PICTURE = /\.(png|jpe?g|gif|webp)$/i;
 // A file's icon (a picture or a page; the folder icon is for folders and the Files tab).
-const fileIcon = (name) => (PICTURE.test(name) || /\.(svg|bmp|avif|heic)$/i.test(name) ? 'image' : 'file');
+function fileIcon(name) {
+  if (PICTURE.test(name) || /\.(svg|bmp|avif|heic)$/i.test(name)) return 'image';
+  if (/\.(xlsx|csv)$/i.test(name)) return 'table';
+  if (/\.pptx$/i.test(name)) return 'slides';
+  if (/\.docx$/i.test(name)) return 'document';
+  return 'file';
+}
 function sentFile(path) {
   const name = path.split('/').pop();
   const pic = PICTURE.test(path);

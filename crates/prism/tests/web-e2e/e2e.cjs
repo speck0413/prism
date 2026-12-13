@@ -263,7 +263,9 @@ let page;
     let releaseUpload;
     const paused = new Promise((resolve) => { releaseUpload = resolve; });
     await page.route('**/api/upload?*', async (route) => {
-      uploads.push(new URL(route.request().url()).searchParams.get('name'));
+      const params = new URL(route.request().url()).searchParams;
+      if (params.has('discard')) return route.continue();
+      uploads.push(params.get('name'));
       await paused;
       await route.continue();
     });
