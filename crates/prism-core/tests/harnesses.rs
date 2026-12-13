@@ -13,7 +13,7 @@ fn installed_lists_cache_refresh_and_route_without_entries() {
         anthropic other 1M 8K yes yes\n\
         cloud us.anthropic.claude-haiku 1M 8K yes yes";
     let codex = r#"{"models":[
-        {"slug":"astra","display_name":"Astra","supported_reasoning_levels":["low",{"effort":"ultra"}],"visibility":"list"},
+        {"slug":"nimbus","display_name":"Nimbus","supported_reasoning_levels":["low",{"effort":"ultra"}],"visibility":"list"},
         {"slug":"old","visibility":"hide"},
         {"slug":"swift","provider":"anthropic"},
         {"slug":"claude-opus"}
@@ -41,7 +41,7 @@ fn installed_lists_cache_refresh_and_route_without_entries() {
             let m = choices
                 .models
                 .iter()
-                .find(|m| m.value == "codex:astra")
+                .find(|m| m.value == "codex:nimbus")
                 .unwrap();
             assert_eq!(m.harness, h);
             assert_eq!(m.efforts, ["low", "ultra"]);
@@ -62,7 +62,7 @@ fn installed_lists_cache_refresh_and_route_without_entries() {
             }
             "codex" => {
                 assert_eq!(rows.len(), 1);
-                assert_eq!(first.name, "Astra");
+                assert_eq!(first.name, "Nimbus");
                 assert_eq!(first.efforts, ["low", "ultra"]);
             }
             _ => assert_eq!(rows.len(), 2),
