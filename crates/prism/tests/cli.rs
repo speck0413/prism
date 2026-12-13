@@ -5359,3 +5359,21 @@ fn size_limit_in_line_chat_waits_for_a_choice() {
     chat.wait_for("echo fresh");
     chat.finish();
 }
+
+#[test]
+fn size_limit_continues_a_pi_chat_with_the_original_request() {
+    let env = Env::live();
+    pi_model(&env);
+    let pi = env.path("fake-pi").display().to_string();
+    for n in 1..=2 {
+        std::fs::write(env.path(&format!("t/pipre.{n}")),r#"{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":100001}}}
+"#).unwrap();
+    }
+    let mut chat = env.chat_with(&["--model", "qwen4"], &[("PRISM_PI_BIN", &pi)]);
+    chat.send("change the page title");
+    chat.wait_for("Needs you");
+    chat.send("continue");
+    chat.wait_for("SIGNAL: done ok");
+    chat.finish();
+    assert!(env.read("t/pi-stdin.2").contains("change the page title"));
+}

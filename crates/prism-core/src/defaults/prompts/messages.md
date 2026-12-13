@@ -12,6 +12,7 @@ run_busy: A run or plan build is already working in this project. Wait for it to
 budget_spent: The run has spent ${{spent}} of its ${{limit}} run budget ([budget] run_usd in prism.toml). Raise the limit and run again, or take over.
 guard_continue: Continue
 guard_resume: Continue.
+guard_request: Check what is already done before continuing this interrupted request. {{request}}
 guard_keys: C Continue   S Stop here
 guard_stop_key: S Stop here
 guard_line: Needs you — {{reason}} Type continue to go on or stop to stop here.

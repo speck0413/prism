@@ -1151,6 +1151,18 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
             if !resume {
                 chat.limits = Default::default();
             }
+            let backend = chat.rl.setup.backend(Some(&chat.backend))?;
+            if !backend.capabilities().resume {
+                // A stateless backend needs the request again to know what to finish.
+                chat.succeeded.store(false, Ordering::SeqCst);
+                if resume {
+                    forced.push(prism_core::templates::message(
+                        Some(&ws),
+                        "guard_request",
+                        &[("request", &chat.last_prompt)],
+                    ));
+                }
+            }
             chat.restart()?;
             if resume {
                 let text = prism_core::templates::message(Some(&ws), "guard_resume", &[]);
