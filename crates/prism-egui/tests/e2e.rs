@@ -184,6 +184,64 @@ fn runs_lists_dispatches_and_totals() {
 }
 
 #[test]
+fn an_open_runs_page_updates_when_the_answer_lands_after_its_charge() {
+    use prism_core::detached::{self, EventLog, State, Status};
+    use prism_core::stream::{Done, Event, Usage};
+
+    let env = Env::new();
+    env.init_workspace();
+    let ws = env.ws();
+    let (id, paths) = detached::create(&ws).unwrap();
+    let mut state = State::new(&id, "m");
+    state.status = Status::Stopped;
+    paths.write_state(&state).unwrap();
+    let mut log = EventLog::open(&paths);
+    let turn = Event::Turn {
+        topic: "t1".into(),
+        n: 0,
+        cid: None,
+    };
+    let answer = |session: &str, failed| {
+        Event::Done(Done {
+            session_id: session.into(),
+            is_error: failed,
+            duration_ms: 1500,
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 50,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    };
+    log.append(&turn).unwrap();
+    log.append(&answer("s-a", true)).unwrap();
+    log.append(&Event::Rewound {
+        topic: "t1".into(),
+        n: 0,
+    })
+    .unwrap();
+    log.append(&turn).unwrap();
+    let first = dispatch_line("a", 0.1, None).replace(r#""is_error":false"#, r#""is_error":true"#);
+    let second = dispatch_line("b", 0.2, None);
+    std::fs::write(ws.dispatches_path(), first + &second).unwrap();
+    let mut h = open_prepared(&env);
+    click(&mut h, "Runs");
+    wait_until(&mut h, "both calls", |h| {
+        has(h, "Total $0.30 · 2 calls · 1 failed")
+    });
+
+    // The engine records the charge first. Only the holder can say it
+    // answered the earlier question, and it can be in another process.
+    log.append(&answer("s-b", false)).unwrap();
+    assert_eq!(prism_core::stats::history(&ws, None).unwrap().failed(), 0);
+    wait_until(&mut h, "the answer resolved the earlier try", |h| {
+        has(h, "Total $0.30 · 2 calls")
+            && h.query_by_label_contains("1 earlier try failed").is_some()
+    });
+}
+
+#[test]
 fn a_chat_answer_on_runs_names_its_topic() {
     // Found by the demo video: chat answers showed "–" in the Task column.
     let env = Env::new();

@@ -931,7 +931,12 @@ impl App {
 
     fn on_ws_event(&mut self, e: WsEvent) {
         match &e {
-            WsEvent::DispatchRecorded { .. } => {
+            // The holder can publish the answer after the charge was shown.
+            WsEvent::DispatchRecorded { .. }
+            | WsEvent::SessionEvent {
+                event: prism_core::stream::Event::Done(_),
+                ..
+            } => {
                 self.runs.dirty = true;
                 self.dash.dirty = true;
             }

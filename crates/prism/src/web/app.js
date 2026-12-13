@@ -2788,12 +2788,14 @@ async function loadRuns() {
   if (runs.state && runs.state.running && !runs.busy) runs.timer = setTimeout(loadRuns, 3000);
   if (app.tab === 'runs') renderRuns();
 }
-// A live stream of what the project records; each new call refreshes the list.
+// The holder can publish the answer after its charge has reached the list.
 function watchRuns(path) {
   if (watched.has(path)) return;
   watched.add(path);
   rpc.call('ws.watch', { path }, (method, p) => {
-    if (method !== 'ws.event' || !p.event || p.event.type !== 'dispatch_recorded' || path !== runs.path) return;
+    if (method !== 'ws.event' || !p.event || path !== runs.path) return;
+    const done = p.event.type === 'session_event' && p.event.event?.type === 'done';
+    if (p.event.type !== 'dispatch_recorded' && !done) return;
     clearTimeout(runs.reload);
     runs.reload = setTimeout(loadRuns, 250);
   }).catch(() => watched.delete(path));

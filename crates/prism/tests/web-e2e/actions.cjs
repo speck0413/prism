@@ -67,10 +67,28 @@ async function earlierTries(browser, url) {
   await log.locator('.app-msg.assistant').filter({ hasText: 'flowers' }).waitFor();
   await ready();
   await fail('still waiting');
+  // The charge can arrive before the holder's result. Keep the second
+  // retry unlinked until we deliver that notification to the open page.
+  await page.evaluate(() => {
+    const call = rpc.call.bind(rpc);
+    rpc.call = async (method, params, notify, ms) => {
+      if (method === 'ws.watch') {
+        window.releaseAnswer = () => {
+          rpc.call = call;
+          notify('ws.event', { event: { type: 'session_event', event: { type: 'done' } } });
+        };
+      }
+      const data = await call(method, params, notify, ms);
+      if (method === 'runs' && data.earlier) delete data.earlier[3];
+      return data;
+    };
+  });
   await box.blur();
   await page.locator('.ui-bottombar').getByRole('button', { name: 'Runs' }).click();
   const list = page.locator('.app-runs');
-  await list.getByText(/5 calls/).waitFor();
+  await list.getByText(/5 calls · 2 failed/).waitFor();
+  await page.evaluate(() => window.releaseAnswer());
+  await list.getByText(/5 calls · 1 failed/).waitFor();
   check((await list.locator('.app-total').innerText()).includes('5 calls · 1 failed'), 'all calls count but only one still failed');
   check(await list.locator('.app-run[data-status=error][open]').count() === 1, 'only the unanswered message is red and open');
   const answers = list.locator('.app-run[data-status=ok]').filter({ hasText: '1 earlier try failed' });
