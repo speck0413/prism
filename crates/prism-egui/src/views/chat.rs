@@ -3226,7 +3226,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::desktop(dir.path());
         app.chat.conn = Conn::Starting;
-        app.local_files("first", vec![files::Draft::restored("x.png".into(), 5)]);
+        app.local_files(
+            "first",
+            vec![files::Draft::restored("x.png".into(), 5, None)],
+        );
         app.local_line("second");
         app.chat.input = "draft".into();
         app.on_holder(0, holder::Update::Failure("failed to start".into()));

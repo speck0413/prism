@@ -1442,7 +1442,7 @@ function resetChat(path, want) {
       modeWant: chat.modeWant, drafts: chat.drafts,
     });
   }
-  for (const a of chat.attach) dropPreview(a);
+  for (const a of chat.attach) { if (chat.restored) dropPreview(a); else discardUpload(a); }
   chat.gen++;
   cancelAnimationFrame(chat.frame);
   Object.assign(chat, {
@@ -1625,6 +1625,11 @@ const MAX_UPLOAD = 20 * 1024 * 1024;
 // A picture's preview holds the photo in memory until it is let go: when its chip leaves the
 // message box unsent, and once the sent message's picture is drawn (it stays on screen).
 function dropPreview(a) { if (a.url) { URL.revokeObjectURL(a.url); a.url = null; } }
+function discardUpload(a) {
+  dropPreview(a);
+  a.removed = true;
+  if (a.path) fetch(`/api/upload?path=${encodeURIComponent(a.project)}&discard=${encodeURIComponent(a.path)}`, { method: 'POST' }).catch(() => {});
+}
 function attachChip(a, remove) {
   const image = a.file && a.file.type.startsWith('image/');
   if (image && !a.url) a.url = URL.createObjectURL(a.file);
@@ -1687,7 +1692,7 @@ function attachDraw() {
     ...(pickedEl ? [h('span', { class: 'app-chip', id: 'picked-chip', title: pickedEl },
       h('span', { class: 'app-chipname' }, `Pointing at ${pickedEl}`),
       h('button', { class: 'ui-btn ui-btn-quiet app-ref-x', type: 'button', 'aria-label': 'Stop pointing', onclick: () => { pickedEl = ''; attachDraw(); } }, '×'))] : []),
-    ...chat.attach.map((a) => attachChip(a, () => { dropPreview(a); chat.attach = chat.attach.filter((x) => x !== a); attachDraw(); })));
+    ...chat.attach.map((a) => attachChip(a, () => { discardUpload(a); chat.attach = chat.attach.filter((x) => x !== a); attachDraw(); })));
   const box = $('#message');
   updateSend();
 }
@@ -1699,7 +1704,7 @@ async function attachFiles(list) {
     const name = file.name || (file.type.startsWith('image/') ? `image.${(file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}` : 'file');
     if (file.size > MAX_UPLOAD) { toast(`${name} is over 20 MB.`); continue; }
     if (!file.size) { toast(`${name} is empty.`); continue; }
-    const a = { name, file, state: 'uploading', path: null, error: '' };
+    const a = { name, file, project: chat.path, state: 'uploading', path: null, error: '' };
     chat.attach.push(a);
     await uploadOne(a, gen);
   }
@@ -1712,6 +1717,7 @@ async function uploadOne(a, gen) {
     const j = await r.json().catch(() => ({}));
     if (!r.ok || !j.path) throw new Error(j.error || "It couldn't be uploaded.");
     a.path = j.path;
+    if (a.removed) return discardUpload(a);
     a.state = 'done';
   } catch (e) {
     if (gen !== chat.gen) return;

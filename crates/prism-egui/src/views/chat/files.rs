@@ -8,14 +8,27 @@ use prism_core::{
 use std::io::Read;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-type Saved = Result<(String, u64), String>;
+// An abandoned conversion can finish after its chip or its window is gone.
+// Transferring the path to the holder disarms this guard.
+struct Saved {
+    path: String,
+    size: u64,
+    ws: Option<Workspace>,
+}
+impl Drop for Saved {
+    fn drop(&mut self) {
+        if let Some(ws) = &self.ws {
+            let _ = attachments::discard(ws, &self.path);
+        }
+    }
+}
 pub(super) struct Draft {
     source: DroppedFile,
     state: State,
 }
 enum State {
-    Saving(Receiver<Saved>),
-    Done(String, u64),
+    Saving(Receiver<Result<Saved, String>>),
+    Done(Saved),
     Failed(String),
 }
 
@@ -26,7 +39,7 @@ fn name(f: &DroppedFile) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| f.name.clone())
 }
-fn save(ws: &Workspace, f: &DroppedFile) -> anyhow::Result<(String, u64)> {
+fn save(ws: &Workspace, f: &DroppedFile) -> anyhow::Result<Saved> {
     let mut bytes = Vec::new();
     let data = if let Some(path) = &f.path {
         let file = std::fs::File::open(path)?;
@@ -37,17 +50,21 @@ fn save(ws: &Workspace, f: &DroppedFile) -> anyhow::Result<(String, u64)> {
     } else {
         f.bytes.as_deref().unwrap_or_default()
     };
-    Ok((attachments::stage(ws, &name(f), data)?, data.len() as u64))
+    Ok(Saved {
+        path: attachments::stage(ws, &name(f), data)?,
+        size: data.len() as u64,
+        ws: Some(ws.clone()),
+    })
 }
 
 impl Draft {
-    pub(super) fn restored(path: String, size: u64) -> Self {
+    pub(super) fn restored(path: String, size: u64, ws: Option<Workspace>) -> Self {
         Self {
             source: DroppedFile {
                 name: path.rsplit('/').next().unwrap_or_default().into(),
                 ..Default::default()
             },
-            state: State::Done(path, size),
+            state: State::Done(Saved { path, size, ws }),
         }
     }
     fn start(ws: Workspace, source: DroppedFile, ctx: egui::Context) -> Self {
@@ -63,8 +80,16 @@ impl Draft {
         }
     }
     pub(super) fn path(&self) -> Option<&str> {
-        if let State::Done(path, ..) = &self.state {
-            Some(path)
+        if let State::Done(saved) = &self.state {
+            Some(&saved.path)
+        } else {
+            None
+        }
+    }
+    pub(super) fn into_path(self) -> Option<String> {
+        if let State::Done(mut saved) = self.state {
+            saved.ws = None;
+            Some(std::mem::take(&mut saved.path))
         } else {
             None
         }
@@ -110,7 +135,8 @@ impl Draft {
         ui.label(RichText::new(fmt::clip(&file, 36)).size(12.))
             .on_hover_text(&file);
         match &self.state {
-            State::Done(_, size) => {
+            State::Done(saved) => {
+                let size = &saved.size;
                 let size = if *size < 1024 {
                     format!("{size} B")
                 } else if *size < 1048576 {
@@ -139,7 +165,7 @@ impl Draft {
     fn poll(&mut self) {
         if let State::Saving(rx) = &self.state {
             self.state = match rx.try_recv() {
-                Ok(Ok((path, size))) => State::Done(path, size),
+                Ok(Ok(saved)) => State::Done(saved),
                 Ok(Err(e)) => State::Failed(e),
                 Err(TryRecvError::Empty) => return,
                 Err(_) => State::Failed(words("attach_failed")),

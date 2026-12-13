@@ -106,8 +106,31 @@ pub fn stage(ws: &Workspace, raw: &str, data: &[u8]) -> Result<String> {
     ))
 }
 
+fn token(id: &str) -> bool {
+    id.starts_with("draft-")
+        && id.len() == 26
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 pub fn stored(path: &str) -> bool {
-    matches!(path.split('/').collect::<Vec<_>>().as_slice(),[".prism","chats",_,"uploads",id,_] if id.starts_with("draft-"))
+    let parts: Vec<_> = path.split('/').collect();
+    matches!(parts.as_slice(), [".prism","chats",_,"uploads",id,_] if token(id))
+}
+
+/// Remove a cancelled draft. Never follow links or accept a saved path here.
+pub fn discard(ws: &Workspace, path: &str) -> Result<()> {
+    let parts: Vec<_> = path.split('/').collect();
+    let [".prism", "uploads", id, name] = parts.as_slice() else {
+        anyhow::bail!("invalid draft")
+    };
+    ensure!(token(id) && safe_name(name) == *name, "invalid draft");
+    let dir = directory(ws, &[".prism", "uploads"])?.join(id);
+    ensure!(
+        dir.canonicalize()? == dir && dir.join(name).is_file(),
+        "invalid draft"
+    );
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 /// Retrying the same draft after a lost acknowledgement must find the same file.
@@ -118,13 +141,7 @@ pub fn claim(ws: &Workspace, chat: &str, path: &str) -> Result<String> {
         [".prism", "chats", owner, "uploads", id, name] if *owner == chat => (*id, *name),
         _ => anyhow::bail!("invalid attachment"),
     };
-    ensure!(
-        id.starts_with("draft-")
-            && id.len() == 26
-            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && safe_name(name) == name,
-        "invalid attachment"
-    );
+    ensure!(token(id) && safe_name(name) == name, "invalid attachment");
     let from = directory(ws, &[".prism", "uploads"])?.join(id);
     let to = directory(ws, &[".prism", "chats", chat, "uploads"])?.join(id);
     if !to.exists() {

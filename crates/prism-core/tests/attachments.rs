@@ -200,3 +200,19 @@ fn slide_order_and_image_references_follow_office_relationships() {
         "{text}"
     );
 }
+
+#[test]
+fn removing_a_chip_can_discard_only_a_staged_upload() {
+    use prism_core::attachments::discard;
+    let (_t, ws) = workspace();
+    let f = stage(&ws, "draft.csv", b"a,b").unwrap();
+    let path = ws.root.join(&f);
+    assert!(path.exists());
+    discard(&ws, &f).unwrap();
+    assert!(!path.parent().unwrap().exists());
+    let f = stage(&ws, "keep.txt", b"x").unwrap();
+    let p = claim(&ws, "chat", &f).unwrap();
+    assert!(discard(&ws, &p).is_err());
+    assert!(discard(&ws, ".prism/uploads/../prism.toml").is_err());
+    assert!(ws.root.join(p).exists());
+}

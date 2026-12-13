@@ -748,6 +748,18 @@ fn upload(
     if !same_origin(req, ctx) {
         return say(sock, "403 Forbidden", "wrong origin");
     }
+    if let Some(path) = query_value(&req.query, "discard") {
+        if let Some(ws) = project(req, root) {
+            if prism_core::attachments::discard(&ws, &path).is_ok() {
+                return respond(sock, "200 OK", "application/json", b"{}");
+            }
+        }
+        return say(
+            sock,
+            "404 Not Found",
+            &prism_core::attachments::words("attach_failed"),
+        );
+    }
     let len = req
         .header("Content-Length")
         .and_then(|v| v.parse::<usize>().ok());

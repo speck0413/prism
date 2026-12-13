@@ -102,9 +102,9 @@ impl App {
                                     .ws()
                                     .and_then(|ws| ws.root.join(path).metadata().ok())
                                     .map_or(0, |m| m.len());
-                                self.chat
-                                    .files
-                                    .insert(0, files::Draft::restored(path.into(), size));
+                                let file =
+                                    files::Draft::restored(path.into(), size, self.ws().cloned());
+                                self.chat.files.insert(0, file);
                             }
                         }
                         if let Some(text) = request.1["text"].as_str() {
@@ -169,8 +169,8 @@ impl App {
         let mut params = json!({"text":text, "cid":prism_core::remote::new_cid()});
         if !files.is_empty() {
             params["files"] = json!(files
-                .iter()
-                .filter_map(files::Draft::path)
+                .into_iter()
+                .filter_map(files::Draft::into_path)
                 .collect::<Vec<_>>());
         }
         if let Some(model) = &self.chat.model_override {
