@@ -24,6 +24,10 @@ fn planned(env: &Env) {
 
 fn open_main(env: &Env) -> egui_kittest::Harness<'static, prism_egui::App> {
     env.init_workspace();
+    open_prepared(env)
+}
+
+fn open_prepared(env: &Env) -> egui_kittest::Harness<'static, prism_egui::App> {
     env.sign_in();
     let mut h = env.prism(env.config(true));
     wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
@@ -1017,7 +1021,15 @@ fn other_topic_on_the_card_sends_the_message_to_any_topic() {
 #[test]
 fn a_run_starts_from_the_run_box_and_says_how_it_ended() {
     let env = Env::new();
-    let mut h = open_main(&env);
+    env.init_workspace();
+    // The fake project's check must run on hosts without a working sandbox.
+    // The refusal and its red card have their own run-box test.
+    let path = env.ws().config_path();
+    let cfg = std::fs::read_to_string(&path).unwrap();
+    let test_cfg = cfg.replace("fail_if_unavailable = true", "fail_if_unavailable = false");
+    assert_ne!(test_cfg, cfg);
+    std::fs::write(path, test_cfg).unwrap();
+    let mut h = open_prepared(&env);
     click(&mut h, "Runs");
     wait_until(&mut h, "run box", |h| has(h, "Start a run"));
     // The agent's call makes the check pass, once the test lets it go on.

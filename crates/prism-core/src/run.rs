@@ -1622,7 +1622,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::at(d.path());
         std::fs::create_dir_all(ws.dir()).unwrap();
-        let cfg = crate::config::SandboxConfig::default();
+        // Run the reporting script even where a gate sandbox cannot start.
+        let cfg = crate::config::SandboxConfig {
+            fail_if_unavailable: false,
+            ..Default::default()
+        };
         let run = |cmd: &str, need: Tests| {
             let _ = std::fs::remove_file(report_path(&ws));
             let env = [("PRISM_TESTS", report_path(&ws).display().to_string())];
