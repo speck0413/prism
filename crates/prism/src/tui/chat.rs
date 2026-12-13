@@ -99,6 +99,18 @@ impl Entry {
     }
 }
 
+struct SizeCard {
+    reason: String,
+    can_continue: bool,
+    source: SizeSource,
+}
+
+#[derive(PartialEq)]
+enum SizeSource {
+    Local(String),
+    Holder(String),
+}
+
 pub(super) struct Chat {
     pub items: Vec<Entry>,
     pub input: Editor,
@@ -121,7 +133,7 @@ pub(super) struct Chat {
     last_prompt: String,
     /// Why the sandbox could not start: the red Needs-you card shows it until answered.
     pub(super) sandbox_card: Option<String>,
-    size_card: Option<(String, String)>,
+    size_card: Option<SizeCard>,
     limits: prism_core::guard::TurnLimits,
     retried: bool,
     selected_tool: Option<usize>,
@@ -822,20 +834,45 @@ impl App {
                 self.chat_log(format!("compacted {pre_tokens} -> {post_tokens} tokens"));
                 self.chat_note("Older messages were summarised to make room.".into());
             }
-            Event::GuardTripped { rule, message }
-                if !self.api.is_remote() && prism_core::guard::size_limit(&rule) =>
-            {
+            Event::GuardTripped { rule, message } if prism_core::guard::size_limit(&rule) => {
                 self.chat_close_tools(true);
                 self.chat.clear_queued();
+                if self.api.is_remote() {
+                    // The holder supplies the available choices in Ask.
+                    return;
+                }
                 self.chat.succeeded = !self.chat.sid.is_empty();
                 self.chat_save_answer(&prism_core::stream::Done {
                     session_id: self.chat.sid.clone(),
                     is_error: true,
                     ..Default::default()
                 });
-                self.chat.size_card = Some((rule, message));
+                self.chat.size_card = Some(SizeCard {
+                    reason: message,
+                    can_continue: self.chat.limits.can_extend(&rule),
+                    source: SizeSource::Local(rule),
+                });
                 if let Some(c) = self.chat.live.take() {
                     c.close();
+                }
+            }
+            Event::Ask {
+                id, text, choices, ..
+            } if id.starts_with("guard-") => {
+                self.chat.size_card = Some(SizeCard {
+                    reason: text,
+                    can_continue: choices.iter().any(|c| c.key == "continue"),
+                    source: SizeSource::Holder(id),
+                });
+            }
+            Event::Answered { id, .. } => {
+                if self
+                    .chat
+                    .size_card
+                    .as_ref()
+                    .is_some_and(|card| card.source == SizeSource::Holder(id))
+                {
+                    self.chat.size_card = None;
                 }
             }
             Event::GuardTripped { message, .. } => {
@@ -862,7 +899,7 @@ impl App {
             Event::Routed { route } => self.remote_routed(&route),
             // What a host's chat holder says (topics, help); its topic list is the host's.
             Event::Note { text } => self.chat_note(text),
-            Event::Interrupted { .. } | Event::Topics { .. } | Event::Answered { .. } => {}
+            Event::Interrupted { .. } | Event::Topics { .. } => {}
             // A host's chat: its mode, its checkpoints, and its past turns as rows.
             Event::Mode { mode } => {
                 if let Some(m) = modes::Mode::parse(&mode) {
@@ -1364,14 +1401,25 @@ impl App {
 
     /// Only an explicit choice can restart a paused turn.
     fn size_card_key(&mut self, k: KeyEvent) -> bool {
-        let Some((rule, _)) = &self.chat.size_card else {
+        let Some(card) = &self.chat.size_card else {
             return false;
         };
         if !k.modifiers.is_empty() {
             return false;
         }
-        match k.code {
-            KeyCode::Char('c' | 'C') if self.chat.limits.extend(rule) => {
+        let resume = match k.code {
+            KeyCode::Char('c' | 'C') if card.can_continue => true,
+            KeyCode::Char('s' | 'S') | KeyCode::Esc => false,
+            _ => return true,
+        };
+        match &card.source {
+            SizeSource::Holder(id) => {
+                let key = if resume { "continue" } else { "stop" };
+                if !self.chat.live.as_ref().is_some_and(|c| c.choose(id, key)) {
+                    self.chat_error(prism_core::templates::message(None, "session_ended", &[]));
+                }
+            }
+            SizeSource::Local(rule) if resume && self.chat.limits.extend(rule) => {
                 self.chat.size_card = None;
                 let text = prism_core::templates::message(Some(&self.ws), "guard_resume", &[]);
                 if let Some(t) = &mut self.chat.topics {
@@ -1379,11 +1427,10 @@ impl App {
                 }
                 self.chat_deliver(&text, self.chat_kind());
             }
-            KeyCode::Char('s' | 'S') | KeyCode::Esc => {
+            SizeSource::Local(_) => {
                 self.chat.size_card = None;
                 self.chat.limits = Default::default();
             }
-            _ => {}
         }
         true
     }
@@ -1493,12 +1540,12 @@ impl App {
         if self.chat.switch_card.is_some() {
             return self.switch_card_lines(width);
         }
-        if let Some((rule, reason)) = &self.chat.size_card {
+        if let Some(card) = &self.chat.size_card {
             let mut out = vec![Line::styled("┌ Needs you ──", th.fg(Tok::Error))];
-            for line in wrap(reason, width.saturating_sub(4).max(20)) {
+            for line in wrap(&card.reason, width.saturating_sub(4).max(20)) {
                 out.push(Line::styled(format!("│ {line}"), th.fg(Tok::Error)));
             }
-            let key = if self.chat.limits.can_extend(rule) {
+            let key = if card.can_continue {
                 "guard_keys"
             } else {
                 "guard_stop_key"

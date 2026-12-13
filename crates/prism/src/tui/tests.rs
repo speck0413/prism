@@ -1612,3 +1612,28 @@ fn size_limit_card_can_continue_once_or_stop() {
     t.key(KeyCode::Char('s'));
     t.assert_not_frame("Needs you");
 }
+
+#[test]
+fn remote_size_limit_uses_the_holders_choices() {
+    let (mut t, _host) = remote_t();
+    t.key(KeyCode::F(2));
+    std::fs::write(t.path("t/tokens"), "100001").unwrap();
+    t.type_text("large");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Stop here");
+    t.assert_frame("C Continue");
+    std::fs::write(t.path("t/tokens"), "200001").unwrap();
+    t.key(KeyCode::Char('c'));
+    t.wait_frame("echo Continue.");
+    t.wait_frame("Stop here");
+    t.assert_not_frame("C Continue");
+    t.key(KeyCode::Char('s'));
+    while t.draw().contains("Stop here") {
+        assert!(t.app.wait_msg(WAIT));
+    }
+    std::fs::write(t.path("t/tokens"), "1").unwrap();
+    t.type_text("next");
+    t.key(KeyCode::Enter);
+    t.wait_frame("echo next");
+    t.assert_not_frame("Stop here");
+}

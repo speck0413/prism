@@ -639,14 +639,14 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
     let mut retry_at = None;
     // Own messages by cid, so the holder's record of them is not shown a second time.
     let mut own: Vec<String> = Vec::new();
-    let mut interrupt = false;
+    let mut control = None;
     loop {
         // Wait for a connection, taking in what the person types meanwhile.
         let client = loop {
             if shared.closed.load(Ordering::SeqCst) {
                 return;
             }
-            if let Gone::Detach = take_cmds(&w, &mut outbox, &mut own, &mut interrupt) {
+            if let Gone::Detach = take_cmds(&w, &mut outbox, &mut own, &mut control) {
                 return;
             }
             if let Some(c) = shared.live() {
@@ -665,7 +665,7 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
             if shared.closed.load(Ordering::SeqCst) {
                 return;
             }
-            if let Gone::Detach = take_cmds(&w, &mut outbox, &mut own, &mut interrupt) {
+            if let Gone::Detach = take_cmds(&w, &mut outbox, &mut own, &mut control) {
                 let _ = client.call_for(
                     "session.detach",
                     json!({ "id": id }),
@@ -723,12 +723,25 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
                     }
                 }
             }
-            if outbox.is_empty() && std::mem::take(&mut interrupt) {
-                let _ = client.call_for(
-                    "session.control",
-                    json!({ "path": shared.path, "id": id, "cmd": "interrupt", "ordered": true }),
-                    CALL_LIMIT,
-                );
+            if outbox.is_empty() {
+                if let Some(mut params) = control.take() {
+                    params["path"] = json!(shared.path);
+                    params["id"] = json!(id);
+                    match client.call_for("session.control", params.clone(), CALL_LIMIT) {
+                        // A choice is tied to one question. Never retry an interrupt
+                        // that might have reached the host and stopped its turn.
+                        Err(CallError::Lost) if params["cmd"] == "choose" => {
+                            control = Some(params);
+                            lost = true;
+                        }
+                        Err(CallError::Rpc(e)) if params["cmd"] == "choose" => {
+                            let _ = w.events.send(Event::Error {
+                                message: client::clean(&e.message),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
             }
             if lost {
                 shared.lost(&client);
@@ -754,6 +767,12 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
                                 if cid.as_ref().is_some_and(|c| own.contains(c)) {
                                     *cid = Some(OWN.to_string());
                                 }
+                            }
+                            Event::Ask { id, .. } if id.starts_with("guard-") => {
+                                w.busy.store(false, Ordering::SeqCst);
+                            }
+                            Event::Answered { id, key } if id.starts_with("guard-") => {
+                                w.busy.store(key == "continue", Ordering::SeqCst);
                             }
                             Event::Done(_) | Event::Interrupted { .. } | Event::Error { .. } => {
                                 w.busy.store(false, Ordering::SeqCst)
@@ -804,9 +823,9 @@ fn take_cmds(
     w: &session::SessionWiring,
     outbox: &mut VecDeque<Queued>,
     own: &mut Vec<String>,
-    interrupt: &mut bool,
+    control: &mut Option<Value>,
 ) -> Gone {
-    if *interrupt {
+    if control.is_some() {
         return Gone::No;
     }
     loop {
@@ -827,7 +846,11 @@ fn take_cmds(
                 outbox.push_back(Queued { cid, text, opts });
             }
             Ok(Cmd::Interrupt) => {
-                *interrupt = true;
+                *control = Some(json!({"cmd":"interrupt", "ordered":true}));
+                return Gone::No;
+            }
+            Ok(Cmd::Choose(ask, key)) => {
+                *control = Some(json!({"cmd":"choose", "ask":ask, "key":key}));
                 return Gone::No;
             }
             Ok(Cmd::Close) => return Gone::Detach,

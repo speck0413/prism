@@ -19,6 +19,8 @@ pub enum Cmd {
     /// A holder can present a sandbox question and return its answer by id.
     HolderSend(String),
     SandboxAnswer(String, bool),
+    /// A choice on a remote holder's question.
+    Choose(String, String),
     /// A message with routing options for a session that routes on another machine; sessions
     /// that run here treat it as a plain `Send`.
     SendRouted(String, crate::modes::SendOpts),
@@ -52,6 +54,10 @@ impl SessionControl {
 
     pub fn answer_sandbox(&self, id: &str, run: bool) {
         let _ = self.tx.send(Cmd::SandboxAnswer(id.into(), run));
+    }
+
+    pub fn choose(&self, ask: &str, key: &str) -> bool {
+        self.tx.send(Cmd::Choose(ask.into(), key.into())).is_ok()
     }
 
     /// A message with routing options for a remote session.
@@ -223,7 +229,7 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                 return;
             }
             match mrx.recv() {
-                Ok(Msg::Cmd(Cmd::SandboxAnswer(..))) => {}
+                Ok(Msg::Cmd(Cmd::SandboxAnswer(..) | Cmd::Choose(..))) => {}
                 Ok(Msg::Cmd(Cmd::Send(t) | Cmd::HolderSend(t) | Cmd::SendRouted(t, _))) => {
                     queue.push(t)
                 }

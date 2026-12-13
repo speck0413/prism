@@ -76,6 +76,7 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
                 Cmd::Send(text) | Cmd::SendRouted(text, _) => pending.push_back((text, false)),
                 Cmd::HolderSend(text) => pending.push_back((text, true)),
                 Cmd::SandboxAnswer(id, run) => session.answer(&id, run),
+                Cmd::Choose(..) => {}
                 Cmd::Interrupt => {
                     session.dismiss();
                     pending.clear();
