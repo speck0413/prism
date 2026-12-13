@@ -583,9 +583,10 @@ fn code_mode_folds_the_turn_into_a_row_and_undo_puts_the_file_back() {
     assert!(!has(&h, "@@ -1 +1 @@"));
     shot_both(&mut h, "60-chat-code-turn-diff");
     click(&mut h, "Undo this turn");
-    assert!(h
-        .query_by_label_contains("a.txt changed after this turn")
-        .is_some());
+    wait_until(&mut h, "holder refuses to overwrite the save", |h| {
+        h.query_by_label_contains("a.txt changed after this turn")
+            .is_some()
+    });
     assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"editor save\n");
     std::fs::write(root.join("a.txt"), "after\n").unwrap();
     click(&mut h, "Hide changes");
@@ -2458,7 +2459,8 @@ fn a_sandbox_that_cannot_start_shows_a_red_card_and_nothing_runs_until_the_perso
     let env = Env::new();
     let _guard = SandboxCannotStart::because("Windows would not give the sandbox a token.");
     let mut h = open_main(&env);
-    // The chat starts when the project opens, so the card is there before any message.
+    // A holder starts the backend on the first message. Cancel that attempt.
+    send_msg(&mut h, "cancel this");
     wait_until(&mut h, "the card", |h| {
         has(
             h,
@@ -2912,4 +2914,59 @@ fn setting_up_a_folder_offers_the_fallback_order_step() {
     let prefs = std::fs::read_to_string(prism_core::userprefs::user_file()).unwrap();
     assert!(prefs.contains(r#"order = ["claude", "agy"]"#), "{prefs}");
     std::env::remove_var("PRISM_AGY_BIN");
+}
+
+#[test]
+fn holder_finishes_code_after_the_window_closes() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Code");
+    wait_until(&mut h, "Code mode", |h| {
+        h.query_by_label_contains("Code mode:").is_some()
+    });
+    send_msg(&mut h, "stream");
+    wait_until(&mut h, "partial answer", |h| {
+        h.query_by_label_contains("Half an answer").is_some()
+    });
+    drop(h);
+    std::fs::write(env.path("t/go-on"), "").unwrap();
+    let sessions = prism_core::detached::list(&env.ws());
+    assert_eq!(sessions.len(), 1);
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "finished answer in reopened window", |h| {
+        h.query_by_label_contains("Half an answer, and the rest.")
+            .is_some()
+            && !h.state().chat_busy()
+    });
+    assert_eq!(prism_core::detached::list(&env.ws())[0].id, sessions[0].id);
+    assert_eq!(env.t("order.log"), "recv:stream\n");
+}
+
+#[test]
+fn holder_delivers_the_first_message_once_during_startup() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    send_msg(&mut h, "early");
+    wait_until(&mut h, "answer", |h| {
+        has(h, "echo early") && !h.state().chat_busy()
+    });
+    assert_eq!(prism_core::detached::list(&env.ws()).len(), 1);
+    assert_eq!(env.t("order.log"), "recv:early\n");
+    assert_eq!(h.query_all_by_label("early").count(), 1);
+}
+
+#[test]
+fn holder_shares_the_same_chat_with_a_second_window() {
+    let env = Env::new();
+    let mut one = open_main(&env);
+    send_msg(&mut one, "first");
+    wait_until(&mut one, "answer", |h| has(h, "echo first"));
+    let mut two = env.prism(env.config(true));
+    assert_eq!(prism_core::detached::list(&env.ws()).len(), 1);
+    wait_until(&mut two, "history", |h| has(h, "echo first"));
+    send_msg(&mut two, "second");
+    wait_until(&mut one, "other viewer", |h| {
+        h.state().viewing() == Some(2) && has(h, "echo second")
+    });
+    assert_eq!(env.t("order.log"), "recv:first\nrecv:second\n");
 }

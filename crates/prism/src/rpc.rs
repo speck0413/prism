@@ -981,6 +981,7 @@ fn session_attach(c: &Call) -> Res {
     let mut shown_pin: Option<String> = None;
     let ws = c.ws().ok();
     let mut looked = Instant::now();
+    let mut sync = c.flag("sync", false);
     let end = loop {
         if beat.elapsed() >= Duration::from_secs(2) {
             beat = Instant::now();
@@ -1032,6 +1033,16 @@ fn session_attach(c: &Call) -> Res {
         }
         if !quiet {
             continue;
+        }
+        // History is out (it may take several batches): a viewer can now separate it from live
+        // actions (e.g. opening a branch).
+        if std::mem::take(&mut sync) {
+            let busy = paths
+                .read_state()
+                .is_some_and(|s| s.status == detached::Status::Working);
+            if !c.notify("session.synced", json!({"id":sid,"busy":busy})) {
+                return Ok(json!({"end":"closed"}));
+            }
         }
         if over {
             break "stopped";
@@ -1261,7 +1272,7 @@ fn session_control(c: &Call) -> Res {
                         .map_err(|e| err(ErrorKind::BadParams, e.to_string()))?;
                 json!({"choice":choice, "message":c.str("message")?})
             } else {
-                Value::Null
+                json!(c.opt_str("pin")?)
             };
             let _holder = accepting_input(&ws, &paths, &c.received, || c.starting())?;
             paths.ordered_control(cmd, value).map_err(internal)?;

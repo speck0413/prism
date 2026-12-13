@@ -11,7 +11,7 @@ use serde_json::Value;
 /// One option of a drop-down: the value written to prism.toml and the words shown.
 type Choice = (String, String);
 
-fn capital(s: &str) -> String {
+pub(super) fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next()
         .map(|x| x.to_uppercase().collect::<String>() + c.as_str())
@@ -332,21 +332,23 @@ impl App {
             ui,
             "Applies from your next message. Your defaults in Settings stay as they are unless you choose \"Make this the default\".",
         );
+        let changed = next_model.is_some() || next_effort.is_some() || back;
         if let Some(m) = next_model {
             // A model with its own thinking settings has no effort of its own to carry over.
             if effort_levels(&d.config, &m).is_empty() {
                 self.chat.effort_override = Some(String::new());
             }
             self.chat.model_override = Some(m);
-            self.chat.auto_model = None;
         }
         if let Some(e) = next_effort {
             self.chat.effort_override = Some(e);
         }
         if back {
             self.chat.model_override = None;
-            self.chat.auto_model = None;
             self.chat.effort_override = None;
+        }
+        if changed {
+            self.choose_chat_model();
         }
         if make_default {
             self.put("model", Value::String(model.clone()));

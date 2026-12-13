@@ -1032,7 +1032,7 @@ struct Live {
 /// What the holder's worker gets: a line from the inbox, or an event of the live session (a
 /// chat's topics record each finished turn).
 enum Work {
-    RefreshTopics,
+    RefreshTopics(Option<String>),
     Topic(prism_core::topics::CardChoice, String),
     Interrupt,
     Stop,
@@ -1174,7 +1174,9 @@ impl Driver for Routed {
                         let _ = self.work.send(Work::Interrupt);
                     }
                     Some("refresh_topics") => {
-                        let _ = self.work.send(Work::RefreshTopics);
+                        let _ = self.work.send(Work::RefreshTopics(
+                            record["value"].as_str().map(String::from),
+                        ));
                     }
                     Some("topic") => {
                         let value = &record["value"];
@@ -1401,8 +1403,17 @@ impl Worker {
             return;
         }
         match item {
-            Work::RefreshTopics => {
-                self.after_edit();
+            Work::RefreshTopics(pin) => {
+                // A tree edit may have landed since the viewer opened. Never save
+                // a stale copy of the index just to select a topic.
+                if !self.busy() {
+                    self.after_edit();
+                    if let (Some(id), Some(t)) =
+                        (pin, self.chat.as_mut().and_then(|c| c.topics.as_mut()))
+                    {
+                        t.pin((!id.is_empty()).then_some(id.as_str()));
+                    }
+                }
                 self.topics_event();
             }
             Work::Topic(choice, message) => {
@@ -2455,6 +2466,13 @@ impl Worker {
             id: p.id.clone(),
             key: if switch { "switch" } else { "keep" }.into(),
         });
+        if !switch || !p.offer.quote.handoff {
+            self.note(prism_core::autoroute::answered(
+                Some(&self.ws),
+                &p.offer,
+                switch,
+            ));
+        }
         if let Some((rec, at)) = self.route_asked.take() {
             let a = prism_core::autoroute::Answer {
                 ts: prism_core::topics::now(),
@@ -4159,6 +4177,37 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// A saved pi chat reopened with the session id it kept: pi keeps no session, so the chat
+    /// goes on as a new conversation pointed at its topic's file instead of failing to start.
+    #[test]
+    fn a_saved_pi_chat_reopens_without_resuming() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path().join("p"));
+        std::fs::create_dir_all(&ws.root).unwrap();
+        let (_, mut worker, _rx) = paused_chat(&ws.root);
+        let cfg = std::fs::read_to_string(ws.config_path()).unwrap();
+        std::fs::write(
+            ws.config_path(),
+            cfg + "\n[models.desktoptest4]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"desktoptest4-35b-a3b\"\n",
+        )
+        .unwrap();
+        {
+            let mut live = worker.live.lock().unwrap();
+            live.model_override = Some("desktoptest4".into());
+            live.sid = "pi-session-1".into();
+            live.backend = "pi".into();
+            live.succeeded = true;
+        }
+        let setup = Setup::load(&ws).unwrap();
+        let (control, pointer) = worker.ensure(&setup, Kind::Ask).unwrap();
+        assert!(
+            pointer.is_some(),
+            "point the first message at the topic file"
+        );
+        assert!(worker.live.lock().unwrap().sid.is_empty());
+        control.close();
     }
 
     #[test]

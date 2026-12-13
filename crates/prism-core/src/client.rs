@@ -97,12 +97,17 @@ pub fn spawn_error(e: &std::io::Error) -> anyhow::Error {
 
 impl Transport for SshTransport {
     fn launch(&self, host: &str, command: &str) -> Result<Link> {
-        let mut child = ssh_command(host, command)
+        Link::spawn(&mut ssh_command(host, command)).map_err(|e| spawn_error(&e))
+    }
+}
+
+impl Link {
+    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| spawn_error(&e))?;
+            .spawn()?;
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
@@ -337,6 +342,22 @@ pub const QUICK: HelloOptions<'static> = HelloOptions {
 };
 
 impl Client {
+    /// Talk directly to the packaged CLI without an SSH launch or a host record.
+    pub fn local(exe: &std::path::Path) -> Result<Client> {
+        let mut cmd = Command::new(exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let link = Link::spawn(cmd.arg("rpc"))?;
+        Self::connect(link, "local", "prism rpc", &QUICK).map_err(|e| match e {
+            Fail::Ssh(e) => e,
+            Fail::Version(m) => anyhow!(m),
+            Fail::Absent { .. } => anyhow!("local prism rpc failed to start"),
+        })
+    }
+
     /// Open a connection to `host` and say `hello`. The launch commands are tried in order (see
     /// `docs/REMOTE.md`): `$PRISM_REMOTE_BIN rpc` first, then what an earlier `hello` recorded,
     /// then the standard places.
@@ -386,6 +407,10 @@ impl Client {
         opts: &HelloOptions,
     ) -> Result<Client, Fail> {
         let link = transport.launch(host, command).map_err(Fail::Ssh)?;
+        Self::connect(link, host, command, opts)
+    }
+
+    fn connect(link: Link, host: &str, command: &str, opts: &HelloOptions) -> Result<Client, Fail> {
         let mut stderr_pipe = link.stderr;
         let stderr = std::thread::spawn(move || {
             let mut s = String::new();

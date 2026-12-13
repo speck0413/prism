@@ -15,6 +15,8 @@ pub struct Settings {
     pub reduced_motion: bool,
     pub zoom: f32,
     /// The sidebar's open and closed chats, per project folder: folder -> chat id -> open.
+    /// Last desktop conversation in each workspace.
+    pub chats: BTreeMap<String, String>,
     pub expanded: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
@@ -25,6 +27,7 @@ impl Default for Settings {
             theme: "system".into(),
             reduced_motion: false,
             zoom: 1.0,
+            chats: BTreeMap::new(),
             expanded: BTreeMap::new(),
         }
     }
@@ -55,6 +58,7 @@ impl Settings {
             zoom: v["zoom"]
                 .as_f64()
                 .map_or(d.zoom, |z| (z as f32).clamp(0.5, 3.0)),
+            chats: serde_json::from_value(v["chats"].clone()).unwrap_or_default(),
             expanded: serde_json::from_value(v["expanded"].clone()).unwrap_or_default(),
         }
     }
@@ -67,6 +71,7 @@ impl Settings {
             "reduced_motion": self.reduced_motion,
             "zoom": self.zoom,
             "expanded": self.expanded,
+            "chats": self.chats,
         });
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(

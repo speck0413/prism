@@ -10,7 +10,6 @@ mod common;
 use common::*;
 use prism_core::client::SshTransport;
 use prism_core::remote::{Remote, Retry};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,26 +17,6 @@ use std::time::Duration;
 mod host;
 
 type H = egui_kittest::Harness<'static, prism_egui::App>;
-
-/// The `prism` binary the pretend host runs for `prism rpc`: built here when it is missing.
-fn prism_bin() -> PathBuf {
-    static BUILT: std::sync::Once = std::sync::Once::new();
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
-    BUILT.call_once(|| {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let ok = std::process::Command::new(cargo)
-            .args(["build", "--quiet", "-p", "prism"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        assert!(ok, "cargo build -p prism failed");
-    });
-    let bin = target.join("debug/prism");
-    assert!(bin.is_file(), "no prism binary at {bin:?}");
-    bin
-}
 
 fn fast() -> Remote {
     Remote {

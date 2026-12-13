@@ -151,6 +151,7 @@ impl Env {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(p("catalogue.json"), CATALOGUE).unwrap();
+        std::env::set_var("PRISM_NO_TMUX", "1");
         std::env::set_var("PRISM_CLAUDE_BIN", &script);
         std::env::set_var("PRISM_TEST_DIR", p("t"));
         std::env::set_var("PRISM_TRUST_DIR", p("trust"));
@@ -225,6 +226,7 @@ impl Env {
         let mut c = AppConfig::production();
         c.registry = prism_core::registry::Registry::at(&self.path("state"));
         c.host_remote = false;
+        c.cli = Some(prism_bin());
         c.config_dir = self.path("config");
         c.workspace = open_workspace.then(|| self.ws_root());
         let pick = self.pick.clone();
@@ -384,4 +386,28 @@ pub fn dispatch_line(model: &str, cost: f64, task: Option<u32>) -> String {
 pub fn type_into_focused(h: &mut Harness<'static, App>, text: &str) {
     h.event(egui::Event::Text(text.to_string()));
     h.run_ok();
+}
+
+/// The `prism` binary the pretend host runs for `prism rpc`: built here when it is missing.
+pub fn prism_bin() -> PathBuf {
+    static BUILT: std::sync::Once = std::sync::Once::new();
+    let target = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    BUILT.call_once(|| {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let ok = std::process::Command::new(cargo)
+            .args(["build", "--quiet", "-p", "prism"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "cargo build -p prism failed");
+    });
+    let bin = target.join("prism");
+    assert!(bin.is_file(), "no prism binary at {bin:?}");
+    bin
 }

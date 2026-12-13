@@ -9,18 +9,21 @@ use crate::widgets::*;
 use egui::{Align, Layout, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use prism_core::modes::{self, Kind, SendOpts};
 use prism_core::session::{Delivery, SessionControl};
-use prism_core::setup::Setup;
+
 use prism_core::stream::Event;
 use prism_core::words;
-use prism_core::workspace::Workspace;
+
 use std::collections::HashSet;
 
 mod actions;
+pub(crate) mod holder;
+use serde_json::json;
 mod review;
 
 pub(crate) enum Item {
     User {
         text: String,
+        cid: Option<String>,
         queued: bool,
         when: String,
         /// The topic and its turn number (from 0) this message is, when known: what the
@@ -72,15 +75,6 @@ pub(crate) struct Started {
     pub(crate) control: SessionControl,
     remote_key: Option<String>,
     model: String,
-    limits: std::collections::BTreeMap<String, u64>,
-    /// The whole context window of the model the chat was opened on (its own entry's
-    /// `context_window`, else the catalogue's).
-    window: u64,
-    /// The backend the session runs on.
-    backend: String,
-    /// The session was to fork an earlier one and could not (another backend): the first
-    /// message is pointed at the topic's file instead.
-    pointer: bool,
 }
 
 #[derive(Default)]
@@ -89,6 +83,7 @@ enum Conn {
     None,
     Starting,
     Ready(SessionControl),
+    Local(std::sync::mpsc::Sender<holder::Request>),
     Failed,
 }
 
@@ -116,10 +111,8 @@ pub struct ChatState {
     busy: bool,
     pub(crate) model: String,
     limit: Option<u64>,
-    limits: std::collections::BTreeMap<String, u64>,
     context_tokens: Option<u64>,
     cost: f64,
-    session_id: String,
     forced: Vec<(String, String)>,
     pub(crate) dialog: ChatDialog,
     pub(crate) reload_hint: Option<Vec<String>>,
@@ -135,26 +128,11 @@ pub struct ChatState {
     pub(crate) chip_open: bool,
     /// What the last message was treated as (the status words).
     pub(crate) last_route: Option<Kind>,
-    /// The kind of call the live session was started for, and the model it was given: a message
-    /// that needs another restarts the session (and nothing else does).
-    profile: Option<(Kind, Option<String>, Option<String>)>,
     /// Topics of this chat (`[topics]`): the router, the selector and the offer in front of it.
     pub(crate) topics: Option<prism_core::topics::Topics>,
-    /// What the agent said and the files it touched in the running turn (for the topic file).
-    turn_text: String,
     /// The answer so far while it is written (C-13): shown under the conversation, replaced by
     /// the whole answer when it comes.
     partial: String,
-    turn_files: Vec<String>,
-    /// The files the turn's edit and write tool calls changed.
-    turn_changed: Vec<String>,
-    /// When this turn's message was sent (unix seconds) and its tool calls, for the topic file.
-    turn_asked: u64,
-    turn_tools: Vec<(String, String)>,
-    /// The backend's id of the turn's last assistant message (Edit, Resend and Branch resume there).
-    turn_msg: String,
-    /// What to show for the next message (what was typed, without the access line).
-    shown: Option<String>,
     /// When the running turn last showed a sign of life (a send or any event).
     last_event: Option<std::time::Instant>,
     /// When the work that is running now began (the status row counts from here).
@@ -170,40 +148,22 @@ pub struct ChatState {
     /// Message selection (the Select toggle, or "Select from here"): checkboxes on the topic's
     /// messages and an action bar.
     pub(crate) select: Option<Selection>,
-    /// The model Auto switched the chat to (`None`: the small size).
-    pub(crate) auto_model: Option<String>,
-    /// A message waiting for Auto's router (its number, so a late answer is dropped).
-    routing: Option<(u64, Held)>,
-    route_gen: u64,
-    /// Auto wants another model for a message: the question, until Switch or Keep.
-    switch_card: Option<(prism_core::autoroute::Offer, Held)>,
     /// The chat's mode (Ask, Code, Plan), loaded with its first message.
     pub(crate) mode: modes::ChatMode,
-    mode_loaded: bool,
-    /// The Code turn running now.
-    code_turn: Option<prism_core::checkpoint::CodeTurn>,
     remote_key: Option<String>,
-    /// Gate files a Code turn changed: the files and the copy that puts them back, until the
-    /// person answers on the card.
-    gates: Option<(Vec<String>, prism_core::checkpoint::GateCopy)>,
-    /// A Plan-mode message is with the planner.
-    planning: bool,
     /// Numbers for the rows this window makes (thinking, activity).
     next_row: u64,
-    /// The backend the live session runs on (`claude`, `pi`), for the topic file's records.
-    backend: String,
-    /// The topic and turn number of the message about to be shown (it was just recorded).
-    placed: Option<(String, usize)>,
+
+    waiting: Vec<holder::Request>,
+    pub(crate) viewers: u32,
+    topic_card: Option<Box<prism_core::topics::Card>>,
+    offer: Option<Vec<(String, String)>>,
+    restore_blocks: bool,
+    follow_branch: bool,
+    branch_notice: Option<String>,
+    running: bool,
     /// The message actions (Edit, Resend, Branch, the handoff) and what they wait for.
     pub(crate) acts: actions::Acts,
-}
-
-/// A message held back while Auto decides its model.
-pub(crate) struct Held {
-    prompt: String,
-    kind: Kind,
-    shown: Option<String>,
-    placed: Option<(String, usize)>,
 }
 
 /// Picked messages, by position among the topic's messages (from 0).
@@ -222,7 +182,7 @@ pub(crate) const QUIET_SECS: u64 = 45;
 
 impl ChatState {
     pub fn is_ready(&self) -> bool {
-        matches!(self.conn, Conn::Ready(_))
+        matches!(self.conn, Conn::Ready(_) | Conn::Local(_))
     }
 
     /// The model part of the status line: only while models are shown.
@@ -241,7 +201,7 @@ impl ChatState {
 
     /// The chat's model is writing a handoff note.
     pub fn writing_note(&self) -> bool {
-        self.acts.writing_note()
+        self.acts.writing
     }
 
     /// `/compact` runs.
@@ -249,18 +209,13 @@ impl ChatState {
         self.acts.compacting
     }
 
-    /// The model the session runs: the one chosen for the chat, else the one Auto switched to.
-    fn session_model(&self) -> Option<String> {
-        self.model_override
-            .clone()
-            .or_else(|| self.auto_model.clone())
+    fn working(&mut self) {
+        if !self.busy {
+            self.busy_from = Some(std::time::Instant::now());
+        }
+        self.busy = true;
+        self.last_event = Some(std::time::Instant::now());
     }
-
-    /// The kind of call the live session runs now (ask when there is none).
-    fn kind(&self) -> Kind {
-        self.profile.as_ref().map_or(Kind::Ask, |p| p.0)
-    }
-
     /// How full the context is, in percent, when both numbers are known.
     pub fn context_percent(&self) -> Option<f64> {
         match (self.context_tokens, self.limit) {
@@ -333,7 +288,7 @@ impl ChatState {
         let start = self
             .items
             .iter()
-            .rposition(|i| matches!(i, Item::User { .. }))
+            .rposition(|i| matches!(i, Item::User { queued: false, .. }))
             .map_or(0, |p| p + 1);
         let tail = self.items.split_off(start);
         if !tail
@@ -419,10 +374,28 @@ impl App {
         if matches!(self.chat.conn, Conn::None) && !self.chat.started_once && self.ws().is_some() {
             self.chat.started_once = true;
             self.preload_reloadable();
-            self.start_chat(None, Kind::Ask);
+            if let Some(cfg) = self
+                .ws()
+                .and_then(|ws| prism_core::config::Config::load(ws).ok())
+            {
+                let model = prism_core::autoroute::chat_setting(&cfg, None);
+                self.chat.model = if cfg.model_entry(&model).is_some() {
+                    model
+                } else {
+                    super::models::capital(&model)
+                };
+            }
+
+            if let Some(chat) = self.ws().and_then(|ws| {
+                self.settings
+                    .chats
+                    .get(&ws.root.display().to_string())
+                    .cloned()
+            }) {
+                self.open_saved_chat(&chat);
+            }
         }
     }
-
     /// Attach to the chat session on the other computer (`existing_only`: only one that is
     /// already running; otherwise one is started there).
     fn start_remote_chat(&mut self, existing_only: bool) {
@@ -452,10 +425,6 @@ impl App {
                             control: a.control,
                             remote_key: Some(a.id),
                             model: a.model,
-                            limits: Default::default(),
-                            window: 0,
-                            backend: String::new(),
-                            pointer: false,
                         }),
                     ));
                     for e in a.events {
@@ -481,103 +450,10 @@ impl App {
         }
     }
 
-    pub(crate) fn restart_chat(&mut self) {
-        let kind = self.chat.kind();
-        self.restart_chat_as(kind);
-    }
-
-    fn restart_chat_as(&mut self, kind: Kind) {
-        if let Conn::Ready(c) = &self.chat.conn {
-            c.close();
-        }
-        let resume = (!self.chat.session_id.is_empty()).then(|| self.chat.session_id.clone());
-        self.chat.conn = Conn::None;
-        self.chat.busy = false;
-        self.start_chat(resume, kind);
-    }
-
-    /// Make sure the live session runs the profile of `kind`: start one, or restart it with
-    /// `--resume` when (and only when) the profile differs. The restart is in the Logs only.
-    fn ensure_profile(&mut self, kind: Kind) {
-        let wanted = (
-            kind,
-            self.chat.session_model(),
-            self.chat.effort_override.clone(),
-        );
-        match self.chat.conn {
-            Conn::None | Conn::Failed => self.restart_chat_as(kind),
-            _ if self.chat.profile.as_ref() != Some(&wanted) => {
-                self.log(format!(
-                    "the chat now needs the {} profile: the session restarts with --resume, which costs one uncached turn",
-                    kind.word()
-                ));
-                self.restart_chat_as(kind);
-            }
-            _ => {}
-        }
-    }
-
-    fn start_chat(&mut self, resume: Option<String>, kind: Kind) {
-        if self.is_remote() {
-            return self.start_remote_chat(false);
-        }
-        let Some(ws) = self.ws().cloned() else { return };
-        self.chat.gen += 1;
-        self.chat.conn = Conn::Starting;
-        self.chat.profile = Some((
-            kind,
-            self.chat.session_model(),
-            self.chat.effort_override.clone(),
-        ));
-        let (gen, bus) = (self.chat.gen, self.bus.clone());
-        self.log("starting the assistant (live session)");
-        let model = self.chat.session_model();
-        let effort = self.chat.effort_override.clone();
-        let hide = self
-            .chat
-            .topics
-            .as_ref()
-            .map(|t| t.hide_paths())
-            .unwrap_or_default();
-        // A branch, an Edit or a Resend: the new session forks the one it came from.
-        let from = self
-            .chat
-            .acts
-            .start_from
-            .take()
-            .filter(|_| resume.is_none());
-        std::thread::spawn(move || {
-            match open(
-                &ws,
-                resume.as_deref(),
-                model.as_deref(),
-                effort.as_deref(),
-                kind,
-                &hide,
-                from,
-            ) {
-                Ok((started, events)) => {
-                    bus.send(Msg::ChatStarted(gen, Ok(started)));
-                    for e in events {
-                        bus.send(Msg::Chat(gen, e));
-                    }
-                    bus.send(Msg::ChatEnded(gen));
-                }
-                Err(e) => bus.send(Msg::ChatStarted(gen, Err(format!("{e:#}")))),
-            }
-        });
-    }
-
-    // A retry is a new send. Keep the visible messages, not their queued copies
-    // or the checkpoint taken before an unsent Code turn.
     fn cancel_pending(&mut self) {
-        if !self.chat.pending.is_empty() {
-            self.chat.pending.clear();
-            self.chat.code_turn = None;
-            self.chat.acts.pause_replay();
-        }
+        self.chat.waiting.clear();
+        self.chat.pending.clear();
     }
-
     pub(crate) fn on_chat_started(&mut self, gen: u64, r: Result<Started, String>) {
         if gen != self.chat.gen {
             if let Ok(s) = r {
@@ -587,22 +463,10 @@ impl App {
         }
         match r {
             Ok(s) => {
-                self.chat.limit = (s.window > 0)
-                    .then_some(s.window)
-                    .or_else(|| s.limits.get(&s.model).copied());
                 self.chat.model = s.model;
                 self.chat.remote_key = s.remote_key;
-                self.chat.limits = s.limits;
-                if !s.backend.is_empty() {
-                    self.chat.backend = s.backend;
-                }
                 self.chat.conn = Conn::Ready(s.control);
                 self.log("the assistant is ready");
-                // A session that starts fresh after an Edit or a Resend (or a fork another
-                // backend can't continue): what was said before is in the topic's file.
-                if std::mem::take(&mut self.chat.acts.pointer) | s.pointer {
-                    self.point_to_topic_file();
-                }
                 for (text, opts) in std::mem::take(&mut self.chat.pending) {
                     self.send_now_with(&text, opts);
                 }
@@ -614,7 +478,7 @@ impl App {
                     self.start_remote_chat(false);
                 }
             }
-            Err(e) if self.is_remote() => {
+            Err(e) => {
                 self.cancel_pending();
                 self.chat.conn = Conn::Failed;
                 self.log(format!("could not start the assistant: {e}"));
@@ -626,17 +490,13 @@ impl App {
                     true,
                 );
             }
-            Err(e) => {
-                self.cancel_pending();
-                self.chat.conn = Conn::Failed;
-                self.log(format!("could not start the assistant: {e}"));
-                self.chat.notice("The assistant couldn't start. Check that you're signed in (Settings shows the details), then send your message again.", true);
-            }
         }
     }
 
     pub(crate) fn on_chat_ended(&mut self, gen: u64) {
-        if gen == self.chat.gen && matches!(self.chat.conn, Conn::Ready(_)) {
+        if gen == self.chat.gen {
+            self.cancel_pending();
+            self.chat.viewers = 0;
             self.chat.conn = Conn::None;
             self.chat.busy = false;
             self.log("the assistant session ended");
@@ -650,43 +510,31 @@ impl App {
         let who = self.answering();
         // The model that answered, by its name, for the line under the answer.
         let answered_by = self.model_display(&self.chat.model);
+
+        let remote = self.is_remote();
         let c = &mut self.chat;
         c.last_event = Some(std::time::Instant::now());
-        if let Some(turn) = &mut c.code_turn {
-            turn.observe(&e);
-        }
+
         match e {
-            Event::Init {
-                session_id, model, ..
-            } => {
-                c.session_id = session_id;
+            Event::Init { model, .. } => {
                 if !model.is_empty() {
-                    // The window the session was opened with is the model's own; the catalogue
-                    // is only asked when there is none.
-                    if c.limit.is_none() {
-                        c.limit = c.limits.get(&model).copied();
-                    }
                     c.model = model;
-                }
-                if !self.is_remote() {
-                    self.save_profile();
                 }
             }
             Event::User { text, cid, .. } => {
-                // What this window sent is on screen already; what others send is added.
+                if !remote && text.starts_with('/') {
+                    return;
+                }
                 if cid.as_deref() != Some(prism_core::remote::OWN) {
                     c.items.push(Item::User {
-                        text,
-                        queued: false,
+                        text: visible_prompt(&text),
+                        cid,
+                        queued: c.running,
                         when: clock(),
                         turn: None,
                     });
                 }
-                if !c.busy {
-                    c.busy_from = Some(std::time::Instant::now());
-                    c.turn_asked = prism_core::topics::now();
-                }
-                c.busy = true;
+                c.working();
             }
             Event::TextDelta { text } => c.partial.push_str(&text),
             Event::ThinkingDelta { text } => c.thinking(&text, None),
@@ -694,28 +542,16 @@ impl App {
             Event::Text { text } => {
                 let text = prism_core::memory::without_proposal(&text);
                 c.partial.clear();
-                c.turn_text.push_str(&text);
-                c.turn_text.push('\n');
                 c.items.push(Item::Assistant {
                     text,
                     when: clock(),
                 })
             }
             Event::ToolUse { id, name, input } => {
-                for k in ["file_path", "path"] {
-                    if let Some(p) = input.get(k).and_then(|v| v.as_str()) {
-                        c.turn_files.push(p.to_string());
-                    }
-                }
-                if let Some(p) = prism_core::topics::changed_path(&name, &input) {
-                    c.turn_changed.push(p);
-                }
                 let input = match &input {
                     serde_json::Value::String(s) => s.clone(),
                     v => v.to_string(),
                 };
-                c.turn_tools
-                    .push((name.clone(), tool_summary(&name, &input)));
                 c.items.push(Item::Tool {
                     id,
                     name,
@@ -748,32 +584,8 @@ impl App {
                     Some(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens)
             }
             Event::Done(d) => {
-                // A Code turn's end: what it changed (Undo on its row) and a card when it changed
-                // gate files.
-                let mut edited = None;
-                let checkpoint = match (
-                    c.code_turn.take(),
-                    self.ws.as_ref().and_then(|w| w.ws.as_ref()),
-                ) {
-                    (Some(turn), Some(ws)) => {
-                        let key = mode_key(c);
-                        let end = turn.end(ws, &key);
-                        let kept = end.undoable();
-                        edited = end
-                            .checkpoint
-                            .as_ref()
-                            .map(|(_, files)| files.len())
-                            .filter(|n| *n > 0);
-                        if let Some(warning) = end.warning {
-                            c.notice(warning, true);
-                        }
-                        if !end.gates_changed.is_empty() {
-                            c.gates = Some((end.gates_changed, end.gates));
-                        }
-                        kept
-                    }
-                    _ => None,
-                };
+                c.running = false;
+                c.acts.compacting = false;
                 c.busy = false;
                 c.partial.clear();
                 // A tool call still open when the turn ends is finished.
@@ -794,6 +606,7 @@ impl App {
                         ),
                     });
                 }
+                c.fold_turn(None, None);
                 for it in &mut c.items {
                     if let Item::User { queued, .. } = it {
                         *queued = false;
@@ -801,58 +614,19 @@ impl App {
                 }
                 // Each Done carries its own turn's cost (a live session's running total is split).
                 c.cost += d.cost_usd;
-                if !d.session_id.is_empty() {
-                    c.session_id = d.session_id.clone();
-                }
-                let tools = std::mem::take(&mut c.turn_tools);
-                // The end of `/compact` is no turn of the topic.
-                let compacting = std::mem::take(&mut c.acts.compacting);
-                if compacting {
-                    c.turn_text.clear();
-                    c.turn_files.clear();
-                    c.turn_changed.clear();
-                    c.turn_msg.clear();
-                } else if let Some(t) = c.topics.as_mut() {
-                    let u = &d.usage;
-                    let ctx = c
-                        .context_tokens
-                        .unwrap_or(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens);
-                    let (text, files) = (
-                        std::mem::take(&mut c.turn_text),
-                        std::mem::take(&mut c.turn_files),
-                    );
-                    let at = prism_core::topics::now();
-                    let meta = prism_core::topic_edit::TurnMeta {
-                        asked: if c.turn_asked > 0 { c.turn_asked } else { at },
-                        at,
-                        cost_usd: d.cost_usd,
-                        input_tokens: d.usage.input_tokens,
-                        output_tokens: d.usage.output_tokens,
-                        tools,
-                        checkpoint: checkpoint.clone(),
-                        session: d.session_id.clone(),
-                        backend: c.backend.clone(),
-                        msg: std::mem::take(&mut c.turn_msg),
-                    };
-                    t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
-                    t.record_turn(
-                        &d.session_id,
-                        &meta.backend,
-                        &std::mem::take(&mut c.turn_changed),
-                    );
-                }
-                c.fold_turn(checkpoint, edited);
+
+                let live = c.is_ready();
                 if d.model_rejected {
                     c.notice("Your account can't use this model. Pick another one in Settings under Models.", true);
                 } else if d.is_error {
                     c.notice("That didn't work. Try sending it again.", true);
                     self.log(format!("turn failed: {}", fmt::clip(&d.result, 300)));
                 }
-                self.refresh_hints();
-                self.context.dirty = true;
-                if !compacting && !self.is_remote() {
-                    self.after_turn(d.is_error);
+
+                if live {
+                    self.refresh_hints();
                 }
+                self.context.dirty = true;
             }
             Event::RateLimit { status, .. }
                 if status != "allowed" && status != "allowed_warning" =>
@@ -864,7 +638,6 @@ impl App {
             }
             // A holder says what it does about these in its own notes and questions.
             Event::RateLimit { .. }
-            | Event::Status { .. }
             | Event::Unavailable { .. }
             | Event::Fallback { .. }
             | Event::Routing { .. } => {}
@@ -873,10 +646,6 @@ impl App {
                 post_tokens,
                 ..
             } => {
-                // Compacted: the handoff may be suggested again when the context climbs back.
-                if let Some(t) = c.topics.as_mut() {
-                    t.set_handoff_offered(false);
-                }
                 c.notice(
                     format!(
                         "The conversation was shortened to keep going ({} to {} tokens).",
@@ -889,19 +658,48 @@ impl App {
             Event::Routed { route } => {
                 // What the host decided for the message it just took.
                 c.last_route = Kind::parse(&route);
-                for it in &mut c.items {
-                    if let Item::User { queued, .. } = it {
-                        *queued = false;
-                    }
-                }
+
+                c.running = true;
+                c.working();
+                c.acts.compacting = route == "compact";
             }
             Event::GuardTripped { message, .. } => {
                 c.notice(format!("Stopped to be safe: {message}"), true)
             }
             // What a host's chat holder says (topics, help); its topic list is the host's.
             Event::Note { text } => c.notice(text, false),
-            Event::Topics { chat, .. } if !chat.is_empty() => c.remote_key = Some(chat),
-            Event::Interrupted | Event::Topics { .. } | Event::Answered { .. } => {}
+
+            Event::Topics {
+                chat,
+                choices,
+                card,
+                offer,
+                ..
+            } => {
+                if chat.is_empty() {
+                    return;
+                }
+                c.remote_key = Some(chat.clone());
+                if !remote {
+                    if offer.is_some() {
+                        c.busy = false;
+                    }
+                    c.topic_card = card;
+                    c.offer = offer;
+                    self.update_topics(&chat, choices);
+                }
+            }
+            Event::Interrupted => {
+                c.busy = false;
+                c.running = false;
+                c.partial.clear();
+                for it in &mut c.items {
+                    if let Item::User { queued, .. } = it {
+                        *queued = false;
+                    }
+                }
+                self.say("interrupt_done", &[]);
+            }
             // A host's chat: its mode, its checkpoints, and its past turns as rows.
             Event::Mode { mode } => {
                 if let Some(m) = modes::Mode::parse(&mode) {
@@ -918,15 +716,68 @@ impl App {
                 let row = activity_row(c, &tools, checkpoint);
                 c.items.push(row);
             }
-            // A host's holder asks before Auto changes the model; the next message keeps it.
-            Event::Ask { text, .. } => c.notice(text, false),
-            Event::MessageId { id } => c.turn_msg = id,
-            // A host's holder: the note its model wrote (it is answered where it was asked).
-            Event::Handoff { note, .. } => c.notice(note, false),
-            // A host's holder says the branch's name in a note of its own.
-            Event::Branched { .. } | Event::HandoffDone { .. } => {}
+
+            Event::Ask {
+                id,
+                text,
+                choices,
+                option,
+            } => {
+                c.busy = false;
+                if remote {
+                    c.notice(text, false);
+                } else {
+                    c.acts.asks.push(actions::Ask {
+                        id,
+                        text,
+                        choices,
+                        option,
+                    });
+                }
+            }
+            Event::Answered { id, .. } => c.acts.asks.retain(|q| q.id != id),
+            Event::MessageId { .. } => {}
+            Event::Status { status } => c.acts.writing = status.is_some(),
+            Event::Handoff {
+                id,
+                action,
+                note,
+                model,
+            } => {
+                if remote {
+                    c.notice(note, false);
+                } else {
+                    c.acts.note = Some(actions::Note {
+                        id,
+                        action,
+                        model,
+                        text: note,
+                    });
+                }
+            }
+            Event::HandoffDone { id, .. } => {
+                if c.acts.note.as_ref().is_some_and(|n| n.id == id) {
+                    c.acts.note = None;
+                }
+            }
+            Event::Branched { chat, name } => {
+                if !remote && c.is_ready() && std::mem::take(&mut c.follow_branch) {
+                    let note = c.items.last().and_then(|i| {
+                        if let Item::Notice { text, .. } = i {
+                            Some(text.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    self.open_saved_chat(&chat);
+                    self.chat.branch_notice = Some(note.unwrap_or(name));
+                }
+            }
             // A host's chat: which message of its topic the last one shown is.
-            Event::Turn { topic, n, .. } => c.acts.turn_seen(&mut c.items, topic, n),
+            Event::Turn { topic, n, cid } => {
+                c.acts
+                    .turn_seen(&mut c.items, topic, n, if remote { None } else { cid })
+            }
             Event::Rewound { topic, n } => {
                 c.rewound(&topic, n);
             }
@@ -936,19 +787,19 @@ impl App {
                 }
             }
             Event::SandboxUnavailable { why } => {
+                c.running = false;
                 c.busy = false;
                 c.partial.clear();
                 c.sandbox_card = Some(why.clone());
-                c.acts.pause_replay();
                 self.log(format!(
                     "the sandbox could not start: {}",
                     fmt::clip(&why, 300)
                 ));
             }
             Event::Error { message } => {
+                c.running = false;
                 c.busy = false;
                 c.partial.clear();
-                c.acts.pause_replay();
                 c.notice(
                     format!(
                         "Something went wrong while talking to {who}. It may help to try again."
@@ -984,103 +835,19 @@ impl App {
 
     // ---- sending ----
 
-    /// Open this chat's topic index the first time it is needed (`[topics] enabled`, local only).
-    fn open_topics(&mut self) {
-        if self.chat.topics.is_some() || self.is_remote() {
-            return;
+    fn line(&mut self, text: &str) {
+        if self.is_remote() {
+            return self.remote_line(text);
         }
-        let Some(ws) = self.ws().cloned() else { return };
-        if let Ok(cfg) = prism_core::config::Config::load(&ws) {
-            if cfg.topics.enabled {
-                self.chat.topics =
-                    prism_core::topics::Topics::open(&ws, &cfg.topics, &cfg.backend, None).ok();
-            }
+        if text.starts_with("/msg:branch ") {
+            self.chat.follow_branch = true;
         }
-    }
-
-    /// A line for topics: the answer to an offer, or one of its commands. False when it is neither.
-    fn topics_line(&mut self, line: &str) -> bool {
-        if prism_core::topics::is_edit_command(line) && self.chat.busy {
-            self.chat
-                .notice("Wait until the answer is finished, then try again.", false);
-            return true;
-        }
-        let Some(t) = self.chat.topics.as_mut() else {
-            return false;
-        };
-        let reply = if t.waiting() {
-            t.answer(line)
-        } else if line.starts_with('/') {
-            t.command(line)
-        } else {
-            None
-        };
-        match reply {
-            Some(r) => {
-                let edited = prism_core::topics::is_edit_command(line);
-                self.topics_apply(r);
-                if edited {
-                    // Moved and deleted messages show as their one-line notes.
-                    let said = self.chat.items.pop();
-                    self.chat_after_edit();
-                    self.chat.items.extend(said);
-                }
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Do what topics asked for: its lines as notices, the switch of thread, a restart that takes
-    /// new readable folders, text for the next message, and the message itself.
-    fn topics_apply(&mut self, reply: prism_core::topics::Reply) {
-        use prism_core::topics::Switch;
-        // C-03: one block for what topics says; the topic itself as a divider when it changes.
-        if !reply.say.is_empty() {
-            self.chat.notice(reply.say.join("\n"), false);
-        }
-        if let Some(label) = &reply.topic {
-            if self.chat.shown_topic.as_ref() != Some(label) {
-                if self.chat.shown_topic.is_some() {
-                    self.chat
-                        .items
-                        .push(Item::Divider(format!("Topic: {label}")));
-                }
-                self.chat.shown_topic = Some(label.clone());
-            }
-        }
-        if let Some(sw) = &reply.switch {
-            if let Conn::Ready(c) = &self.chat.conn {
-                c.close();
-            }
-            self.chat.conn = Conn::None;
-            self.chat.busy = false;
-            self.chat.session_id = match sw {
-                Switch::Resume(s) => s.clone(),
-                Switch::Fresh => String::new(),
-            };
-        }
-        if reply.restart {
-            self.restart_chat();
-        }
-        if let Some(text) = reply.attach {
-            self.chat.forced.push(("topics".into(), text));
-        }
-        if let Some(text) = reply.send {
-            self.chat.shown = reply.shown;
-            self.place();
-            self.message(text, false);
-        }
-        if let Some(again) = reply.again {
-            self.chat.input = again;
-            self.submit_chat();
-        }
+        self.local_line(text);
     }
 
     pub(crate) fn submit_chat(&mut self) {
-        self.open_topics();
         let text = self.chat.input.trim().to_string();
-        let asked = self.chat.topics.as_ref().is_some_and(|t| t.waiting());
+        let asked = self.chat.offer.is_some();
         if text.is_empty() && !asked {
             return;
         }
@@ -1102,251 +869,25 @@ impl App {
                 text = format!("/msg:edit {} {text}", n + 1);
             }
         }
-        if self.action_line(&text) {
-            return;
-        }
         if self.front_end_command(&text) {
             return;
         }
-        if let Some(q) = modes::web_question(&text) {
-            if q.is_empty() {
-                self.chat.notice("Type your question after /web.", false);
-            } else {
-                let q = q.to_string();
-                self.message(q, true);
-            }
-            return;
-        }
-        if self.topics_line(&text) {
-            return;
-        }
+
         if let Some(cmd) = text.strip_prefix('/') {
-            self.slash(cmd);
-            return;
+            return self.slash(cmd);
         }
-        if let Some(r) = self
-            .chat
-            .topics
-            .as_mut()
-            .map(|t| t.message(&text, prism_core::topics::now()))
-        {
-            self.topics_apply(r);
-            return;
-        }
-        self.message(text, false);
-    }
-
-    /// One message: `/web` is research, anything else a plain chat turn (a message sent while a
-    /// turn runs joins it, on the profile it has).
-    fn message(&mut self, text: String, web: bool) {
-        self.message_as(text, web, true)
-    }
-
-    /// [`Self::message`]; `route` false runs it on the chosen model without Auto's question (an
-    /// Edit, a Resend or a replayed message: choosing it was the consent).
-    fn message_as(&mut self, text: String, web: bool, route: bool) {
-        // Changed gate files not answered for: put back before anything else runs.
-        if self.chat.gates.is_some() {
-            self.answer_gates(false);
-        }
-        let mut text = text;
-        // A handoff note rides with the first message of the fresh session.
-        if let Some(seed) = self.chat.topics.as_mut().and_then(|t| t.take_seed()) {
-            if self.chat.shown.is_none() {
-                self.chat.shown = Some(text.clone());
-            }
-            text = format!("{seed}\n\n{text}");
-        }
-        let mut prompt = text.clone();
-        if !self.chat.forced.is_empty() {
-            let mut parts: Vec<String> = std::mem::take(&mut self.chat.forced)
-                .into_iter()
-                .map(|(_, w)| w)
-                .collect();
-            parts.push(text);
-            prompt = parts.join("\n\n");
-        }
+        let mut parts: Vec<_> = std::mem::take(&mut self.chat.forced)
+            .into_iter()
+            .map(|(_, w)| w)
+            .collect();
+        parts.push(text.clone());
+        let prompt = parts.join("\n\n");
         if self.is_remote() {
-            // The host runs it: its catalogue, its auth, its profiles.
-            return self.remote_message(&text_for_router(&prompt), prompt, web, None);
-        }
-        // A message that waits for Auto goes on as it is when another one comes.
-        let mine = self.chat.shown.take();
-        self.release_held();
-        self.chat.shown = mine;
-        self.load_mode();
-        if !web && self.chat.mode.mode == modes::Mode::Plan {
-            return self.plan_message(&prompt);
-        }
-        let kind = if web {
-            Kind::Research
-        } else if self.chat.busy {
-            self.chat.kind()
+            self.remote_message(&text, prompt, false, None);
         } else {
-            self.chat.mode.mode.kind()
-        };
-        self.chat.last_route = Some(kind);
-        if route && kind != Kind::Research && !self.chat.busy && self.auto_route(&prompt, kind) {
-            return;
-        }
-        self.send_as(kind, &prompt);
-        self.save_profile();
-    }
-
-    /// On Auto, ask the router (off the drawing thread) which size fits the message; it is held
-    /// until the answer. False: not on Auto, the message goes now.
-    fn auto_route(&mut self, prompt: &str, kind: Kind) -> bool {
-        let Some(ws) = self.ws().cloned() else {
-            return false;
-        };
-        let Ok(cfg) = prism_core::config::Config::load(&ws) else {
-            return false;
-        };
-        if !prism_core::autoroute::is_auto(&cfg, self.chat.model_override.as_deref())
-            || cfg.chat.router.trim() == "off"
-        {
-            return false;
-        }
-        let topic = self.chat.topics.as_ref().map(|t| t.index.current().clone());
-        let text = text_for_router(prompt);
-        let recent = topic
-            .as_ref()
-            .map(|t| prism_core::autoroute::recent(&t.messages, &text))
-            .unwrap_or_default();
-        let tokens = self
-            .chat
-            .context_tokens
-            .filter(|t| *t > 0)
-            .or_else(|| topic.as_ref().map(|t| t.tokens))
-            .unwrap_or(0);
-        let current = prism_core::autoroute::current(&cfg, self.chat.auto_model.as_deref());
-        // What this window knows: the model, the tokens and when the topic was last used.
-        let facts = prism_core::autoroute::Facts {
-            model: current,
-            tokens,
-            cache_age_secs: topic
-                .as_ref()
-                .filter(|t| t.last_used > 0)
-                .map(|t| prism_core::topics::now().saturating_sub(t.last_used)),
-            ..Default::default()
-        };
-        self.chat.route_gen += 1;
-        let gen = self.chat.route_gen;
-        self.chat.routing = Some((
-            gen,
-            Held {
-                prompt: prompt.to_string(),
-                kind,
-                shown: self.chat.shown.take(),
-                placed: self.chat.placed.take(),
-            },
-        ));
-        let bus = self.bus.clone();
-        std::thread::spawn(move || {
-            let d = prism_core::autoroute::route(&ws, &cfg, &text, &recent, &facts);
-            bus.send(Msg::Routed(gen, d));
-        });
-        true
-    }
-
-    /// The router's answer for the held message `gen`.
-    pub(crate) fn on_routed(&mut self, gen: u64, d: Option<prism_core::autoroute::Decision>) {
-        use prism_core::autoroute::Decision;
-        if self.chat.routing.as_ref().is_none_or(|(g, _)| *g != gen) {
-            return;
-        }
-        let Some((_, held)) = self.chat.routing.take() else {
-            return;
-        };
-        match d {
-            Some(Decision::Ask(offer)) => self.chat.switch_card = Some((offer, held)),
-            Some(Decision::Switch(to)) => {
-                self.chat.auto_model = Some(to);
-                self.send_held(held);
-            }
-            Some(Decision::Stay) | None => self.send_held(held),
+            self.local_line(&prompt);
         }
     }
-
-    fn send_held(&mut self, held: Held) {
-        self.chat.shown = held.shown;
-        self.chat.placed = held.placed;
-        self.send_as(held.kind, &held.prompt);
-        self.save_profile();
-    }
-
-    /// Send what waits for Auto (the router or the switch card) as it is.
-    fn release_held(&mut self) {
-        if let Some((_, held)) = self.chat.routing.take() {
-            self.send_held(held);
-        }
-        if self.chat.switch_card.is_some() {
-            self.answer_switch(false);
-        }
-    }
-
-    /// The person's answer to the switch card.
-    fn answer_switch(&mut self, switch: bool) {
-        let Some((offer, held)) = self.chat.switch_card.take() else {
-            return;
-        };
-        if switch {
-            self.chat.auto_model = Some(offer.to.clone());
-        }
-        let note = prism_core::autoroute::answered(self.ws(), &offer, switch);
-        self.chat.notice(note, false);
-        self.send_held(held);
-    }
-
-    /// Auto's switch card: the question with its cost, the message that waits, and Switch or
-    /// Keep. Needs-you colours: nothing goes on until the person answers (or sends another
-    /// message, which keeps the model).
-    fn switch_card(&mut self, ui: &mut Ui) {
-        let Some((offer, held)) = &self.chat.switch_card else {
-            return;
-        };
-        let (text, yes, keep) = (offer.text.clone(), offer.switch.clone(), offer.keep.clone());
-        let shown = held
-            .shown
-            .clone()
-            .unwrap_or_else(|| text_for_router(&held.prompt));
-        let t = *theme::current(ui.ctx());
-        let mut answer = None;
-        egui::Frame::new()
-            .fill(t.needs_you.bg)
-            .stroke(egui::Stroke::new(1.0, t.needs_you.border))
-            .corner_radius(theme::RADIUS_CARD)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui.horizontal(|ui| {
-                    chip_icon(ui, Some(Icon::Error), "Needs you", &t.needs_you);
-                    ui.add(egui::Label::new(RichText::new(&text).color(t.text_primary)).wrap());
-                });
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Your message: {}", fmt::clip(&shown, 120)))
-                            .text_style(theme::dense())
-                            .color(t.text_secondary),
-                    )
-                    .truncate(),
-                );
-                ui.horizontal(|ui| {
-                    if primary_button(ui, &yes).clicked() {
-                        answer = Some(true);
-                    }
-                    if button(ui, &keep).clicked() {
-                        answer = Some(false);
-                    }
-                });
-            });
-        if let Some(a) = answer {
-            self.answer_switch(a);
-        }
-    }
-
-    /// What this chat says about a message the host runs: a profile it already knows and `/web`.
     fn send_opts(&mut self, web: bool, profile: Option<Kind>) -> SendOpts {
         SendOpts {
             profile,
@@ -1365,11 +906,13 @@ impl App {
         self.chat.last_route = None;
         self.chat.items.push(Item::User {
             text: shown.to_string(),
+            cid: None,
             queued: false,
             when: clock(),
             turn: None,
         });
         match self.chat.conn {
+            Conn::Local(_) => unreachable!(),
             Conn::Ready(_) => self.send_now_with(&prompt, opts),
             Conn::Starting => self.chat.pending.push((prompt, opts)),
             Conn::None | Conn::Failed => {
@@ -1379,230 +922,18 @@ impl App {
         }
     }
 
-    /// Keep the profile in use with the chat's session id.
-    fn save_profile(&self) {
-        // A chat on another computer keeps its profile there.
-        if self.is_remote() {
-            return;
-        }
-        if let Some(ws) = self.ws() {
-            modes::save(
-                ws,
-                &self.chat.session_id,
-                &modes::Saved {
-                    profile: self.chat.profile.as_ref().map(|p| p.0),
-                },
-            );
-        }
-    }
-
-    /// Send `prompt` on the profile of `kind`, restarting the session first only when it differs.
-    fn send_as(&mut self, kind: Kind, prompt: &str) {
-        self.ensure_profile(kind);
-        if kind == Kind::Code && self.chat.code_turn.is_none() {
-            if let Some(ws) = self.ws().cloned() {
-                let key = mode_key(&self.chat);
-                let (turn, note) =
-                    prism_core::checkpoint::CodeTurn::begin(&ws, &key, &mut self.chat.mode);
-                if let Some(n) = note {
-                    self.chat.notice(n, false);
-                }
-                self.chat.code_turn = Some(turn);
-            }
-        }
-        self.send_text(prompt);
-    }
-
-    /// The chat's kept mode, the first time it is needed.
-    fn load_mode(&mut self) {
-        if self.chat.mode_loaded || self.is_remote() {
-            return;
-        }
-        let Some(ws) = self.ws().cloned() else { return };
-        self.chat.mode_loaded = true;
-        self.chat.mode = modes::chat_mode(&ws, &mode_key(&self.chat));
-    }
-
-    /// Switch the chat to the mode `word` (`ask`, `code`, `plan [kind]`). A chat on another
-    /// computer is switched there.
     pub(crate) fn set_mode(&mut self, word: &str) {
-        if self.is_remote() {
-            // The host's chat reads `/code` and the like itself.
-            if let Conn::Ready(c) = &self.chat.conn {
-                let _ = c.send(&format!("/{}", word.trim()));
-            } else {
-                self.chat
-                    .notice("Send your first message, then switch the mode.", false);
-            }
-            return;
-        }
-        self.load_mode();
-        let Some(ws) = self.ws().cloned() else { return };
-        let key = mode_key(&self.chat);
-        let msg = match modes::switch(&ws, &key, &mut self.chat.mode, word) {
-            Ok((note, _)) => note,
-            Err(e) => e,
-        };
-        let text = prism_core::templates::message(Some(&ws), msg, &[]);
-        self.chat.notice(text, false);
+        self.line(&format!("/{}", word.trim()));
     }
 
-    /// Undo a Code turn (`None`: the last one that can be).
     pub(crate) fn undo_turn(&mut self, turn: Option<&str>) {
-        if self.is_remote() {
-            if let Conn::Ready(c) = &self.chat.conn {
-                let line = format!("/undo {}", turn.unwrap_or("")).trim().to_string();
-                let _ = c.send(&line);
-            }
-            return;
-        }
-        let Some(ws) = self.ws().cloned() else { return };
-        if self.chat.busy || self.chat.code_turn.is_some() {
-            let text = prism_core::templates::message(Some(&ws), "undo_wait", &[]);
-            return self.chat.notice(text, false);
-        }
-        let key = mode_key(&self.chat);
-        let (text, undone) = modes::undo_turn(&ws, &key, turn);
-        let failed = undone.is_none();
-        if let Some((id, _)) = undone {
-            self.chat.undone(&id);
-            self.context.dirty = true;
-        }
-        self.chat.notice(text, failed);
-    }
-
-    /// A Plan-mode message: the planner answers it off the drawing thread.
-    fn plan_message(&mut self, prompt: &str) {
-        let Some(ws) = self.ws().cloned() else { return };
-        if self.chat.planning {
-            let text = prism_core::templates::message(Some(&ws), "plan_wait", &[]);
-            return self.chat.notice(text, false);
-        }
-        let shown = self
-            .chat
-            .shown
-            .take()
-            .unwrap_or_else(|| text_for_router(prompt));
-        let turn = self.chat.placed.take();
-        self.chat.items.push(Item::User {
-            text: shown,
-            queued: false,
-            when: clock(),
-            turn,
-        });
-        self.chat.planning = true;
-        self.chat.busy = true;
-        self.chat.busy_from = Some(std::time::Instant::now());
-        self.chat.last_route = None;
-        let (bus, typed) = (self.bus.clone(), prompt.to_string());
-        let (plan, kind, model) = (
-            self.chat.mode.plan.clone(),
-            self.chat.mode.plan_kind(&ws),
-            self.chat.session_model(),
-        );
-        std::thread::spawn(move || {
-            let r = prism_core::plan::chat_message(
-                &ws,
-                plan.as_deref(),
-                kind,
-                &typed,
-                model.as_deref(),
-                &mut |_| {},
-            )
-            .map_err(|e| format!("{e:#}"));
-            bus.send(Msg::Planned(r));
-        });
-    }
-
-    /// The planner's answer.
-    pub(crate) fn on_planned(&mut self, r: Result<prism_core::plan::ChatReply, String>) {
-        self.chat.planning = false;
-        self.chat.busy = false;
-        match r {
-            Ok(reply) => {
-                if let Some(ws) = self.ws().cloned() {
-                    let key = mode_key(&self.chat);
-                    self.chat.mode.planned(&ws, &key, &reply);
-                }
-                self.chat.cost += reply.cost;
-                self.chat.items.push(Item::Assistant {
-                    text: reply.text.clone(),
-                    when: clock(),
-                });
-                if let Some(e) = reply.error {
-                    self.chat.notice(e, true);
-                }
-            }
-            Err(e) => {
-                self.log(format!("the planner failed: {}", fmt::clip(&e, 300)));
-                self.chat.notice(e, true);
-            }
+        if let Some(id) = turn.filter(|_| !self.is_remote()) {
+            self.control(json!({"cmd":"undo","checkpoint":id}));
+        } else {
+            self.line(format!("/undo {}", turn.unwrap_or("")).trim());
         }
     }
-
-    /// A Code turn changed Prism's own settings files: put them back (the default) or keep.
-    fn gates_card(&mut self, ui: &mut Ui) {
-        let Some((files, _)) = &self.chat.gates else {
-            return;
-        };
-        let text = prism_core::templates::message(
-            None,
-            "gates_changed_chat",
-            &[("files", &files.join(", "))],
-        );
-        let label = |k: &str| prism_core::templates::message(None, k, &[]);
-        let (restore, keep) = (label("gates_restore"), label("gates_keep"));
-        let t = *theme::current(ui.ctx());
-        let mut answer = None;
-        egui::Frame::new()
-            .fill(t.needs_you.bg)
-            .stroke(egui::Stroke::new(1.0, t.needs_you.border))
-            .corner_radius(theme::RADIUS_CARD)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui.horizontal(|ui| {
-                    chip_icon(ui, Some(Icon::Error), "Needs you", &t.needs_you);
-                    ui.add(egui::Label::new(RichText::new(&text).color(t.text_primary)).wrap());
-                });
-                ui.horizontal(|ui| {
-                    if primary_button(ui, &restore).clicked() {
-                        answer = Some(false);
-                    }
-                    if button(ui, &keep).clicked() {
-                        answer = Some(true);
-                    }
-                });
-            });
-        if let Some(keep) = answer {
-            self.answer_gates(keep);
-        }
-    }
-
-    fn answer_gates(&mut self, keep: bool) {
-        let Some((_, copy)) = self.chat.gates.take() else {
-            return;
-        };
-        let Some(ws) = self.ws().cloned() else { return };
-        if !keep {
-            if let Err(e) = copy.restore(&ws) {
-                let text = prism_core::templates::message(
-                    Some(&ws),
-                    "undo_failed",
-                    &[("why", &format!("{e:#}"))],
-                );
-                self.chat.notice(text, true);
-            }
-        }
-        let key = if keep { "gates_kept" } else { "gates_put_back" };
-        let text = prism_core::templates::message(Some(&ws), key, &[]);
-        self.chat.notice(text, false);
-    }
-
-    /// The mode switch beside the model chip: Ask, Code, Plan.
     fn mode_chip(&mut self, ui: &mut Ui) {
-        self.load_mode();
         let now = self.chat.mode.mode;
         let mut next = None;
         ui.horizontal(|ui| {
@@ -1623,41 +954,6 @@ impl App {
         if let Some(m) = next {
             self.set_mode(m.word());
         }
-    }
-
-    fn send_text(&mut self, prompt: &str) {
-        let shown = self.chat.shown.take().unwrap_or_else(|| {
-            prompt
-                .rsplit("</context>\n\n")
-                .next()
-                .unwrap_or(prompt)
-                .to_string()
-        });
-        let turn = self.chat.placed.take();
-        self.chat.items.push(Item::User {
-            text: shown,
-            queued: false,
-            when: clock(),
-            turn,
-        });
-        match &self.chat.conn {
-            Conn::Ready(_) => self.send_now(prompt),
-            Conn::Starting => {
-                self.chat
-                    .pending
-                    .push((prompt.to_string(), SendOpts::default()));
-            }
-            Conn::None | Conn::Failed => {
-                self.chat
-                    .pending
-                    .push((prompt.to_string(), SendOpts::default()));
-                self.restart_chat();
-            }
-        }
-    }
-
-    fn send_now(&mut self, prompt: &str) {
-        self.send_now_with(prompt, SendOpts::default());
     }
 
     fn send_now_with(&mut self, prompt: &str, opts: SendOpts) {
@@ -1694,7 +990,7 @@ impl App {
                 self.chat.conn = Conn::None;
                 self.log(format!("send failed: {e:#}"));
                 self.chat.pending.push((prompt.to_string(), opts));
-                self.restart_chat();
+                self.start_remote_chat(false);
             }
         }
     }
@@ -1747,8 +1043,9 @@ impl App {
 
     fn slash(&mut self, cmd: &str) {
         let (name, arg) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
+
         match name {
-            "interrupt" => self.stop_chat(),
+            "interrupt" => self.chat.dialog = ChatDialog::Stop,
             "ask" | "code" | "plan" => self.set_mode(&format!("{name} {arg}")),
             "import" => self.set_mode("plan import"),
             "board" => self.show_main(crate::app::Main::Board),
@@ -1768,7 +1065,8 @@ impl App {
             "reload" => self.reload_everything(),
             "model" if arg.trim() == "auto" => {
                 self.chat.model_override = None;
-                self.chat.auto_model = None;
+
+                self.choose_chat_model();
                 self.chat
                     .notice("Back to Auto: Prism picks the model.", false);
             }
@@ -1776,13 +1074,10 @@ impl App {
             n if n.starts_with("skill:") || n.starts_with("rules:") || n.starts_with("design:") => {
                 self.add_context(n)
             }
-            _ => self.chat.notice(
-                format!("I don't know /{name}. Type / to see the commands."),
-                false,
-            ),
+
+            _ => self.line(&format!("/{cmd}")),
         }
     }
-
     pub(crate) fn remember(&mut self, fact: &str) {
         let Some(api) = self.api() else { return };
         self.writing_memory();
@@ -1814,21 +1109,16 @@ impl App {
     }
 
     pub(crate) fn stop_chat(&mut self) {
-        self.cancel_pending();
-        if let Conn::Ready(c) = &self.chat.conn {
-            c.interrupt();
-        }
-        self.chat.busy = false;
-        for it in &mut self.chat.items {
-            if let Item::User { queued, .. } = it {
-                *queued = false;
+        match &self.chat.conn {
+            Conn::Starting => {
+                self.cancel_pending();
+                self.chat.busy = false;
             }
+            Conn::Ready(c) => c.interrupt(),
+            Conn::Local(_) => self.control(json!({"cmd":"interrupt","ordered":true})),
+            _ => self.say("session_ended", &[]),
         }
-        self.chat
-            .notice("Stopped. You can send a new message.", false);
-        self.log("interrupted the running turn");
     }
-
     fn reset_chat(&mut self) {
         self.bus.chat_gen += 1;
         if let Conn::Ready(c) = &self.chat.conn {
@@ -1849,9 +1139,14 @@ impl App {
             self.start_remote_chat_as(false, true);
             return;
         }
+
+        if let Some(ws) = self.ws() {
+            let key = ws.root.display().to_string();
+            self.settings.chats.remove(&key);
+            self.settings.save(&self.cfg.config_dir);
+        }
         self.ensure_chat();
     }
-
     /// Reopen a saved chat (C-01): its topics, its conversation so far from the topic file, and
     /// its session, resumed with the next message.
     pub(crate) fn open_saved_chat(&mut self, chat: &str) {
@@ -1871,57 +1166,93 @@ impl App {
             self.toast("That chat could not be opened.");
             return;
         };
-        if let Some(id) = topic.filter(|id| topics.index.thread(id).is_some()) {
+
+        let select = topic.and_then(|id| topics.index.threads.iter().position(|t| t.id == id));
+        if let Some(id) = topic.filter(|_| select.is_some()) {
             topics.index.current = id.to_string();
             topics.pin(Some(id));
-            let _ = topics.index.save(&ws);
         }
+        let auto = self
+            .chat
+            .topics
+            .as_ref()
+            .is_some_and(|t| t.pinned().is_some() && t.index.chat == chat);
         self.reset_chat();
-        let key = topics.index.chat.clone();
-        let topic = topics.index.current.clone();
-        self.chat.items = items_from_blocks(topics.blocks(), &topic, |id| {
-            prism_core::checkpoint::can_undo(&ws.root, &key, id)
-        });
-        self.chat.session_id = topics.index.current().session.clone();
-        // A branch (or a topic an Edit cut) starts by forking the session it came from.
-        if self.chat.session_id.is_empty() {
-            self.chat.acts.start_from = topics.index.current().fork_from.clone();
-        }
-        self.chat.backend = topics.index.current().backend.clone();
-        self.chat.shown_topic = Some(topics.index.current().label.clone());
         self.chat.topics = Some(topics);
-        // The session resumes with the next message.
-        self.chat.started_once = true;
-        self.log(format!("reopened chat {chat}"));
+        self.chat.restore_blocks = true;
+        self.start_local();
+        if select.is_some() || auto {
+            self.control(json!({"cmd":"refresh_topics","pin":topic.unwrap_or("")}));
+        }
         self.show_main(crate::app::Main::Chat);
     }
 
-    /// After a topic edit on disk: the open chat reads its index again; when its topic is
-    /// another one now the session switches; the conversation is shown again from the file.
-    /// A deleted open chat becomes a new chat.
+    fn update_topics(&mut self, chat: &str, choices: Vec<prism_core::stream::TopicChoice>) {
+        let Some(ws) = self.ws().cloned() else { return };
+        let key = ws.root.display().to_string();
+        if self.settings.chats.get(&key).map(String::as_str) != Some(chat) {
+            self.settings.chats.insert(key, chat.to_string());
+            self.settings.save(&self.cfg.config_dir);
+        }
+        if self.chat.topics.is_none() {
+            let Ok(cfg) = prism_core::config::Config::load(&ws) else {
+                return;
+            };
+            self.chat.topics =
+                prism_core::topics::Topics::open_chat(&ws, &cfg.topics, &cfg.backend, chat);
+        }
+        if self.chat.restore_blocks && matches!(self.chat.conn, Conn::Starting) {
+            return;
+        }
+        if let Some(t) = self.chat.topics.as_mut() {
+            if !t.reload() {
+                return;
+            }
+            let pin = choices
+                .iter()
+                .find(|c| c.on)
+                .and_then(|c| c.key.parse::<usize>().ok())
+                .and_then(|n| t.index.threads.get(n.checked_sub(1)?))
+                .map(|t| t.id.clone());
+            t.pin(pin.as_deref());
+            if let Some(pin) = pin {
+                t.index.current = pin;
+            }
+            let label = t.index.current().label.clone();
+            if self
+                .chat
+                .shown_topic
+                .as_ref()
+                .is_some_and(|s| s != &label && !s.is_empty())
+            {
+                self.chat
+                    .items
+                    .push(Item::Divider(format!("Topic: {label}")));
+            }
+            self.chat.shown_topic = Some(label);
+        }
+    }
+
     pub(crate) fn chat_after_edit(&mut self) {
         let Some(t) = self.chat.topics.as_mut() else {
             return;
         };
-        let before = (t.index.current.clone(), t.index.current().session.clone());
         if !t.reload() {
-            self.new_chat();
-            return;
+            return self.new_chat();
         }
-        let now_on = (t.index.current.clone(), t.index.current().session.clone());
+        self.read_blocks();
+        self.control(json!({"cmd":"refresh_topics"}));
+    }
+
+    fn read_blocks(&mut self) {
+        let Some(t) = self.chat.topics.as_ref() else {
+            return;
+        };
+        let topic = t.index.current.clone();
         let blocks = t.blocks();
         let key = t.index.chat.clone();
         let label = t.index.current().label.clone();
-        if before != now_on {
-            if let Conn::Ready(c) = &self.chat.conn {
-                c.close();
-            }
-            self.chat.conn = Conn::None;
-            self.chat.busy = false;
-            self.chat.session_id = now_on.1;
-        }
         let root = self.ws().map(|w| w.root.clone());
-        let topic = now_on.0.clone();
         self.chat.items = items_from_blocks(blocks, &topic, |id| {
             root.as_ref()
                 .is_some_and(|r| prism_core::checkpoint::can_undo(r, &key, id))
@@ -2173,6 +1504,7 @@ impl App {
                                 if !user.is_empty() {
                                     let item = Item::User {
                                         text: user,
+                                        cid: None,
                                         queued: false,
                                         when: String::new(),
                                         turn: None,
@@ -2371,11 +1703,11 @@ impl App {
     /// Apply the card's answer.
     fn card_choose(&mut self, c: prism_core::topics::CardChoice) {
         self.chat.card = None;
-        if let Some(r) = self.chat.topics.as_mut().and_then(|t| t.choose(c)) {
-            self.topics_apply(r);
+
+        if let Some(card) = self.chat.topic_card.take() {
+            self.control(json!({"cmd":"topic","choice":c,"message":card.message}));
         }
     }
-
     /// The red Needs-you card of a sandbox that could not start (W11): the message was not run.
     /// "Run without it this once" lets the next call of this project go without it and sends the
     /// message again; "Cancel" leaves it unsent. Never run unsandboxed silently.
@@ -2448,7 +1780,8 @@ impl App {
     /// new message keeps the waiting one in the current topic).
     fn topic_card(&mut self, ui: &mut Ui) {
         use prism_core::topics::{CardChoice, CardForm, CardRow};
-        let Some(card) = self.chat.topics.as_ref().and_then(|t| t.card()) else {
+
+        let Some(card) = self.chat.topic_card.clone() else {
             self.chat.card = None;
             return;
         };
@@ -2703,7 +2036,12 @@ impl App {
             return;
         };
         let rows = t.selector();
-        let choices = t.offer_choices().filter(|_| t.card().is_none());
+
+        let choices = self
+            .chat
+            .offer
+            .clone()
+            .filter(|_| self.chat.topic_card.is_none());
         let now = t.index.current().label.clone();
         let mut line: Option<String> = None;
         let mut select_toggle = false;
@@ -2822,10 +2160,10 @@ impl App {
             // A leading marker means an answer to the offer (it may be empty).
             match l.strip_prefix('\u{1}') {
                 Some(answer) => {
-                    self.topics_line(answer);
+                    self.line(answer);
                 }
                 None => {
-                    self.topics_line(&l);
+                    self.line(&l);
                 }
             }
         }
@@ -2834,8 +2172,6 @@ impl App {
     fn chat_input(&mut self, ui: &mut Ui) {
         let who = self.answering();
         let t = *theme::current(ui.ctx());
-        self.switch_card(ui);
-        self.gates_card(ui);
         self.sandbox_card(ui);
         self.action_cards(ui);
         self.topic_card(ui);
@@ -3329,7 +2665,7 @@ fn theme_banner(ui: &mut Ui, t: &theme::Tokens, text: &str, buttons: impl FnOnce
     ui.add_space(theme::S2);
 }
 
-fn text_for_router(prompt: &str) -> String {
+fn visible_prompt(prompt: &str) -> String {
     prompt
         .rsplit("</context>\n\n")
         .next()
@@ -3402,6 +2738,7 @@ fn items_from_blocks(
                 if !user.is_empty() {
                     out.push(Item::User {
                         text: user,
+                        cid: None,
                         queued: false,
                         when: asked,
                         turn,
@@ -3860,85 +3197,6 @@ pub(crate) fn tool_summary(name: &str, input: &str) -> String {
     fmt::clip(&s.unwrap_or_else(|| input.to_string()), 120)
 }
 
-/// Load the setup and start a live session (on a worker thread).
-fn open(
-    ws: &Workspace,
-    resume: Option<&str>,
-    model: Option<&str>,
-    effort: Option<&str>,
-    kind: Kind,
-    hide: &[std::path::PathBuf],
-    from: Option<prism_core::topics::ForkFrom>,
-) -> anyhow::Result<(Started, std::sync::mpsc::Receiver<Event>)> {
-    let setup = Setup::load(ws)?;
-    let model_setting = model;
-    let (_, mut req) = setup.chat_session(ws, kind, model, resume, &[])?;
-    // Only the backend that ran the session can continue it; another starts fresh.
-    let mut pointer = false;
-    if let Some(f) = from {
-        let backend = req.spec.backend.clone();
-        if !prism_core::chatops::fork_spec(&mut req.spec, &f, &backend) {
-            req.spec.resume = None;
-            pointer = true;
-        }
-    }
-    if let Some(e) = effort {
-        req.spec.effort = e.to_string();
-    }
-    // The model chosen for the chat brings its own backend (a model of your own runs on pi).
-    let backend = setup.backend(Some(&req.spec.backend))?;
-    // The answer shows while it is written.
-    req.spec.meta.partial_text = true;
-    // The wall between chats: other chats' topic folders are hidden from the agent.
-    for p in hide {
-        let rel = p.strip_prefix(&ws.root).unwrap_or(p).display().to_string();
-        let rel = rel.replace('\\', "/");
-        req.spec.hide.push(p.display().to_string());
-        req.spec.deny.push(format!("Read(./{rel})"));
-        req.spec.deny.push(format!("Read(./{rel}/**)"));
-    }
-    // A saved chat of a backend that keeps no session (pi) goes on as a new conversation,
-    // pointed at the topic's file, the way its holder does.
-    if prism_core::backend::drop_unresumable(backend.as_ref(), &mut req.spec) {
-        pointer = true;
-    }
-    prism_core::backend::preflight(backend.as_ref(), &req.spec)?;
-    let model = req.spec.model.clone();
-    let limits = backend
-        .provider()
-        .map(|p| {
-            setup
-                .models
-                .catalogue()
-                .models(p)
-                .iter()
-                .filter(|m| m.context > 0)
-                .map(|m| (m.id.clone(), m.context))
-                .collect()
-        })
-        .unwrap_or_default();
-    let window = prism_core::settings::model_window(
-        &setup.config,
-        model_setting.unwrap_or(&setup.config.model),
-    );
-    let (control, events) = prism_core::session::start(&backend, &req)?.into_parts();
-    Ok((
-        Started {
-            control,
-            remote_key: None,
-            model,
-            limits,
-            window,
-            backend: req.spec.backend.clone(),
-            pointer,
-        },
-        events,
-    ))
-}
-
-#[allow(dead_code)]
-fn _bus_is_send(_: Bus) {}
-
 impl ChatState {
     pub fn input_text(&self) -> String {
         self.input.clone()
@@ -3954,13 +3212,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::desktop(dir.path());
         app.chat.conn = Conn::Starting;
-        app.send_text("first");
-        app.send_text("second");
-        app.on_chat_started(0, Err("failed".into()));
+        app.local_line("first");
+        app.local_line("second");
+        app.on_chat_ended(0);
         app.chat.conn = Conn::Starting;
-        app.send_text("first");
-        assert_eq!(app.chat.pending.len(), 1);
-        assert_eq!(app.chat.pending[0].0, "first");
+        app.local_line("first");
+        assert_eq!(app.chat.waiting.len(), 1);
+        assert_eq!(app.chat.waiting[0].1["text"], "first");
+    }
+
+    #[test]
+    fn stop_waits_for_the_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::desktop(dir.path());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        app.chat.conn = Conn::Local(tx);
+        app.chat.busy = true;
+        app.stop_chat();
+        assert!(app.chat.is_busy());
+        app.on_chat_event(0, Event::Interrupted);
+        assert!(!app.chat.is_busy());
     }
 
     #[test]
@@ -3968,47 +3239,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::desktop(dir.path());
         app.chat.conn = Conn::Starting;
-        app.send_text("cancel this");
+        app.local_line("cancel this");
         app.on_chat_started(1, Err("stale".into()));
         assert_eq!(
-            app.chat.pending.len(),
+            app.chat.waiting.len(),
             1,
             "an unrelated failure must not cancel it"
         );
         app.stop_chat();
-        assert!(app.chat.pending.is_empty());
-    }
-
-    /// A saved pi chat reopened with the session id it kept: pi keeps no session, so the chat
-    /// goes on as a new conversation pointed at its topic's file instead of failing to start.
-    #[test]
-    fn a_saved_pi_chat_reopens_without_resuming() {
-        let dir = tempfile::tempdir().unwrap();
-        // Never the person's own settings: an isolated state folder (its own empty preferences).
-        std::env::set_var("PRISM_STATE_DIR", dir.path().join("state"));
-        let ws = Workspace::at(dir.path().join("p"));
-        std::fs::create_dir_all(&ws.root).unwrap();
-        prism_core::init::init(&ws.root).unwrap();
-        let cfg = std::fs::read_to_string(ws.config_path()).unwrap();
-        std::fs::write(
-            ws.config_path(),
-            cfg + "\n[models.qwen4]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"qwen4-35b-a3b\"\n",
-        )
-        .unwrap();
-        let (started, _events) = open(
-            &ws,
-            Some("pi-session-1"),
-            Some("qwen4"),
-            None,
-            Kind::Ask,
-            &[],
-            None,
-        )
-        .expect("a saved pi chat opens");
-        assert!(
-            started.pointer,
-            "the first message is pointed at the topic's file"
-        );
-        started.control.close();
+        assert!(app.chat.waiting.is_empty());
     }
 }

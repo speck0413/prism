@@ -613,7 +613,8 @@ struct Queued {
     opts: crate::modes::SendOpts,
 }
 
-fn new_cid() -> String {
+/// Unique across windows and processes, stable through retries of a send.
+pub fn new_cid() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

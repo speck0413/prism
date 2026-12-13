@@ -1,0 +1,216 @@
+//! One local viewer. Dropping its command sender closes the RPC pipe, never the holder.
+use super::*;
+use anyhow::{Context, Result};
+use prism_core::client::{Client, Msg as Reply};
+use prism_core::rpc::ErrorKind;
+use serde_json::{json, Value};
+use std::sync::mpsc::{self, Sender};
+use std::time::Duration;
+
+pub(crate) struct Request(pub &'static str, pub Value);
+
+pub(crate) enum Update {
+    Ready(Sender<Request>, bool, Vec<Event>),
+    Viewers(u32),
+    Model(String),
+    Failure(String),
+}
+
+impl App {
+    pub(super) fn start_local(&mut self) {
+        let Some(ws) = self.ws() else { return };
+        let path = ws.root.clone();
+        let chat = self.current_chat_id().unwrap_or_else(|| "new".into());
+        self.chat.started_once = true;
+        self.chat.gen += 1;
+        self.chat.conn = Conn::Starting;
+        let (bus, gen, cli) = (self.bus.clone(), self.chat.gen, self.cfg.cli.clone());
+        std::thread::spawn(move || {
+            let run = || -> Result<()> {
+                let client = Client::local(&cli.context("missing prism CLI")?)?;
+                let result = watch(
+                    &client,
+                    path.to_str().context("invalid path")?,
+                    &chat,
+                    &bus,
+                    gen,
+                );
+                client.close();
+                result
+            };
+            if let Err(e) = run() {
+                bus.send(Msg::Holder(gen, Update::Failure(format!("{e:#}"))));
+            }
+            bus.send(Msg::ChatEnded(gen));
+        });
+    }
+
+    pub(crate) fn on_holder(&mut self, gen: u64, update: Update) {
+        if gen != self.chat.gen {
+            return;
+        }
+        match update {
+            Update::Ready(tx, busy, history) => {
+                // Replay as one UI update so a partial history cannot be acted on.
+                self.chat.items.clear();
+                self.chat.acts = Default::default();
+                self.chat.running = false;
+                for event in history {
+                    self.on_chat_event(gen, event);
+                }
+                self.chat.conn = Conn::Local(tx);
+                self.chat.busy = busy;
+                if !busy && self.chat.restore_blocks {
+                    self.read_blocks();
+                }
+                if let Some(note) = self.chat.branch_notice.take() {
+                    self.chat.notice(note, false);
+                }
+                self.chat.restore_blocks = false;
+                for request in std::mem::take(&mut self.chat.waiting) {
+                    self.request(request);
+                }
+            }
+            Update::Viewers(n) => self.chat.viewers = n,
+            Update::Model(model) => {
+                if !self.chat.waiting.iter().any(|q| q.0 == "session.model") {
+                    self.chat.model_override = (!model.is_empty()).then_some(model);
+                }
+            }
+            Update::Failure(why) => {
+                self.log(why);
+                self.chat.busy = false;
+                let text = prism_core::templates::message(self.ws(), "session_retry", &[]);
+                self.chat.notice(text, true);
+            }
+        }
+    }
+
+    pub(super) fn request(&mut self, request: Request) {
+        if request.0 == "session.send"
+            && request.1["text"]
+                .as_str()
+                .is_some_and(|s| !s.starts_with('/'))
+        {
+            self.chat.working();
+        }
+        match &self.chat.conn {
+            Conn::Local(tx) => {
+                if tx.send(request).is_err() {
+                    self.on_holder(self.chat.gen, Update::Failure("chat pipe closed".into()));
+                }
+            }
+            Conn::Starting => self.chat.waiting.push(request),
+            Conn::None | Conn::Failed => {
+                self.chat.waiting.push(request);
+                self.start_local();
+            }
+            Conn::Ready(_) => unreachable!("remote control"),
+        }
+    }
+
+    pub(super) fn control(&mut self, params: Value) {
+        self.request(Request("session.control", params));
+    }
+
+    pub(crate) fn choose_chat_model(&mut self) {
+        if self.is_remote() {
+            return;
+        }
+        let model = self.chat.model_override.as_deref().unwrap_or("auto");
+        self.request(Request(
+            "session.model",
+            json!({"model":model,"effort":self.chat.effort_override}),
+        ));
+    }
+
+    pub(crate) fn local_line(&mut self, text: &str) {
+        let mut params = json!({"text":text, "cid":prism_core::remote::new_cid()});
+        if let Some(model) = &self.chat.model_override {
+            params["model"] = json!(model);
+        }
+        if let Some(effort) = &self.chat.effort_override {
+            params["effort"] = json!(effort);
+        }
+        self.request(Request("session.send", params));
+    }
+}
+
+fn watch(client: &Client, path: &str, chat: &str, bus: &Bus, gen: u64) -> Result<()> {
+    let result = client.call(
+        "session.start",
+        json!({"path":path,"chat":chat,"routed":true}),
+    )?;
+    let id = result["id"].as_str().context("missing session id")?;
+    let stream = client
+        .start(
+            "session.attach",
+            json!({"path":path,"id":id,"from_seq":0,"sync":true}),
+        )
+        .context("attach failed")?;
+    let mut last = 0;
+    let mut history = Vec::new();
+    let (tx, rx) = mpsc::channel::<Request>();
+    let mut tx = Some(tx);
+    let update = |u| bus.send(Msg::Holder(gen, u));
+    loop {
+        match stream.rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(Reply::Note { method, params }) => match method.as_str() {
+                "session.event" => {
+                    let seq = params["seq"].as_u64().context("missing event sequence")?;
+                    if seq > last {
+                        last = seq;
+                        if let Ok(event) = serde_json::from_value(params["event"].clone()) {
+                            if tx.is_some() {
+                                history.push(event);
+                            } else {
+                                bus.send(Msg::Chat(gen, event));
+                            }
+                        }
+                    }
+                }
+                "session.synced" => {
+                    if let Some(tx) = tx.take() {
+                        update(Update::Ready(
+                            tx,
+                            params["busy"] == true,
+                            std::mem::take(&mut history),
+                        ));
+                    }
+                }
+                "session.viewers" => update(Update::Viewers(
+                    params["viewers"].as_u64().unwrap_or(1) as u32,
+                )),
+                "session.model" => {
+                    if let Some(pin) = params["model"].as_str() {
+                        update(Update::Model(pin.into()));
+                    }
+                }
+                _ => {}
+            },
+            Ok(Reply::Done(Ok(_))) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            _ => anyhow::bail!("session stream lost"),
+        }
+        match rx.try_recv() {
+            Ok(Request(method, mut params)) => {
+                params["path"] = json!(path);
+                params["id"] = json!(id);
+                // Keep the same CID and FIFO position across transient lock contention.
+                let mut result = client.call(method, params.clone());
+                if matches!(&result,Err(prism_core::client::CallError::Rpc(e)) if e.kind==ErrorKind::SessionRetry)
+                {
+                    let text = prism_core::templates::message(None, "session_pending", &[]);
+                    bus.send(Msg::Chat(gen, Event::Note { text }));
+                    std::thread::sleep(Duration::from_millis(200));
+                    result = client.call(method, params);
+                }
+                if let Err(e) = result {
+                    update(Update::Failure(e.to_string()));
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}

@@ -28,6 +28,8 @@ type Opener<T> = Arc<dyn Fn(&T) + Send + Sync>;
 pub struct AppConfig {
     /// Where settings and recent folders live (the user's config folder).
     pub config_dir: PathBuf,
+    /// The companion CLI that runs local chat holders.
+    pub cli: Option<PathBuf>,
     /// A folder to open at start.
     pub workspace: Option<PathBuf>,
     /// The "Open folder" dialog; `None` when the person cancels.
@@ -56,6 +58,7 @@ impl AppConfig {
                 base.join("prism-gui")
             },
             workspace: None,
+            cli: prism_core::setup::cli_exe(),
             pick_folder: Arc::new(crate::os::pick_folder),
             open_url: Arc::new(|u: &str| crate::os::open_with_default(u)),
             open_path: Arc::new(|p: &Path| crate::os::open_path(p)),
@@ -96,12 +99,7 @@ pub(crate) enum Msg {
     RunAnswered(Result<(prism_core::run::Outcome, Vec<String>), String>),
     /// A turn of "Plan it with me": a piece of the answer, or the whole of it.
     Plan(u64, PlanMsg),
-    /// Auto's router answered for the held message of this number.
-    Routed(u64, Option<prism_core::autoroute::Decision>),
-    /// The planner answered a Plan-mode message.
-    Planned(Result<prism_core::plan::ChatReply, String>),
-    /// The chat's model wrote the handoff note of this number (or why it could not).
-    NoteReady(u64, Result<String, String>),
+    Holder(u64, crate::views::chat::holder::Update),
 }
 
 /// A problem in plain English, with what is underneath for the Details log.
@@ -517,9 +515,13 @@ impl App {
         self.ws.as_ref().is_some_and(|w| w.api.is_remote())
     }
 
-    /// "2 viewing" when more than one person looks at the remote chat.
+    /// "2 viewing" when more than one person looks at the chat.
     pub fn viewing(&self) -> Option<u32> {
-        let n = self.api().filter(|a| a.is_remote())?.viewers();
+        let n = if self.is_remote() {
+            self.api()?.viewers()
+        } else {
+            self.chat.viewers
+        };
         (n > 1).then_some(n)
     }
 
@@ -835,9 +837,12 @@ impl App {
 
     fn pump(&mut self, ctx: &egui::Context) {
         while let Ok((gen, chat, m)) = self.rx.try_recv() {
-            // These jobs outlive profile restarts, but belong to one conversation.
+            // Holder replies and hints belong to the conversation that requested them.
             if chat != self.bus.chat_gen
-                && matches!(m, Msg::Routed(..) | Msg::Planned(_) | Msg::NoteReady(..))
+                && matches!(
+                    m,
+                    Msg::Holder(..) | Msg::Chat(..) | Msg::ChatEnded(_) | Msg::Hints(_)
+                )
             {
                 continue;
             }
@@ -871,9 +876,7 @@ impl App {
                 Msg::ChatStarted(g, r) => self.on_chat_started(g, r),
                 Msg::Chat(g, e) => self.on_chat_event(g, e),
                 Msg::ChatEnded(g) => self.on_chat_ended(g),
-                Msg::Routed(g, d) => self.on_routed(g, d),
-                Msg::Planned(r) => self.on_planned(r),
-                Msg::NoteReady(g, r) => self.on_note_ready(g, r),
+                Msg::Holder(g, update) => self.on_holder(g, update),
                 Msg::Breakdown(r) => self.on_breakdown(r),
                 Msg::Hints(h) => self.on_hints(h),
                 Msg::Reloaded(r) => self.on_reloaded(r),
@@ -1221,6 +1224,7 @@ pub(crate) mod tests {
 
     pub(crate) fn desktop(root: &Path) -> App {
         let mut cfg = AppConfig::production();
+        cfg.cli = None;
         cfg.config_dir = root.join("config");
         cfg.registry = prism_core::registry::Registry::at(root);
         cfg.host_remote = false;
@@ -1266,15 +1270,13 @@ pub(crate) mod tests {
         let other = prism_core::topics::Topics::open(ws, &cfg.topics, &cfg.backend, None).unwrap();
         let old = app.bus.clone();
         app.open_saved_chat(&other.index.chat);
-        old.send(Msg::Planned(Ok(prism_core::plan::ChatReply {
-            id: "old-plan".into(),
-            text: "old answer".into(),
-            done: false,
-            cost: 0.0,
-            error: None,
-        })));
+        old.send(Msg::Chat(
+            1,
+            prism_core::stream::Event::Mode {
+                mode: "plan".into(),
+            },
+        ));
         app.pump(&app.bus.ctx.clone());
-        let mode = prism_core::modes::chat_mode(app.ws().unwrap(), &other.index.chat);
-        assert_eq!(mode.plan, None);
+        assert_ne!(app.chat.mode.mode, prism_core::modes::Mode::Plan);
     }
 }
