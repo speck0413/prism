@@ -85,8 +85,12 @@ enum ProjectsCommand {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create .prism/ in the current directory
-    Init,
+    /// Create the .prism folder in the current directory
+    Init {
+        /// List each new file and folder
+        #[arg(long)]
+        verbose: bool,
+    },
     /// Do what you ask in one session: your words go to the agent unchanged, the check judges the result
     Run {
         /// Your words; leave out with --continue to answer a run that stopped and asked
@@ -658,7 +662,7 @@ fn main() -> Result<()> {
     prism_core::compat::adopt_legacy_env();
     match Cli::parse().command {
         None => tui::run_or_help(|| Ok(Cli::command().print_help()?)),
-        Some(Command::Init) => commands::init(),
+        Some(Command::Init { verbose }) => commands::init(verbose),
         Some(Command::Run {
             request,
             model,

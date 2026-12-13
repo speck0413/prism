@@ -37,7 +37,7 @@ pub struct Line {
 }
 
 /// Where to read how to install Claude Code.
-pub const INSTALL_URL: &str = "https://docs.claude.com/en/docs/claude-code/setup";
+pub const INSTALL_URL: &str = "https://claude.com/claude-code";
 
 /// The lines for `ws`. `installed` and `signed_in` come from the caller (the window already asks
 /// `claude auth status`; `None` = not known yet).

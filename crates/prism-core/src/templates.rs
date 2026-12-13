@@ -402,7 +402,8 @@ pub fn write_defaults(ws: &Workspace) -> std::io::Result<Vec<std::path::PathBuf>
     let mut created = Vec::new();
     let owner: &[(&str, &str)] = if owner_pack(ws) { OWNER } else { &[] };
     for (name, text) in DEFAULTS.iter().chain(owner) {
-        let path = ws.dir().join("prompts").join(format!("{name}.md"));
+        let mut path = ws.dir().join("prompts");
+        path.extend(format!("{name}.md").split('/'));
         if path.exists() {
             continue;
         }

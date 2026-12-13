@@ -15,7 +15,7 @@ pub fn versions_dir() -> PathBuf {
     let data = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| crate::rpc::home_dir().map(|h| h.join(".local/share")))
+        .or_else(|| crate::rpc::home_dir().map(|h| h.join(".local").join("share")))
         .unwrap_or_else(|| PathBuf::from("."));
     data.join("claude").join("versions")
 }
@@ -40,13 +40,17 @@ fn on_path(name: &str) -> bool {
 }
 
 /// `~/.local/bin/claude` (`claude.exe` on Windows), where Claude Code installs itself.
-fn local_bin() -> Option<PathBuf> {
+fn bin_under(home: PathBuf) -> PathBuf {
     let name = if cfg!(windows) {
         "claude.exe"
     } else {
         "claude"
     };
-    crate::rpc::home_dir().map(|h| h.join(".local/bin").join(name))
+    home.join(".local").join("bin").join(name)
+}
+
+fn local_bin() -> Option<PathBuf> {
+    crate::rpc::home_dir().map(bin_under)
 }
 
 /// Where `claude` is found when it is not on PATH (a non-interactive SSH login has no
@@ -66,12 +70,16 @@ fn latest() -> Result<String> {
     if let Some(p) = fallback() {
         return Ok(p.display().to_string());
     }
-    bail!(
-        "claude is not on PATH and was not found at {} or in {}; install Claude Code or set \
-         $PRISM_CLAUDE_BIN or [backends.claude] cli",
-        local_bin().map_or("~/.local/bin/claude".into(), |p| p.display().to_string()),
-        versions_dir().display()
-    )
+    let bin = local_bin().unwrap_or_else(|| bin_under("~".into()));
+    bail!(crate::templates::message(
+        None,
+        "cli_claude_missing",
+        &[
+            ("bin", &bin.to_string_lossy()),
+            ("versions", &versions_dir().to_string_lossy()),
+            ("url", crate::checkup::INSTALL_URL),
+        ]
+    ))
 }
 
 /// For `doctor`: which fallback `binary` came from, when it is one.
@@ -81,7 +89,11 @@ pub fn fallback_note(binary: &str) -> Option<String> {
     }
     let p = std::path::Path::new(binary);
     if local_bin().is_some_and(|l| l == p) {
-        Some("claude is not on PATH; using ~/.local/bin/claude".into())
+        Some(crate::templates::message(
+            None,
+            "cli_claude_local",
+            &[("bin", &bin_under("~".into()).to_string_lossy())],
+        ))
     } else if p.starts_with(versions_dir()) {
         Some("claude is not on PATH; using the newest installed version".into())
     } else {

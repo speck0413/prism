@@ -54,29 +54,37 @@ pub(crate) fn workspace() -> Result<Workspace> {
     Ok(ws)
 }
 
-pub fn init() -> Result<()> {
+pub fn init(verbose: bool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let created = core_init::init(&cwd)?;
     prism_core::registry::record_local(&cwd);
+    let ws = Workspace::at(&cwd);
+    let say = |k: &str, v: &[(&str, &str)]| prism_core::templates::message(Some(&ws), k, v);
     if created.is_empty() {
-        println!("already initialised");
+        println!("{}", say("init_already", &[]));
+        return Ok(());
     }
-    for path in &created {
-        println!("created {}", path.display());
-    }
-    if !created.is_empty() {
-        let ws = Workspace::at(&cwd);
-        let say = |k: &str, v: &[(&str, &str)]| prism_core::templates::message(Some(&ws), k, v);
-        match prism_core::check::detect(&cwd) {
-            Some(f) => println!(
+    if verbose {
+        for path in &created {
+            println!(
                 "{}",
-                say(
-                    "init_check_found",
-                    &[("cmd", &f.cmd), ("from", &f.from), ("kind", f.kind.word())]
-                )
-            ),
-            None => println!("{}", say("init_check_none", &[])),
+                say("init_created", &[("path", &path.to_string_lossy())])
+            );
         }
+    }
+    println!(
+        "{}",
+        say("init_ready", &[("dir", &ws.dir().to_string_lossy())])
+    );
+    match prism_core::check::detect(&cwd) {
+        Some(f) => println!(
+            "{}",
+            say(
+                "init_check_found",
+                &[("cmd", &f.cmd), ("from", &f.from), ("kind", f.kind.word())]
+            )
+        ),
+        None => println!("{}", say("init_check_none", &[])),
     }
     Ok(())
 }
