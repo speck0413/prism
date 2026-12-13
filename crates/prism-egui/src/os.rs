@@ -52,3 +52,40 @@ pub fn pick_folder() -> Option<PathBuf> {
         .set_title("Choose a folder to work in")
         .pick_folder()
 }
+
+/// egui-winit translates clipboard text, but leaves images and file lists to us.
+pub fn paste_files() -> Vec<egui::DroppedFile> {
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        return vec![];
+    };
+    if let Ok(paths) = clipboard.get().file_list() {
+        if !paths.is_empty() {
+            return paths
+                .into_iter()
+                .map(|path| egui::DroppedFile {
+                    path: Some(path),
+                    ..Default::default()
+                })
+                .collect();
+        }
+    }
+    let Ok(image) = clipboard.get_image() else {
+        return vec![];
+    };
+    let mut bytes = Vec::new();
+    let mut png = png::Encoder::new(&mut bytes, image.width as u32, image.height as u32);
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Eight);
+    if png
+        .write_header()
+        .and_then(|mut w| w.write_image_data(&image.bytes))
+        .is_err()
+    {
+        return vec![];
+    }
+    vec![egui::DroppedFile {
+        name: "Clipboard.png".into(),
+        bytes: Some(bytes.into()),
+        ..Default::default()
+    }]
+}

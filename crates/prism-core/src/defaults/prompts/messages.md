@@ -171,6 +171,14 @@ attach_empty: This file is empty.
 attach_type: Choose a PDF, Word document (.docx), spreadsheet (.xlsx or .csv), slide deck (.pptx), PNG, JPEG, GIF, WebP or text file.
 attach_failed: The file could not be saved.
 attach_retry: Retry
+attach_button: Attach
+attach_paste: Paste files
+attach_clipboard: Copy a picture or file first.
+attach_remote: Open this project in the phone app to attach files to a remote chat.
+attach_remove: Remove {{name}}
+attach_open: Open {{name}}
+attach_wait: Wait for the files to finish saving.
+attach_saving: Saving…
 attach_limits: PDF, Office, pictures or text, up to 20 MB each.
 attach_fix: Retry or remove the failed file before sending.
 attach_invalid: This file could not be read. Check that it opens and has no password.

@@ -3091,3 +3091,80 @@ fn holder_reopens_a_live_chat_with_topics_disabled() {
     wait_until(&mut h, "next answer", |h| has(h, "echo second"));
     assert_eq!(prism_core::detached::list(&env.ws()).len(), 1);
 }
+
+#[test]
+fn attach_documents_and_paste_a_picture() {
+    use std::sync::Arc;
+    let env = Env::new();
+    env.init_workspace();
+    env.sign_in();
+    let mut cfg = env.config(true);
+    cfg.pick_files = Arc::new(|| {
+        ["sheet.pdf", "part.png", "spec.docx"]
+            .map(|name| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../prism-core/tests/fixtures/attachments")
+                    .join(name)
+            })
+            .to_vec()
+    });
+    cfg.paste_files = Arc::new(|| {
+        vec![egui::DroppedFile {
+            name: "Clipboard.png".into(),
+            bytes: Some(
+                include_bytes!("../../prism-core/tests/fixtures/attachments/part.png")
+                    .as_slice()
+                    .into(),
+            ),
+            ..Default::default()
+        }]
+    });
+    let mut h = env.prism(cfg);
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    h.input_mut().dropped_files.push(egui::DroppedFile {
+        name: "note.txt".into(),
+        bytes: Some(b"dropped".as_slice().into()),
+        ..Default::default()
+    });
+    wait_until(&mut h, "drop", |h| has(h, "Remove note.txt"));
+    click(&mut h, "Remove note.txt");
+    click(&mut h, "Attach");
+    wait_until(&mut h, "three attachments", |h| {
+        ["sheet.pdf", "part.png", "spec.docx"]
+            .iter()
+            .all(|name| has(h, &format!("Remove {name}")))
+    });
+    click(&mut h, "Paste files");
+    wait_until(&mut h, "pasted", |h| has(h, "Remove Clipboard.png"));
+    click(&mut h, "Remove Clipboard.png");
+    h.run_ok();
+    assert!(!has(&h, "Remove Clipboard.png"));
+    shot(&mut h, "chat-attachments");
+    send_msg(&mut h, "compare");
+    wait_until(&mut h, "received", |_| {
+        env.t("order.log").contains("spec.docx.md")
+    });
+    let log = env.t("order.log");
+    for word in [
+        "/uploads/",
+        "sheet.pdf",
+        "page ranges",
+        "part.png",
+        "see the image",
+        "spec.docx.md",
+        "offset and limit",
+    ] {
+        assert!(log.contains(word), "{log}");
+    }
+    assert!(!log.contains("Clipboard.png"));
+    wait_until(&mut h, "sent chip", |h| has(h, "Open sheet.pdf"));
+    click(&mut h, "Open sheet.pdf");
+    assert!(env
+        .seen
+        .paths
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p.ends_with("sheet.pdf") && p.is_file()));
+    shot(&mut h, "chat-sent-files");
+}

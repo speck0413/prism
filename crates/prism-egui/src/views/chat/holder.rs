@@ -13,6 +13,7 @@ pub(crate) enum Update {
     Ready(Sender<Request>, String, bool, Vec<Event>),
     Viewers(u32),
     Model(String),
+    Refused(Request, String),
     Failure(String),
 }
 
@@ -85,12 +86,27 @@ impl App {
                     self.chat.model_override = (!model.is_empty()).then_some(model);
                 }
             }
+            Update::Refused(request, why) => {
+                self.chat.waiting.push(request);
+                self.on_holder(gen, Update::Failure(why));
+            }
             Update::Failure(why) => {
                 self.log(why);
                 // These messages never reached the RPC client. Leave them editable,
                 // ahead of anything typed since, without resubmitting on reconnect.
                 for request in std::mem::take(&mut self.chat.waiting).into_iter().rev() {
                     if request.0 == "session.send" {
+                        if let Some(paths) = request.1["files"].as_array() {
+                            for path in paths.iter().rev().filter_map(Value::as_str) {
+                                let size = self
+                                    .ws()
+                                    .and_then(|ws| ws.root.join(path).metadata().ok())
+                                    .map_or(0, |m| m.len());
+                                self.chat
+                                    .files
+                                    .insert(0, files::Draft::restored(path.into(), size));
+                            }
+                        }
                         if let Some(text) = request.1["text"].as_str() {
                             if !self.chat.input.is_empty() {
                                 self.chat.input.insert_str(0, "\n\n");
@@ -116,7 +132,8 @@ impl App {
         }
         match &self.chat.conn {
             Conn::Local(tx) => {
-                if tx.send(request).is_err() {
+                if let Err(error) = tx.send(request) {
+                    self.chat.waiting.push(error.0);
                     self.on_holder(self.chat.gen, Update::Failure("chat pipe closed".into()));
                 }
             }
@@ -145,7 +162,17 @@ impl App {
     }
 
     pub(crate) fn local_line(&mut self, text: &str) {
+        self.local_files(text, vec![]);
+    }
+
+    pub(super) fn local_files(&mut self, text: &str, files: Vec<files::Draft>) {
         let mut params = json!({"text":text, "cid":prism_core::remote::new_cid()});
+        if !files.is_empty() {
+            params["files"] = json!(files
+                .iter()
+                .filter_map(files::Draft::path)
+                .collect::<Vec<_>>());
+        }
         if let Some(model) = &self.chat.model_override {
             params["model"] = json!(model);
         }
@@ -230,10 +257,10 @@ fn watch(client: &Client, path: &str, chat: &str, bus: &Bus, gen: u64) -> Result
                     let text = prism_core::templates::message(None, "session_pending", &[]);
                     bus.send(Msg::Chat(gen, Event::Note { text }));
                     std::thread::sleep(Duration::from_millis(200));
-                    result = client.call(method, params);
+                    result = client.call(method, params.clone());
                 }
                 if let Err(e) = result {
-                    update(Update::Failure(e.to_string()));
+                    update(Update::Refused(Request(method, params), e.to_string()));
                 }
             }
             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),

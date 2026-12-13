@@ -16,12 +16,14 @@ use prism_core::words;
 use std::collections::HashSet;
 
 mod actions;
+mod files;
 pub(crate) mod holder;
 use serde_json::json;
 mod review;
 
 pub(crate) enum Item {
     User {
+        files: Vec<String>,
         text: String,
         cid: Option<String>,
         queued: bool,
@@ -99,6 +101,8 @@ pub(crate) enum ChatDialog {
 #[derive(Default)]
 pub struct ChatState {
     items: Vec<Item>,
+    files: Vec<files::Draft>,
+    pasted: bool,
     input: String,
     gen: u64,
     conn: Conn,
@@ -555,12 +559,13 @@ impl App {
                     c.model = model;
                 }
             }
-            Event::User { text, cid, .. } => {
+            Event::User { text, cid, files } => {
                 if !remote && text.starts_with('/') {
                     return;
                 }
                 if cid.as_deref() != Some(prism_core::remote::OWN) {
                     c.items.push(Item::User {
+                        files,
                         text: visible_prompt(&text),
                         cid,
                         queued: c.running,
@@ -887,7 +892,10 @@ impl App {
     pub(crate) fn submit_chat(&mut self) {
         let text = self.chat.input.trim().to_string();
         let asked = self.chat.offer.is_some();
-        if text.is_empty() && !asked {
+        if !text.starts_with('/') && !self.files_ready() {
+            return;
+        }
+        if text.is_empty() && !asked && self.chat.files.is_empty() {
             return;
         }
         // An edited message waits (in the box, still being edited) until the answer is done.
@@ -924,7 +932,8 @@ impl App {
         if self.is_remote() {
             self.remote_message(&text, prompt, false, None);
         } else {
-            self.local_line(&prompt);
+            let files = std::mem::take(&mut self.chat.files);
+            self.local_files(&prompt, files);
         }
     }
     fn send_opts(&mut self, web: bool, profile: Option<Kind>) -> SendOpts {
@@ -944,6 +953,7 @@ impl App {
         let opts = self.send_opts(web, profile);
         self.chat.last_route = None;
         self.chat.items.push(Item::User {
+            files: vec![],
             text: shown.to_string(),
             cid: None,
             queued: false,
@@ -1298,7 +1308,7 @@ impl App {
         let key = t.index.chat.clone();
         let label = t.index.current().label.clone();
         let root = self.ws().map(|w| w.root.clone());
-        self.chat.items = items_from_blocks(blocks, &topic, |id| {
+        self.chat.items = items_from_blocks(self.ws(), blocks, &topic, |id| {
             root.as_ref()
                 .is_some_and(|r| prism_core::checkpoint::can_undo(r, &key, id))
         });
@@ -1412,7 +1422,9 @@ impl App {
                             };
                             let x = ui.min_rect().x_range();
                             let whole = Rect::from_x_y_ranges(x, top..=ui.cursor().min.y);
-                            let rect = if mine {
+                            let rect = if mine
+                                && !matches!(item,Item::User{files,..} if !files.is_empty())
+                            {
                                 whole
                             } else {
                                 Rect::from_x_y_ranges(x, top..=top + 30.0)
@@ -1462,7 +1474,7 @@ impl App {
                             self.menu_act(a);
                         }
                         if let Some(url) = link {
-                            self.open_target(&url, false);
+                            self.open_target(&url, prism_core::attachments::stored(&url));
                         }
                         if let Some(id) = toggle {
                             if let Some(cp) = id.strip_prefix("undo:") {
@@ -1547,8 +1559,10 @@ impl App {
                             }
                             ui.vertical(|ui| {
                                 if !user.is_empty() {
+                                    let (files, user) = modes::split_attachments(None, &user);
                                     let item = Item::User {
-                                        text: user,
+                                        files,
+                                        text: modes::split_device(&user),
                                         cid: None,
                                         queued: false,
                                         when: String::new(),
@@ -1581,7 +1595,7 @@ impl App {
             }
         }
         if let Some(url) = link {
-            self.open_target(&url, false);
+            self.open_target(&url, prism_core::attachments::stored(&url));
         }
         if let (Some(c), Some(sel)) = (clicked, self.chat.select.as_mut()) {
             sel.confirm_delete = false;
@@ -2162,6 +2176,7 @@ impl App {
         let id = ui.id().with("chat_input_field");
         let ctx = ui.ctx().clone();
         let focused = ctx.memory(|m| m.has_focus(id));
+        self.file_input(ui, focused);
         let mut send = false;
         let popup = self.slash_popup(ui, id, focused);
         if focused {
@@ -2234,7 +2249,7 @@ impl App {
         );
         // C-07: while Claude works and nothing is typed, the button is Stop (the same question
         // as the status row's Stop); with text it sends, and the message is queued.
-        let can = !self.chat.input.trim().is_empty();
+        let can = !self.chat.input.trim().is_empty() || !self.chat.files.is_empty();
         let stop = self.chat.busy && !can;
         let br = ui.interact(
             btn,
@@ -2320,6 +2335,7 @@ impl App {
             help(ui, "Enter sends. Shift+Enter or Ctrl+J adds a line.");
         }
         ui.horizontal(|ui| {
+            self.file_buttons(ui);
             self.mode_chip(ui);
         });
         self.model_chip(ui);
@@ -2691,6 +2707,7 @@ fn activity_row(c: &mut ChatState, tools: &[(String, String)], checkpoint: Optio
 }
 
 fn items_from_blocks(
+    ws: Option<&prism_core::workspace::Workspace>,
     blocks: Vec<prism_core::topic_edit::Block>,
     topic: &str,
     can_undo: impl Fn(&str) -> bool,
@@ -2715,8 +2732,10 @@ fn items_from_blocks(
                     (clock_at(m.asked), clock_at(m.at))
                 });
                 if !user.is_empty() {
+                    let (files, user) = modes::split_attachments(ws, &user);
                     out.push(Item::User {
-                        text: user,
+                        files,
+                        text: modes::split_device(&user),
                         cid: None,
                         queued: false,
                         when: asked,
@@ -2763,7 +2782,11 @@ fn chat_item(
 ) -> Option<String> {
     match item {
         Item::User {
-            text, queued, when, ..
+            text,
+            queued,
+            when,
+            files,
+            ..
         } => {
             let rule_x = ui.cursor().min.x;
             let top = ui.cursor().min.y;
@@ -2790,6 +2813,18 @@ fn chat_item(
                     );
                 });
             });
+            if !files.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for path in files {
+                        let name = path.rsplit('/').next().unwrap_or_default();
+                        let r = button(ui, name);
+                        accessible_name(ui.ctx(), &r, &files::label("attach_open", name));
+                        if r.clicked() {
+                            *link = Some(path.clone());
+                        }
+                    }
+                });
+            }
             if *queued {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
@@ -3191,11 +3226,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::desktop(dir.path());
         app.chat.conn = Conn::Starting;
-        app.local_line("first");
+        app.local_files("first", vec![files::Draft::restored("x.png".into(), 5)]);
         app.local_line("second");
         app.chat.input = "draft".into();
         app.on_holder(0, holder::Update::Failure("failed to start".into()));
         app.on_chat_ended(0);
+        assert_eq!(app.chat.files[0].path(), Some("x.png"));
         assert_eq!(app.chat.input, "first\n\nsecond\n\ndraft");
         app.chat.conn = Conn::Starting;
         app.local_line("first");

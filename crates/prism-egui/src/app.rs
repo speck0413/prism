@@ -34,6 +34,8 @@ pub struct AppConfig {
     pub workspace: Option<PathBuf>,
     /// The "Open folder" dialog; `None` when the person cancels.
     pub pick_folder: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    pub pick_files: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
+    pub paste_files: Arc<dyn Fn() -> Vec<egui::DroppedFile> + Send + Sync>,
     pub open_url: Opener<str>,
     pub open_path: Opener<Path>,
     /// How often sign-in is checked while waiting.
@@ -60,6 +62,8 @@ impl AppConfig {
             workspace: None,
             cli: prism_core::setup::cli_exe(),
             pick_folder: Arc::new(crate::os::pick_folder),
+            pick_files: Arc::new(|| rfd::FileDialog::new().pick_files().unwrap_or_default()),
+            paste_files: Arc::new(crate::os::paste_files),
             open_url: Arc::new(|u: &str| crate::os::open_with_default(u)),
             open_path: Arc::new(|p: &Path| crate::os::open_path(p)),
             auth_poll: Duration::from_secs(2),
