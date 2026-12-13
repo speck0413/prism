@@ -221,15 +221,6 @@ impl Clock for Instant {
 pub fn start_in(ws: &Workspace, rpc: Option<&dyn Clock>, o: &StartOpts) -> Result<String> {
     let now = Instant::now();
     let clock = rpc.unwrap_or(&now);
-    // A saved chat opened without a model keeps the choice its last holder had.
-    let pinned = match (o.model, o.chat) {
-        (None, Some(c)) if c != "new" => chat_pin(ws, c),
-        _ => None,
-    };
-    let o = &StartOpts {
-        model: o.model.or(pinned.as_deref()),
-        ..*o
-    };
     // One holder per saved chat: whoever opens it while a holder runs it (or is being started
     // for it, by another device) gets that holder. The lock is held until the new holder's state
     // is written, so the next one to look finds it.
@@ -722,7 +713,7 @@ fn pins_with(
 }
 
 /// The model choice the latest holder of the saved chat `chat` had (`None`: Auto, or none known).
-fn chat_pin(ws: &Workspace, chat: &str) -> Option<String> {
+pub fn chat_pin(ws: &Workspace, chat: &str) -> Option<String> {
     chat_pins(ws).remove(chat).filter(|p| !p.is_empty())
 }
 

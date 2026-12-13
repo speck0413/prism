@@ -74,6 +74,17 @@ pub fn installer(key: &str) -> Option<Installer> {
     INSTALLERS.into_iter().find(|i| i.key == key)
 }
 
+/// The saved model, a picker override, or Auto's first visible choice can
+/// each use a different program than the workspace's default backend.
+pub fn chat_tool(cfg: &Config, model: Option<&str>) -> Option<Installer> {
+    let choice = crate::autoroute::chat_setting(cfg, model.filter(|m| !matches!(*m, "" | "auto")));
+    let name = crate::backend::name_for(cfg, Some(&choice), None);
+    match crate::backend::kind_of(cfg, name).as_str() {
+        "claude-cli" => installer("claude"),
+        kind => installer(kind),
+    }
+}
+
 impl Installer {
     pub fn missing(self) -> String {
         templates::message(None, "harness_missing", &[("name", self.name)])

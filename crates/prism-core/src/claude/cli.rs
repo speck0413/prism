@@ -151,6 +151,11 @@ pub fn resolve(setting: &str) -> Result<String> {
     )
 }
 
+/// An explicit command or environment override resolves even when its file is gone.
+pub fn available(setting: &str) -> bool {
+    resolve(setting).is_ok_and(|cmd| std::path::Path::new(&cmd).is_file() || on_path(&cmd))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

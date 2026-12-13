@@ -450,6 +450,10 @@ fn check_claude(c: &Call, ws: &Workspace) -> Result<(), RpcError> {
     if !needs_claude(ws) {
         return Ok(());
     }
+    check_sign_in(c, ws)
+}
+
+fn check_sign_in(c: &Call, ws: &Workspace) -> Result<(), RpcError> {
     let info = claude_info(Some(ws));
     if info.version.is_none() {
         return Err(err(
@@ -463,6 +467,43 @@ fn check_claude(c: &Call, ws: &Workspace) -> Result<(), RpcError> {
             ErrorKind::NotSignedIn,
             "claude is not signed in on this host; run `claude auth login` there yourself",
         ));
+    }
+    Ok(())
+}
+
+/// Only refuse a message that has not been admitted. Never switch its route.
+fn check_chat(
+    c: &Call,
+    ws: &Workspace,
+    model: Option<&str>,
+    opening: bool,
+) -> Result<(), RpcError> {
+    let cfg = Config::load(ws).map_err(internal)?;
+    let Some(tool) = prism_core::checkup::chat_tool(&cfg, model) else {
+        return Ok(());
+    };
+    if !prism_core::discovery::installed_for(&cfg, tool.key) {
+        let kind = match tool.key {
+            "pi" => ErrorKind::PiMissing,
+            "codex" => ErrorKind::CodexMissing,
+            "opencode" => ErrorKind::OpenCodeMissing,
+            _ => ErrorKind::ClaudeMissing,
+        };
+        return Err(err(
+            kind,
+            prism_core::templates::message(
+                None,
+                "harness_install",
+                &[
+                    ("missing", &tool.missing()),
+                    ("name", tool.name),
+                    ("url", tool.url),
+                ],
+            ),
+        ));
+    }
+    if opening && tool.key == "claude" {
+        check_sign_in(c, ws)?;
     }
     Ok(())
 }
@@ -607,7 +648,13 @@ fn open_session(c: &Call) -> Res {
     let model = c.opt_str("model")?;
     let effort = effort_param(c)?;
     let chat = chat_param(c, &ws)?;
-    check_claude(c, &ws)?;
+    // Check the same choice the holder will start with, including a reopened chat's pin.
+    let pinned = match (model, chat) {
+        (None, Some(id)) if id != "new" => sessions::chat_pin(&ws, id),
+        _ => None,
+    };
+    let model = model.or(pinned.as_deref());
+    check_chat(c, &ws, model, true)?;
     let id = sessions::start_in(
         &ws,
         Some(&c.received),
@@ -1128,6 +1175,11 @@ fn session_send(c: &Call) -> Res {
         return Err(err(ErrorKind::BadParams, "`text` is empty"));
     }
     let requested = (c.opt_str("model")?, effort_param(c)?);
+    if requested.0.is_some() && !text.starts_with('/') {
+        // A viewer may have switched the picker since this chat started.
+        // Check before claiming any staged uploads or taking the inbox lock.
+        check_chat(c, &ws, requested.0, false)?;
+    }
     let cid = c.opt_str("cid")?;
     let pending = if opts.files.iter().any(|f| managed(f)) {
         None

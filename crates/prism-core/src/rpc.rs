@@ -80,6 +80,9 @@ pub enum ErrorKind {
     NotInitialised,
     /// `claude` was not found or does not run on the host.
     ClaudeMissing,
+    PiMissing,
+    CodexMissing,
+    OpenCodeMissing,
     /// `claude` is installed but not signed in; sign in on the host yourself.
     NotSignedIn,
     /// The path is empty, relative, or not a directory.
@@ -105,6 +108,9 @@ impl ErrorKind {
         match self {
             Self::NotInitialised => "not_initialised",
             Self::ClaudeMissing => "claude_missing",
+            Self::PiMissing => "pi_missing",
+            Self::CodexMissing => "codex_missing",
+            Self::OpenCodeMissing => "opencode_missing",
             Self::NotSignedIn => "not_signed_in",
             Self::BadPath => "bad_path",
             Self::NotFound => "not_found",
@@ -121,6 +127,9 @@ impl ErrorKind {
         [
             Self::NotInitialised,
             Self::ClaudeMissing,
+            Self::PiMissing,
+            Self::CodexMissing,
+            Self::OpenCodeMissing,
             Self::NotSignedIn,
             Self::BadPath,
             Self::NotFound,
@@ -133,6 +142,16 @@ impl ErrorKind {
         ]
         .into_iter()
         .find(|k| k.name() == name)
+    }
+
+    pub fn missing_harness(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeMissing => Some("claude"),
+            Self::PiMissing => Some("pi"),
+            Self::CodexMissing => Some("codex"),
+            Self::OpenCodeMissing => Some("opencode"),
+            _ => None,
+        }
     }
 
     /// The JSON-RPC `error.code`: the standard ones where one fits, else -32000.
@@ -183,6 +202,9 @@ pub fn response_ok(id: &Value, result: Value) -> Value {
 
 pub fn response_err(id: &Value, e: &RpcError) -> Value {
     let mut data = json!({ "type": e.kind.name() });
+    if let Some(key) = e.kind.missing_harness() {
+        data["harness"] = key.into();
+    }
     if e.kind == ErrorKind::SessionRetry {
         data["summary"] = crate::templates::message(None, "session_retry", &[]).into();
         data["action"] = crate::templates::message(None, "probe_retry", &[]).into();
@@ -427,6 +449,17 @@ pub fn expand_path(path: &str, home: Option<&Path>) -> Result<PathBuf, RpcError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_can_identify_a_missing_harness_without_reading_the_message() {
+        for tool in crate::checkup::INSTALLERS {
+            let name = format!("{}_missing", tool.key);
+            let kind = ErrorKind::from_name(&name).unwrap();
+            let message = response_err(&json!(9), &RpcError::new(kind, "details"));
+            assert_eq!(message["error"]["data"]["harness"], tool.key);
+            assert_eq!(error_of(&message).unwrap().kind, kind);
+        }
+    }
 
     #[test]
     fn error_names_round_trip_and_ride_in_data_type() {

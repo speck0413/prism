@@ -40,25 +40,20 @@ pub struct HarnessOption {
 
 /// The harnesses Prism has a backend for that take a custom server.
 pub fn harnesses() -> Vec<HarnessOption> {
-    let pi = crate::pi::binary();
-    let pi_found =
-        crate::shell::find_on_path(&pi, if cfg!(windows) { &["cmd", "exe"] } else { &[] })
-            .is_some()
-            || Path::new(&pi).is_file();
     vec![
         HarnessOption {
             key: "claude",
             label: "Claude Code",
             api: "an Anthropic-style server (/v1/messages)",
             example: "https://models.example.ts.net:8000",
-            installed: crate::claude::cli::resolve("latest").is_ok(),
+            installed: crate::discovery::installed("claude"),
         },
         HarnessOption {
             key: "pi",
             label: "pi",
             api: "an OpenAI-style server (/v1/chat/completions)",
             example: "https://models.example.ts.net:8000/v1",
-            installed: pi_found,
+            installed: crate::discovery::installed("pi"),
         },
     ]
 }

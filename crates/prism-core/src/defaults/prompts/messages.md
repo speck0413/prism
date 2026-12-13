@@ -100,6 +100,7 @@ cli_claude_local: claude is not on PATH; using {{bin}}
 slash_renamed: {{old}} is now called {{new}}.
 check_claude_ok: Claude Code is installed.
 harness_missing: {{name}} is not installed on this computer.
+harness_install: {{missing}} Install {{name}} from {{url}}
 setup_model_missing: {{missing}} Nothing was saved. Install {{name}} from {{url}}
 check_claude_missing: Claude Code is not installed on this computer, so nothing can run yet.
 check_fix_install: How to install

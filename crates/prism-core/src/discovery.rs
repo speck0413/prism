@@ -39,7 +39,7 @@ pub fn binary(h: &str) -> String {
 
 pub fn installed(h: &str) -> bool {
     if h == "claude" {
-        return crate::claude::cli::resolve("latest").is_ok();
+        return crate::claude::cli::available("latest");
     }
     let b = binary(h);
     std::path::Path::new(&b).is_file()
@@ -227,17 +227,19 @@ fn pi(line: &str) -> Option<Model> {
     Some(m)
 }
 
+pub fn installed_for(config: &crate::config::Config, h: &str) -> bool {
+    if h == "claude" {
+        if let Some(cli) = config.backends.get("claude").and_then(|b| b.cli.as_deref()) {
+            return crate::claude::cli::available(cli);
+        }
+    }
+    installed(h)
+}
+
 pub fn installed_names(config: &crate::config::Config) -> Vec<String> {
     ["claude", "opencode", "codex", "pi", "agy"]
         .into_iter()
-        .filter(|h| {
-            if *h == "claude" {
-                if let Some(cli) = config.backends.get("claude").and_then(|b| b.cli.as_deref()) {
-                    return crate::claude::cli::resolve(cli).is_ok();
-                }
-            }
-            installed(h)
-        })
+        .filter(|h| installed_for(config, h))
         .map(String::from)
         .collect()
 }

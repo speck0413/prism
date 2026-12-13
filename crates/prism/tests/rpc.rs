@@ -4109,3 +4109,128 @@ fn saved_discovered_pi_choice_uses_its_saved_effort() {
         "{args:?}"
     );
 }
+
+#[test]
+fn a_missing_harness_is_named_before_a_chat_takes_the_message() {
+    let mut t = pi_project(false);
+    for key in ["CLAUDE", "PI", "CODEX", "OPENCODE", "AGY"] {
+        t.extra_env.push((
+            format!("PRISM_{key}_BIN"),
+            t.p("missing").display().to_string(),
+        ));
+    }
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    for (model, key, name, url) in [
+        (
+            "auto",
+            "claude",
+            "Claude Code",
+            "https://claude.com/claude-code",
+        ),
+        ("qwen4", "pi", "pi", "https://pi.dev/"),
+        ("pi:local/sample", "pi", "pi", "https://pi.dev/"),
+        (
+            "codex:sample",
+            "codex",
+            "Codex",
+            "https://developers.openai.com/codex/cli/",
+        ),
+        (
+            "opencode:local/sample",
+            "opencode",
+            "OpenCode",
+            "https://opencode.ai/download",
+        ),
+    ] {
+        let id = r.send(
+            "session.start",
+            json!({"path":p,"chat":"new","model":model}),
+        );
+        let reply = r.response(id);
+        let data = &reply["error"]["data"];
+        assert_eq!(data["type"], format!("{key}_missing"), "{reply}");
+        assert_eq!(data["harness"], key, "{reply}");
+        let msg = reply["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains(&format!("{name} is not installed")) && msg.contains(url),
+            "{msg}"
+        );
+    }
+    assert!(std::fs::read_dir(t.proj().join(".prism/runs/live")).map_or(true, |d| d.count() == 0));
+    r.close();
+}
+
+#[test]
+fn a_missing_harness_does_not_count_as_installed_in_the_picker() {
+    let mut t = T::new();
+    for key in ["CLAUDE", "PI", "CODEX", "OPENCODE", "AGY"] {
+        t.extra_env.push((
+            format!("PRISM_{key}_BIN"),
+            t.p("missing").display().to_string(),
+        ));
+    }
+    let mut r = Rpc::open(&t);
+    for method in ["chat.choices", "settings.get"] {
+        let rows = r.call(method, json!({"path":path(&t)}));
+        assert_eq!(rows["harnesses"], json!([]), "{method}");
+    }
+    let form = r.call("modelserver.get", json!({"path":path(&t)}));
+    assert!(form["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|h| h["installed"] == false));
+    r.close();
+}
+
+#[test]
+fn a_missing_harness_for_a_live_chat_does_not_admit_a_bound_send() {
+    let mut t = T::new();
+    t.extra_env.push((
+        "PRISM_CODEX_BIN".into(),
+        t.p("missing").display().to_string(),
+    ));
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path":p,"chat":"new"}))["id"].clone();
+    let (kind, _) = r.fail(
+        "session.send",
+        json!({"path":p,"id":id,"text":"unsent","model":"codex:sample"}),
+    );
+    assert_eq!(kind, "codex_missing");
+    assert!(!t
+        .live_dir(&t.proj(), id.as_str().unwrap())
+        .join("inbox.jsonl")
+        .exists());
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    r.close();
+}
+
+#[test]
+fn a_missing_harness_for_other_models_does_not_block_a_working_choice() {
+    let mut t = pi_project(false);
+    t.extra_env.push((
+        "PRISM_CLAUDE_BIN".into(),
+        t.p("missing").display().to_string(),
+    ));
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    for model in [Some("qwen4"), None] {
+        if model.is_none() {
+            r.call(
+                "settings.set",
+                json!({"path":p,"key":"model","value":"qwen4"}),
+            );
+        }
+        let id = r.call(
+            "session.start",
+            json!({"path":p,"chat":"new","model":model}),
+        )["id"]
+            .clone();
+        r.call("session.send", json!({"path":p,"id":id,"text":"hello"}));
+        t.wait_text(&t.proj(), id.as_str().unwrap(), "pi says hi");
+        r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    }
+    r.close();
+}
