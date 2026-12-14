@@ -1211,6 +1211,7 @@ impl App {
             KeyCode::Char(c @ ('y' | 'r' | 'b')) if k.modifiers == KeyModifiers::CONTROL => {
                 self.chat_copy_tool(c)
             }
+            KeyCode::Char('g') if k.modifiers == KeyModifiers::CONTROL => self.chat_open_tool(),
             KeyCode::Up if empty && has_tools => self.chat_move_tool(-1),
             KeyCode::Down if empty && has_tools => self.chat_move_tool(1),
             KeyCode::PageUp => self.chat.scroll += self.chat.page,
@@ -1295,6 +1296,32 @@ impl App {
         }
         super::remote_view::copy(&text);
         self.set_flash(format!("Copied the {what}."), false);
+    }
+
+    /// Ctrl+G on the selected tool row: open its web address or file in the system's own program
+    /// (a page in the browser, an HTML file as a page).
+    fn chat_open_tool(&mut self) {
+        let Some(Entry::Tool { name, input, .. }) =
+            self.chat.selected_tool.and_then(|i| self.chat.items.get(i))
+        else {
+            self.set_flash("Select a tool row with Up and Down first.", true);
+            return;
+        };
+        let Some(target) = tool_target(name, input) else {
+            self.set_flash("This row has no link or file to open.", true);
+            return;
+        };
+        match prism_core::viewer::resolve(&self.ws.root, &target) {
+            Ok(prism_core::viewer::Target::Url(u)) => {
+                let said = open_outside(&u, &u);
+                self.set_flash(said, false);
+            }
+            Ok(prism_core::viewer::Target::File { rel, abs }) => {
+                let said = open_outside(&abs.to_string_lossy(), &rel);
+                self.set_flash(said, false);
+            }
+            Err(e) => self.set_flash(e.to_string(), true),
+        }
     }
 
     fn chat_move_tool(&mut self, d: i32) {
@@ -2577,9 +2604,15 @@ impl App {
                             }
                         }
                         if selected {
+                            let open = if tool_target(name, input).is_some() {
+                                " · Ctrl+G opens it"
+                            } else {
+                                ""
+                            };
                             out.push(Line::styled(
-                                "      Ctrl+Y copies the input · Ctrl+R the output · Ctrl+B both"
-                                    .to_string(),
+                                format!(
+                                    "      Ctrl+Y copies the input · Ctrl+R the output · Ctrl+B both{open}"
+                                ),
                                 dim,
                             ));
                         }
@@ -2880,6 +2913,14 @@ fn tool_title(name: &str) -> String {
 /// The one fact about a tool call a person wants: `Command: sleep 5`, `File: src/lib.rs`.
 /// What a tool was asked, in full: the command, an edit as its removed and added lines, a
 /// written file's contents, or the input as it came.
+/// The web address or file a tool call is about, when it has one.
+fn tool_target(name: &str, input: &str) -> Option<String> {
+    match tool_what(name, input)? {
+        ("Address" | "File", target) => Some(target),
+        _ => None,
+    }
+}
+
 fn tool_input_text(name: &str, input: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
     let text = |k: &str| v.get(k).and_then(|x| x.as_str());
@@ -2926,12 +2967,9 @@ fn tool_what(name: &str, input: &str) -> Option<(&'static str, String)> {
     found.map(|f| (label, f))
 }
 
-/// Open `target` (an address or a file) in the system's browser; what to tell the person. Tests
-/// (`PRISM_TEST_DIR`) never start one.
-fn open_outside(target: &str, shown: &str) -> String {
-    if cfg!(test) || std::env::var_os("PRISM_TEST_DIR").is_some() {
-        return format!("Opening {shown} in your browser.");
-    }
+/// The system's opener, ready to be given `target`: `xdg-open` (Linux), `open` (macOS) or
+/// `cmd /C start` (Windows).
+pub(super) fn opener(target: &str) -> std::process::Command {
     let mut cmd = if cfg!(target_os = "macos") {
         std::process::Command::new("open")
     } else if cfg!(windows) {
@@ -2941,8 +2979,18 @@ fn open_outside(target: &str, shown: &str) -> String {
     } else {
         std::process::Command::new("xdg-open")
     };
+    cmd.arg(target);
+    cmd
+}
+
+/// Open `target` (an address or a file) in the system's browser; what to tell the person. Tests
+/// (`PRISM_TEST_DIR`) never start one.
+fn open_outside(target: &str, shown: &str) -> String {
+    if cfg!(test) || std::env::var_os("PRISM_TEST_DIR").is_some() {
+        return format!("Opening {shown} in your browser.");
+    }
+    let mut cmd = opener(target);
     let started = cmd
-        .arg(target)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

@@ -1723,6 +1723,74 @@ fn keys_on_a_selected_tool_row_copy_its_input_and_output_in_full() {
     );
 }
 
+#[test]
+fn the_opener_command_is_the_systems_own_and_gets_the_target_whole() {
+    let c = super::chat::opener("https://example.com/a b?x=1");
+    let program = c.get_program().to_string_lossy().into_owned();
+    let args: Vec<String> = c
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if cfg!(target_os = "macos") {
+        assert_eq!(program, "open");
+        assert_eq!(args, ["https://example.com/a b?x=1"]);
+    } else if cfg!(windows) {
+        assert_eq!(program, "cmd");
+        assert_eq!(args, ["/C", "start", "", "https://example.com/a b?x=1"]);
+    } else {
+        assert_eq!(program, "xdg-open");
+        assert_eq!(args, ["https://example.com/a b?x=1"]);
+    }
+}
+
+#[test]
+fn ctrl_g_opens_the_selected_rows_link_or_html_file_outside_and_says_when_there_is_none() {
+    use super::chat::Entry as Row;
+    let mut t = T::new();
+    t.key(KeyCode::F(2));
+    std::fs::write(t.ws.root.join("page.html"), "<p>hi</p>").unwrap();
+    let tool = |id: &str, name: &str, input: &str| Row::Tool {
+        id: id.into(),
+        name: name.into(),
+        input: input.into(),
+        result: Some(super::chat::ToolResult {
+            preview: "ok".into(),
+            chars: 2,
+            is_error: false,
+        }),
+        expanded: true,
+    };
+    t.app.chat.items.push(tool(
+        "a",
+        "WebFetch",
+        r#"{"url":"https://example.com/docs"}"#,
+    ));
+    t.app
+        .chat
+        .items
+        .push(tool("b", "Read", r#"{"file_path":"page.html"}"#));
+    t.app
+        .chat
+        .items
+        .push(tool("c", "Bash", r#"{"command":"ls"}"#));
+    // Nothing selected yet.
+    t.ctrl('g');
+    t.assert_frame("Select a tool row");
+    // The first Up selects the row before the newest: the HTML file.
+    t.key(KeyCode::Up);
+    t.assert_frame("Ctrl+G opens it");
+    t.ctrl('g');
+    t.assert_frame("Opening page.html in your browser.");
+    // The newest row is a command: nothing to open.
+    t.key(KeyCode::Down);
+    t.ctrl('g');
+    t.assert_frame("no link or file to open");
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Up);
+    t.ctrl('g');
+    t.assert_frame("Opening https://example.com/docs in your browser.");
+}
+
 // ---------------------------------------------------------------- the @ topic picker
 
 #[test]

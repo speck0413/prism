@@ -903,7 +903,11 @@ impl App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let hidden = rows.len().saturating_sub(CALLS_SHOWN);
-                let limit = if self.runs.all_calls { rows.len() } else { CALLS_SHOWN };
+                let limit = if self.runs.all_calls {
+                    rows.len()
+                } else {
+                    CALLS_SHOWN
+                };
                 for key in rows.into_iter().take(limit) {
                     let r = &self.runs.history.records[key];
                     let earlier = self.runs.history.earlier.get(&key);

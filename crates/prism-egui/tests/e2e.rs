@@ -3898,12 +3898,18 @@ fn a_long_run_history_folds_its_oldest_calls_and_the_totals_fold_away() {
     click(&mut h, "Runs");
     wait_until(&mut h, "the fold", |h| has(h, "Show 5 earlier calls"));
     wait_until(&mut h, "totals by model open", |h| {
-        h.query_all_by_label_contains("Total for Haiku").next().is_some()
+        h.query_all_by_label_contains("Total for Haiku")
+            .next()
+            .is_some()
     });
     click(&mut h, "Show 5 earlier calls");
-    wait_until(&mut h, "folded back", |h| has(h, "Show only the newest calls"));
+    wait_until(&mut h, "folded back", |h| {
+        has(h, "Show only the newest calls")
+    });
     click(&mut h, "Totals by model (1)");
     wait_until(&mut h, "totals folded", |h| {
-        h.query_all_by_label_contains("Total for Haiku").next().is_none()
+        h.query_all_by_label_contains("Total for Haiku")
+            .next()
+            .is_none()
     });
 }
