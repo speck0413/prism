@@ -260,7 +260,8 @@ pub fn sandbox(undo: bool, all_workspaces: bool) -> Result<()> {
     let ws = workspace()?;
     let cfg = prism_core::config::Config::load(&ws)?;
     // What Check setup says about the sandbox, then the try itself.
-    for l in prism_core::checkup::sandbox_lines(&ws, &cfg) {
+    let claude = prism_core::checkup::chat_tool(&cfg, None).is_some_and(|t| t.key == "claude");
+    for l in prism_core::checkup::sandbox_lines(&ws, &cfg, claude) {
         println!("{}", l.text);
     }
     match prism_core::sandbox::self_test(&cfg.sandbox, &ws) {

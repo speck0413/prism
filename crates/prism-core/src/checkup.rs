@@ -220,7 +220,8 @@ pub fn run_for(
     if let Ok((_, warnings)) = crate::userprefs::layered(ws) {
         out.extend(warnings.into_iter().map(|w| line(Level::Warn, w, None)));
     }
-    out.extend(sandbox_lines(ws, &cfg));
+    let on_claude = tool.is_some_and(|t| t.key == "claude");
+    out.extend(sandbox_lines(ws, &cfg, on_claude));
     match crate::run::gate_command(&ws.root, &cfg) {
         Some(cmd) => out.push(line(
             Level::Ok,
@@ -236,8 +237,9 @@ pub fn run_for(
     out
 }
 
-/// The sandbox's lines of Check setup.
-pub fn sandbox_lines(ws: &Workspace, cfg: &Config) -> Vec<Line> {
+/// The sandbox's lines of Check setup; `claude`: the chat runs on Claude Code, so the lines
+/// about what Claude Code may change apply.
+pub fn sandbox_lines(ws: &Workspace, cfg: &Config, claude: bool) -> Vec<Line> {
     let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
     let line = |level, text: String, fix: Option<(Fix, &str)>| Line {
         level,
@@ -246,7 +248,7 @@ pub fn sandbox_lines(ws: &Workspace, cfg: &Config) -> Vec<Line> {
     };
     let mut out = Vec::new();
     if cfg!(windows) && cfg.sandbox.enabled {
-        windows_sandbox(ws, cfg, &mut out);
+        windows_sandbox(ws, cfg, claude, &mut out);
     } else {
         match (cfg.sandbox.enabled, crate::sandbox::detect()) {
             (false, _) => out.push(line(
@@ -269,7 +271,7 @@ pub fn sandbox_lines(ws: &Workspace, cfg: &Config) -> Vec<Line> {
 }
 
 /// Windows: Prism's own sandbox, what it lets the agent read, and that Claude is not in it.
-fn windows_sandbox(ws: &Workspace, cfg: &Config, out: &mut Vec<Line>) {
+fn windows_sandbox(ws: &Workspace, cfg: &Config, claude: bool, out: &mut Vec<Line>) {
     let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
     match crate::sandbox::gate_mode(&cfg.sandbox) {
         crate::sandbox::GateMode::LowIl => {
@@ -306,6 +308,10 @@ fn windows_sandbox(ws: &Workspace, cfg: &Config, out: &mut Vec<Line>) {
             ),
             fix: None,
         }),
+    }
+    if !claude {
+        // A chat on another harness: Check setup never names a program the chat is not on.
+        return;
     }
     if matches!(
         crate::sandbox::gate_mode(&cfg.sandbox),
