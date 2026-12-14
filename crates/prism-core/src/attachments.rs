@@ -155,11 +155,12 @@ pub fn sweep(ws: &Workspace) {
 }
 
 fn sweep_older(ws: &Workspace, age: std::time::Duration) {
-    for (parts, drafts) in [
-        ([".prism", "uploads"], true),
-        ([".prism", "tmp"], false),
-    ] {
-        let Ok(dir) = ws.root.canonicalize().map(|r| r.join(parts[0]).join(parts[1])) else {
+    for (parts, drafts) in [([".prism", "uploads"], true), ([".prism", "tmp"], false)] {
+        let Ok(dir) = ws
+            .root
+            .canonicalize()
+            .map(|r| r.join(parts[0]).join(parts[1]))
+        else {
             continue;
         };
         let Ok(entries) = fs::read_dir(&dir) else {

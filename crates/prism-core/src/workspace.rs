@@ -152,7 +152,10 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("a").join(DIR)).unwrap();
         let ws = Workspace::find(&nested).unwrap();
         assert_eq!(ws.root, tmp.path().join("a"));
-        assert!(tmp.path().join(".harness").is_dir(), "a parent is left alone");
+        assert!(
+            tmp.path().join(".harness").is_dir(),
+            "a parent is left alone"
+        );
         assert!(!tmp.path().join(DIR).exists());
     }
 

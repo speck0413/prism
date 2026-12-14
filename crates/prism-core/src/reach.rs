@@ -255,13 +255,22 @@ mod tests {
         let h = in_turn_at(path.clone(), "qwen", move || {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
             let (tx, rx) = std::sync::mpsc::channel();
-            tx.send(Event::Status { status: Some("ran".into()) }).unwrap();
-            Ok(TurnHandle { child: None, events: rx })
+            tx.send(Event::Status {
+                status: Some("ran".into()),
+            })
+            .unwrap();
+            Ok(TurnHandle {
+                child: None,
+                events: rx,
+            })
         })
         .unwrap();
         let first = h.events.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(first, Event::Status { status: Some(s) } if s == "busy:qwen"));
-        assert!(!started.load(std::sync::atomic::Ordering::SeqCst), "ran without the slot");
+        assert!(
+            !started.load(std::sync::atomic::Ordering::SeqCst),
+            "ran without the slot"
+        );
         drop(held);
         let rest: Vec<_> = h.events.iter().collect();
         assert!(started.load(std::sync::atomic::Ordering::SeqCst));

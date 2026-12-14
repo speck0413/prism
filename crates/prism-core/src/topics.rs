@@ -2921,13 +2921,18 @@ mod tests {
         let ok = t.message("first question here", 10);
         assert!(!ok.quiet.iter().any(|n| n.contains("could not save")));
         // The topic folder cannot be written: a file stands where it should be.
-        let dir = topic_file(&ws, &t.index.chat, "x").parent().unwrap().to_path_buf();
+        let dir = topic_file(&ws, &t.index.chat, "x")
+            .parent()
+            .unwrap()
+            .to_path_buf();
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::write(&dir, "in the way").unwrap();
         t.turn_done("s1", 500, &[], "ok", 11);
         let r = t.message("second question here", 12);
         assert!(
-            r.quiet.iter().any(|n| n.contains("could not save this chat")),
+            r.quiet
+                .iter()
+                .any(|n| n.contains("could not save this chat")),
             "{:?}",
             r.quiet
         );
@@ -2937,7 +2942,10 @@ mod tests {
         std::fs::create_dir(&index).unwrap();
         t.turn_done("s1", 500, &[], "again", 13);
         let r = t.message("third question here", 14);
-        assert!(r.quiet.iter().any(|n| n.contains("could not save this chat")));
+        assert!(r
+            .quiet
+            .iter()
+            .any(|n| n.contains("could not save this chat")));
     }
 
     #[test]
