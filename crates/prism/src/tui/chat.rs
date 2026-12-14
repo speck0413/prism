@@ -1256,16 +1256,16 @@ impl App {
             input,
             result,
             ..
-        }) = self
-            .chat
-            .selected_tool
-            .and_then(|i| self.chat.items.get(i))
+        }) = self.chat.selected_tool.and_then(|i| self.chat.items.get(i))
         else {
             self.set_flash("Select a tool row with Up and Down first.", true);
             return;
         };
         let input = tool_input_text(name, input);
-        let output = result.as_ref().map(|r| r.preview.clone()).unwrap_or_default();
+        let output = result
+            .as_ref()
+            .map(|r| r.preview.clone())
+            .unwrap_or_default();
         let (text, what) = match key {
             'y' => (input, "input"),
             'r' => (output, "output"),
@@ -2183,6 +2183,20 @@ impl App {
     /// `/ask`, `/code`, `/plan`: the next message runs in that mode (the session restarts on
     /// its profile when the tools change).
     fn chat_set_mode(&mut self, word: &str) {
+        // An import needs a folder that has no plan yet.
+        let kind = word
+            .split_whitespace()
+            .nth(1)
+            .and_then(prism_core::plan::Mode::parse);
+        if kind == Some(prism_core::plan::Mode::Import)
+            && prism_core::plan::folder(&self.ws) == prism_core::plan::Folder::Planned
+        {
+            return self.chat_note(prism_core::templates::message(
+                Some(&self.ws),
+                "import_has_plan",
+                &[],
+            ));
+        }
         self.chat_load_mode();
         let key = self.chat_mode_key();
         let msg = match modes::switch(&self.ws, &key, &mut self.chat.mode, word) {

@@ -1736,3 +1736,152 @@ fn typing_at_lists_topics_and_the_chosen_one_goes_with_the_next_message() {
     t.type_text("@zzzz");
     t.wait_frame("No topic matches");
 }
+
+// ---------------------------------------------------------------- runs list
+
+#[test]
+fn a_failed_call_that_was_sent_again_reads_resolved_and_a_plain_failure_reads_failed() {
+    let mut t = T::new();
+    let line = |ts: &str, session: &str, error: bool| {
+        serde_json::json!({
+            "ts": ts, "session_id": session, "model": "m", "duration_ms": 1000, "num_turns": 1,
+            "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0,
+            "cache_creation_tokens": 0, "cost_usd": 0.01, "tool_counts": {}, "is_error": error,
+            "permission_denials": [], "transcript": ""
+        })
+        .to_string()
+    };
+    let text = [
+        line("2026-01-01T10:00:00Z", "a", true),
+        line("2026-01-01T10:05:00Z", "a", false),
+        line("2026-01-01T10:10:00Z", "b", true),
+    ]
+    .join("\n");
+    std::fs::create_dir_all(t.ws.dispatches_path().parent().unwrap()).unwrap();
+    std::fs::write(t.ws.dispatches_path(), text + "\n").unwrap();
+    t.key(KeyCode::F(3));
+    let frame = t.assert_frame("Runs · 3");
+    assert_eq!(frame.matches("Failed").count(), 2, "{frame}");
+    // The first failure was answered by the retry after it: its row says so, the other stays red.
+    t.app.runs.resolved.insert(0);
+    t.app.runs.resolved_label = prism_core::templates::message(None, "run_resolved", &[]);
+    let frame = t.draw();
+    assert_eq!(frame.matches("Failed").count(), 1, "{frame}");
+    assert_eq!(frame.matches("Resolved").count(), 1, "{frame}");
+}
+
+// ---------------------------------------------------------------- chat commands
+
+#[test]
+fn board_lists_the_cards_in_columns_and_says_so_when_there_is_no_plan() {
+    use prism_core::plan::{Finished, Mode, Plan, Ticket};
+    let mut t = T::new();
+    t.key(KeyCode::F(2));
+    t.type_text("/board");
+    t.key(KeyCode::Enter);
+    t.wait_frame("the board is empty");
+    let mut p = Plan::with_mode("Notes app", Mode::Import);
+    p.id = "plan-1".into();
+    p.created = 1;
+    p.finished = Some(Finished::default());
+    for i in 1..=2 {
+        p.tickets.push(Ticket {
+            id: format!("T0{i}"),
+            title: format!("Card {i}"),
+            ..Ticket::default()
+        });
+    }
+    p.save(&t.ws).unwrap();
+    t.type_text("/board");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Board · 2 cards · 0 done");
+    t.assert_frame("T01 Card 1");
+    t.assert_frame("T02 Card 2");
+}
+
+#[test]
+fn import_starts_in_a_folder_without_a_plan_and_is_refused_in_one_that_has_a_plan() {
+    use prism_core::plan::{Finished, Mode, Plan};
+    let mut t = T::new();
+    // A folder with files and no plan: the next message starts an import.
+    std::fs::write(t.ws.root.join("main.rs"), "fn main() {}\n").unwrap();
+    t.key(KeyCode::F(2));
+    t.type_text("/import");
+    t.key(KeyCode::Enter);
+    t.wait_frame("your next message starts an import");
+    // Once the folder has a plan there is nothing to import, and the chat says so.
+    let mut p = Plan::with_mode("Notes app", Mode::Import);
+    p.id = "plan-1".into();
+    p.finished = Some(Finished::default());
+    p.save(&t.ws).unwrap();
+    t.type_text("/ask");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Ask mode");
+    t.type_text("/import");
+    t.key(KeyCode::Enter);
+    let frame = t.wait_frame("already has a plan");
+    assert!(
+        !frame.contains("your next message starts an import\n"),
+        "{frame}"
+    );
+    assert_eq!(
+        t.app.chat.mode.mode,
+        prism_core::modes::Mode::Ask,
+        "the mode did not change"
+    );
+}
+
+#[test]
+fn past_sixty_percent_of_the_window_a_handoff_is_suggested_once_and_its_keys_answer_it() {
+    let mut t = T::new();
+    t.key(KeyCode::F(2));
+    t.type_text("hello");
+    t.key(KeyCode::Enter);
+    t.wait("the answer", |a| !a.chat.busy());
+    let set_tokens = |t: &mut T, n: u64| {
+        let idx = &mut t.app.chat.topics.as_mut().unwrap().index;
+        let cur = idx.current.clone();
+        idx.threads.iter_mut().find(|x| x.id == cur).unwrap().tokens = n;
+    };
+    // 50%: nothing. 62%: the card, with its four answers.
+    set_tokens(&mut t, 100_000);
+    t.app.act_after_turn(false);
+    t.assert_not_frame("This conversation is long");
+    set_tokens(&mut t, 125_000);
+    t.app.act_after_turn(false);
+    let frame = t.assert_frame("This conversation is long: 62%");
+    for key in [
+        "c Compact",
+        "h Hand off here",
+        "n Hand off to a new chat",
+        "l Not now",
+    ] {
+        assert!(frame.contains(key), "{key} missing\n{frame}");
+    }
+    // Not now closes it, and it is not offered again.
+    t.key(KeyCode::Char('l'));
+    t.assert_not_frame("This conversation is long");
+    t.app.act_after_turn(false);
+    t.assert_not_frame("This conversation is long");
+}
+
+#[test]
+fn the_handoff_card_compact_key_asks_the_session_to_compact() {
+    let mut t = T::new();
+    t.key(KeyCode::F(2));
+    t.type_text("hello");
+    t.key(KeyCode::Enter);
+    t.wait("the answer", |a| !a.chat.busy());
+    {
+        let idx = &mut t.app.chat.topics.as_mut().unwrap().index;
+        let cur = idx.current.clone();
+        idx.threads.iter_mut().find(|x| x.id == cur).unwrap().tokens = 130_000;
+    }
+    t.app.act_after_turn(false);
+    t.assert_frame("This conversation is long");
+    t.key(KeyCode::Char('c'));
+    t.assert_not_frame("This conversation is long");
+    t.wait("the compact", |a| !a.chat.busy());
+    let log = std::fs::read_to_string(t.path("t/order.log")).unwrap();
+    assert!(log.contains("recv:/compact"), "{log}");
+}

@@ -3282,9 +3282,15 @@ mod tests {
         let all = Topics::pickable(&ws, "a", "");
         let refs: Vec<_> = all.iter().map(|c| c.reference.as_str()).collect();
         assert!(refs.contains(&"a/t1") && refs.contains(&"b/t1"), "{refs:?}");
-        assert!(!refs.contains(&"c/t1"), "a topic nobody wrote in is not offered");
+        assert!(
+            !refs.contains(&"c/t1"),
+            "a topic nobody wrote in is not offered"
+        );
         let here = all.iter().find(|c| c.reference == "a/t1").unwrap();
-        assert_eq!((here.label.as_str(), here.chat.as_str()), ("tax forms", "This chat"));
+        assert_eq!(
+            (here.label.as_str(), here.chat.as_str()),
+            ("tax forms", "This chat")
+        );
         let some = Topics::pickable(&ws, "a", "GARD");
         assert_eq!(some.len(), 1);
         assert_eq!(some[0].reference, "b/t1");

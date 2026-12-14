@@ -2661,7 +2661,12 @@ impl App {
             self.chat.ref_cache = Some((word.clone(), list));
             self.chat.ref_sel = 0;
         }
-        let list = self.chat.ref_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+        let list = self
+            .chat
+            .ref_cache
+            .as_ref()
+            .map(|c| c.1.clone())
+            .unwrap_or_default();
         let n = list.len();
         let mut pick: Option<usize> = None;
         if n > 0 {
@@ -2710,9 +2715,11 @@ impl App {
                     });
                 if !list.is_empty() {
                     ui.label(
-                        RichText::new("Point to a topic · Up and Down choose · Tab or Enter takes it")
-                            .size(12.0)
-                            .color(t.text_secondary),
+                        RichText::new(
+                            "Point to a topic · Up and Down choose · Tab or Enter takes it",
+                        )
+                        .size(12.0)
+                        .color(t.text_secondary),
                     );
                 }
             });

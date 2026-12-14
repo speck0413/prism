@@ -18,8 +18,8 @@ use ratatui::Frame;
 #[derive(Default)]
 pub struct RunsState {
     records: Vec<DispatchRecord>,
-    resolved: std::collections::HashSet<usize>,
-    resolved_label: String,
+    pub(super) resolved: std::collections::HashSet<usize>,
+    pub(super) resolved_label: String,
     error: Option<String>,
     /// Rows scrolled down from the newest.
     scroll: usize,

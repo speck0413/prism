@@ -392,6 +392,7 @@ plan_chat_help: Answer lines by number (4: ok, 7: your wording, 9: agent's call)
 plan_chat_done: Plan done: {{tickets}} cards, saved in {{files}}. They are on the Plan screen; your next message here starts a new plan.
 plan_chat_nothing: Answer a line by its number, or write something, then send.
 plan_cli_saved: Saved. Resume with: prism plan --resume {{id}}
+import_has_plan: This project already has a plan, so there is nothing to import. Plan a feature or a fix instead.
 import_no_draft: There is no draft to accept yet. Wait for the agent's draft.
 import_send_first: Send your changes first; the agent puts them in the draft, then you accept it.
 import_accepted: Accepted the draft.

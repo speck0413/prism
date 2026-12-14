@@ -411,7 +411,8 @@ pub fn split_attachments(ws: Option<&Workspace>, message: &str) -> (Vec<String>,
 pub fn split_refs(ws: Option<&Workspace>, message: &str) -> (Vec<String>, String) {
     const LABEL: &str = "\u{1}";
     const PATH: &str = "\u{2}";
-    let line = crate::templates::message(ws, "topic_reference", &[("label", LABEL), ("path", PATH)]);
+    let line =
+        crate::templates::message(ws, "topic_reference", &[("label", LABEL), ("path", PATH)]);
     let (Some((pre, rest)), true) = (line.split_once(LABEL), line.contains(PATH)) else {
         return (Vec::new(), message.to_string());
     };
@@ -690,7 +691,10 @@ mod tests {
         let line = crate::templates::message(
             None,
             "topic_reference",
-            &[("label", "Plan B"), ("path", ".prism/chats/c1/topics/t2.md")],
+            &[
+                ("label", "Plan B"),
+                ("path", ".prism/chats/c1/topics/t2.md"),
+            ],
         );
         let stored = format!("{line}\n{line}\nwhat did we decide?");
         let (labels, text) = split_refs(None, &stored);
