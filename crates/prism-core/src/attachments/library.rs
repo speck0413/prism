@@ -287,8 +287,8 @@ pub(super) fn start(file: PathBuf, mode: Mode) {
     let Some(dir) = file.parent().map(Path::to_path_buf) else {
         return;
     };
-    // docmill reports a page only once its layout is done, after it has read every page, so the
-    // count would show only near the end. The chip counts from the start instead.
+    // docmill reports pages through its reading/OCR phase and its layout phase alike, but not
+    // before the first page is read, so the chip starts at the page count read from the page tree.
     let total = pages_ahead(&file);
     let job = Arc::new(Job {
         cancel: Arc::new(AtomicBool::new(false)),
@@ -311,7 +311,13 @@ pub(super) fn start(file: PathBuf, mode: Mode) {
                     std::thread::sleep(p);
                 }
                 if let Ok(mut s) = job.status.lock() {
-                    *s = Status::Converting { done, total };
+                    if let Status::Converting {
+                        done: seen,
+                        total: known,
+                    } = *s
+                    {
+                        *s = advance(seen, known, done, total);
+                    }
                 }
                 job.changed.notify_all();
             })
@@ -331,6 +337,17 @@ pub(super) fn start(file: PathBuf, mode: Mode) {
         }
         job.changed.notify_all();
     });
+}
+
+/// Fold one docmill report into the chip's count. docmill's `done` never falls but may repeat
+/// (reading and layout meet at the half-way point), so the count only rises and never passes the
+/// total. The total stays the one read up front unless docmill reports a different, larger one.
+fn advance(seen: usize, known: usize, done: usize, total: usize) -> Status {
+    let total = if total > 0 { total.max(known) } else { known };
+    Status::Converting {
+        done: done.max(seen).min(total),
+        total,
+    }
 }
 
 /// A PDF's page count from its page tree alone (0: not a PDF, or not known yet).
@@ -579,4 +596,36 @@ pub fn raw(path: &Path, doc: &str) -> Result<PathBuf> {
     perm.set_readonly(true);
     fs::set_permissions(&out, perm)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_count_only_rises_and_stays_within_the_total() {
+        // reading fills 0..total/2, layout the rest; the half-way value repeats once
+        let reports = [0, 1, 2, 5, 5, 7, 6, 9, 10, 12];
+        let (mut seen, mut known) = (0, 10);
+        let mut shown = vec![];
+        for done in reports {
+            let Status::Converting { done: d, total } = advance(seen, known, done, 10) else {
+                unreachable!()
+            };
+            assert_eq!(total, 10);
+            assert!(d >= seen && d <= total);
+            (seen, known) = (d, total);
+            shown.push(d);
+        }
+        assert_eq!(shown.last(), Some(&10));
+        assert!(shown.iter().any(|&d| d > 0 && d < 10));
+    }
+
+    #[test]
+    fn a_zero_total_report_keeps_the_known_total() {
+        assert_eq!(
+            advance(3, 8, 4, 0),
+            Status::Converting { done: 4, total: 8 }
+        );
+    }
 }

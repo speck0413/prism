@@ -122,7 +122,8 @@ fn a_large_pdf_uploads_at_once_converts_in_the_background_and_is_found_by_page()
     // never past the end. (Whether it caught a half-way count depends on how fast the machine is,
     // so that is not asserted.)
     assert!(
-        seen.iter().all(|&(d, t)| t == 300 && d <= 300),
+        seen.iter().all(|&(d, t)| t == 300 && d <= 300)
+            && seen.windows(2).all(|w| w[0].0 <= w[1].0),
         "{:?}",
         &seen[..seen.len().min(5)]
     );
