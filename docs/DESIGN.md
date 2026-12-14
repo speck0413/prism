@@ -1097,7 +1097,8 @@ and the agent searches), and with the next message after an import. The prism do
 prose to decide; the agent greps. (A measured rule behind this: give a path, not the content;
 pasting a log cost 4-7 times its path.) A chat in Ask mode (the default, see "Chat modes") has the
 read-only tools (`[modes] ask_tools = ["Read", "Grep", "Glob"]`): the agent can search the
-workspace and this chat's topic files, never edit or run anything; other chats stay hidden by the
+workspace and this chat's topic files, never edit or run anything (the shell is there only for
+`prism docs`, see "Attachments"); other chats stay hidden by the
 sandbox wall unless imported or `search = "all"`. (The 2026-12-07 rule "plain chat turns are
 read-only" is replaced by the modes: Code mode edits and runs.) The line gives full paths (Claude Code's Read takes absolute paths only; with
 relative ones Haiku failed to open the file) and rides again whenever the known topics changed since
@@ -1219,6 +1220,11 @@ Markdown with page markers, the page/table/figure index and search terms).
   (`-l <library>`; without it, the `library.docs` of the chat folder the command runs in). Output
   is short, the page first, capped at 4 KB. `raw` writes the original to a new read-only file in
   the temp folder and prints its path. Claude may run these without asking (`profile::COMMON`).
+  Ask and research chats get the shell for them: in Claude Code's default permission mode, with
+  every allow rule but prism's reading commands dropped (`profile::reads_only`), so whatever
+  would change a file is refused (a chat never prompts). pi runs such a turn with the project
+  folder read-only in its sandbox. Live check (Haiku, a scanned 20-page inductor datasheet, OCR
+  on): one search and one page read found the maximum DC resistance on page 3.
   The prompt text is `prompts/docs-library.md`; each file gets one line (`attached_doc`).
 - **OCR.** Scanned pages are read with the PP-OCR models when they ship beside the executable
   (`ppocr/`, or `../share/prism/ppocr/` for the .deb and the per-user install; `$DOCMILL_MODELS`
