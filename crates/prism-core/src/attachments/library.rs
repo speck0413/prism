@@ -287,9 +287,12 @@ pub(super) fn start(file: PathBuf, mode: Mode) {
     let Some(dir) = file.parent().map(Path::to_path_buf) else {
         return;
     };
+    // docmill reports a page only once its layout is done, after it has read every page, so the
+    // count would show only near the end. The chip counts from the start instead.
+    let total = pages_ahead(&file);
     let job = Arc::new(Job {
         cancel: Arc::new(AtomicBool::new(false)),
-        status: Mutex::new(Status::Converting { done: 0, total: 0 }),
+        status: Mutex::new(Status::Converting { done: 0, total }),
         changed: Condvar::new(),
     });
     if let Ok(mut jobs) = JOBS.lock() {
@@ -328,6 +331,17 @@ pub(super) fn start(file: PathBuf, mode: Mode) {
         }
         job.changed.notify_all();
     });
+}
+
+/// A PDF's page count from its page tree alone (0: not a PDF, or not known yet).
+fn pages_ahead(file: &Path) -> usize {
+    if super::ext(&file.to_string_lossy()) != "pdf" {
+        return 0;
+    }
+    fs::read(file)
+        .ok()
+        .and_then(|b| lopdf::Document::load_metadata_mem(&b).ok())
+        .map_or(0, |m| (m.page_count as usize).min(MAX_PAGES))
 }
 
 fn convert_draft(

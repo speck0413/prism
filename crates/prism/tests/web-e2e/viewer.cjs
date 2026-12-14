@@ -249,9 +249,16 @@ function outside() {
     // A long PDF converts in the background: the chip counts its pages (yellow), a message sent
     // meanwhile waits for it (the chip says so), Stop ends the conversion (red) and keeps the
     // message in the box; once a conversion ends, the waiting message goes by itself.
+    // The count shows from the start ("page 1 of 1,500" as the upload is taken), never only
+    // once the last pages are done.
+    const uploaded = page.waitForResponse((r) => r.url().includes('/api/upload') && r.url().includes('name=manual.pdf'));
     await page.locator('#file-input').setInputFiles({ name: 'manual.pdf', mimeType: 'application/pdf', buffer: textPdf(1500) });
+    const firstWords = (await (await uploaded).json()).words;
+    check(firstWords === 'Converting… page 1 of 1,500', `the page count shows as soon as the upload is taken (${firstWords})`);
     const converting = page.locator('#attached .app-chip.up .app-chipstate', { hasText: /Converting… page \d/ });
     await converting.waitFor({ timeout: 20000 });
+    const counted = Number((await converting.innerText()).match(/page ([\d,]+) of/)[1].replace(/,/g, ''));
+    check(counted < 1500, `the chip counts before the last page (page ${counted})`);
     await msg.fill('summarise the manual');
     await msg.press('Enter');
     await page.locator('#attached .app-chipstate', { hasText: 'sends when done' }).waitFor({ timeout: 10000 });

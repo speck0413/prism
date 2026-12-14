@@ -123,11 +123,12 @@ fn a_large_pdf_uploads_at_once_converts_in_the_background_and_is_found_by_page()
         "progress never advanced: {:?}",
         seen.last()
     );
-    let words = attachments::status_words(&Status::Converting {
-        done: 140,
-        total: 1371,
-    });
-    assert_eq!(words, "Converting… page 140 of 1,371");
+    // The count is known from the start, before docmill has done a page.
+    assert_eq!(seen.first(), Some(&(0, 300)), "{:?}", &seen[..seen.len().min(3)]);
+    let words = |done, total| attachments::status_words(&Status::Converting { done, total });
+    assert_eq!(words(0, 8), "Converting… page 1 of 8");
+    assert_eq!(words(140, 1371), "Converting… page 141 of 1,371");
+    assert_eq!(words(8, 8), "Converting… page 8 of 8");
     assert_eq!(
         attachments::status(&ws, &draft),
         Some(Status::Ready {

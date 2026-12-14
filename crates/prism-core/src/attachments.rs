@@ -171,11 +171,15 @@ pub fn cancel(ws: &Workspace, path: &str) {
 /// The chip's words for a conversion state.
 pub fn status_words(status: &Status) -> String {
     match status {
+        // The page being converted: "page 1 of 8" before the first one is done.
         Status::Converting { done, total } if *total > 0 => message(
             None,
             "attach_converting_page",
             &[
-                ("done", &crate::text::thousands(*done as u64)),
+                (
+                    "done",
+                    &crate::text::thousands((*done + 1).min(*total) as u64),
+                ),
                 ("total", &crate::text::thousands(*total as u64)),
             ],
         ),
