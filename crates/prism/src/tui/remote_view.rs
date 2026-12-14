@@ -239,8 +239,22 @@ fn status_note(v: &access::ServiceView) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What the last `copy` was given (tests do not write escape codes to the terminal).
+    pub(super) static COPIED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Copy text to the clipboard of the terminal (OSC 52; most terminals take it).
 pub(super) fn copy(text: &str) {
+    #[cfg(test)]
+    COPIED.with(|c| *c.borrow_mut() = Some(text.to_string()));
+    #[cfg(not(test))]
+    osc52(text);
+}
+
+#[cfg(not(test))]
+fn osc52(text: &str) {
     use std::io::Write as _;
     const B: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

@@ -1652,3 +1652,44 @@ fn remote_size_limit_uses_the_holders_choices() {
     t.wait_frame("echo next");
     t.assert_not_frame("Stop here");
 }
+
+// ---------------------------------------------------------------- tool rows
+
+#[test]
+fn keys_on_a_selected_tool_row_copy_its_input_and_output_in_full() {
+    use super::chat::{Entry as Row, ToolResult};
+    use super::remote_view::COPIED;
+    let mut t = T::new();
+    t.key(KeyCode::F(2));
+    let long = "y".repeat(900);
+    t.app.chat.items.push(Row::Tool {
+        id: "t1".into(),
+        name: "Bash".into(),
+        input: r#"{"command":"ls -la\necho done"}"#.into(),
+        result: Some(ToolResult {
+            preview: long.clone(),
+            chars: 5000,
+            is_error: false,
+        }),
+        expanded: true,
+    });
+    // Nothing is selected yet: a plain message, nothing copied.
+    COPIED.with(|c| *c.borrow_mut() = None);
+    t.ctrl('y');
+    assert_eq!(COPIED.with(|c| c.borrow().clone()), None);
+    t.key(KeyCode::Up);
+    t.assert_frame("Ctrl+Y copies the input");
+    t.ctrl('y');
+    assert_eq!(
+        COPIED.with(|c| c.borrow().clone()).as_deref(),
+        Some("ls -la\necho done")
+    );
+    t.assert_frame("Copied the input.");
+    t.ctrl('r');
+    assert_eq!(COPIED.with(|c| c.borrow().clone()), Some(long.clone()));
+    t.ctrl('b');
+    assert_eq!(
+        COPIED.with(|c| c.borrow().clone()),
+        Some(format!("ls -la\necho done\n\n{long}"))
+    );
+}

@@ -1171,6 +1171,9 @@ impl App {
             // Esc never interrupts the agent.
             KeyCode::Esc => self.chat.scroll = 0,
             KeyCode::Enter if empty && k.modifiers.is_empty() => self.chat_toggle_tool(),
+            KeyCode::Char(c @ ('y' | 'r' | 'b')) if k.modifiers == KeyModifiers::CONTROL => {
+                self.chat_copy_tool(c)
+            }
             KeyCode::Up if empty && has_tools => self.chat_move_tool(-1),
             KeyCode::Down if empty && has_tools => self.chat_move_tool(1),
             KeyCode::PageUp => self.chat.scroll += self.chat.page,
@@ -1223,6 +1226,37 @@ impl App {
         {
             *expanded = !*expanded;
         }
+    }
+
+    /// Ctrl+Y, Ctrl+R, Ctrl+B on the selected tool row: copy its input, its output, or both
+    /// (the whole text, as the web app does).
+    fn chat_copy_tool(&mut self, key: char) {
+        let Some(Entry::Tool {
+            name,
+            input,
+            result,
+            ..
+        }) = self
+            .chat
+            .selected_tool
+            .and_then(|i| self.chat.items.get(i))
+        else {
+            self.set_flash("Select a tool row with Up and Down first.", true);
+            return;
+        };
+        let input = tool_input_text(name, input);
+        let output = result.as_ref().map(|r| r.preview.clone()).unwrap_or_default();
+        let (text, what) = match key {
+            'y' => (input, "input"),
+            'r' => (output, "output"),
+            _ => (format!("{input}\n\n{output}"), "input and output"),
+        };
+        if text.trim().is_empty() {
+            self.set_flash("There is nothing to copy here.", true);
+            return;
+        }
+        super::remote_view::copy(&text);
+        self.set_flash(format!("Copied the {what}."), false);
     }
 
     fn chat_move_tool(&mut self, d: i32) {
@@ -2372,6 +2406,13 @@ impl App {
                                 out.push(Line::styled(format!("      {l}"), style));
                             }
                         }
+                        if selected {
+                            out.push(Line::styled(
+                                "      Ctrl+Y copies the input · Ctrl+R the output · Ctrl+B both"
+                                    .to_string(),
+                                dim,
+                            ));
+                        }
                         if self.details {
                             for l in wrap(&format!("Raw input: {input}"), width.saturating_sub(6)) {
                                 out.push(Line::styled(format!("      {l}"), dim));
@@ -2661,6 +2702,40 @@ fn tool_title(name: &str) -> String {
 }
 
 /// The one fact about a tool call a person wants: `Command: sleep 5`, `File: src/lib.rs`.
+/// What a tool was asked, in full: the command, an edit as its removed and added lines, a
+/// written file's contents, or the input as it came.
+fn tool_input_text(name: &str, input: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str());
+    if let Some(c) = text("command") {
+        return c.to_string();
+    }
+    let marked = |s: &str, mark: &str| {
+        s.split('\n')
+            .map(|l| format!("{mark}{l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if text("file_path").is_some() {
+        match name {
+            "Edit" => {
+                return format!(
+                    "{}\n{}",
+                    marked(text("old_string").unwrap_or_default(), "- "),
+                    marked(text("new_string").unwrap_or_default(), "+ ")
+                )
+            }
+            "Write" => return text("content").unwrap_or_default().to_string(),
+            _ => {}
+        }
+    }
+    if v.is_object() {
+        serde_json::to_string_pretty(&v).unwrap_or_else(|_| input.to_string())
+    } else {
+        input.to_string()
+    }
+}
+
 fn tool_what(name: &str, input: &str) -> Option<(&'static str, String)> {
     let v: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
     let get = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
