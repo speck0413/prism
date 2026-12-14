@@ -26,6 +26,12 @@ pub const COMMON: [&str; 8] = [
 /// The same, for a bare `prism --help`.
 const COMMON_BARE: &str = "Bash(prism --help)";
 
+/// Whether an allow rule only reads: any non-shell rule, and of the shell only prism's own
+/// reading commands ([`COMMON`]). A read-only chat keeps just these.
+pub fn reads_only(rule: &str) -> bool {
+    !rule.starts_with("Bash(") || rule == COMMON_BARE || COMMON.contains(&rule)
+}
+
 /// The rules a role's frontmatter grants. A file without `allow:` gets the shipped profile of
 /// the role of the same name (workspaces made before profiles existed keep working); an `allow:`
 /// line, even an empty one, is used as written.

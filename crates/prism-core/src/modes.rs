@@ -451,7 +451,7 @@ impl Setup {
         } else {
             None
         };
-        let tools: Vec<String> = match (&run_role, research) {
+        let mut tools: Vec<String> = match (&run_role, research) {
             (Some(a), _) if a.tools.as_ref().is_some_and(|t| !t.is_empty()) => {
                 a.tools.clone().unwrap_or_default()
             }
@@ -459,6 +459,10 @@ impl Setup {
             (None, true) => m.research_tools.clone(),
             (None, false) => m.ask_tools.clone(),
         };
+        let docs_shell = kind != Kind::Code && !tools.iter().any(|t| t == "Bash");
+        if docs_shell {
+            tools.push("Bash".into());
+        }
         let mut mcp: Vec<String> = enabled.to_vec();
         if research {
             mcp.extend(m.research_mcp.iter().cloned());
@@ -484,6 +488,14 @@ impl Setup {
         );
         req.spec.agents.clear();
         req.spec.meta.read_only = kind != Kind::Code;
+        // Ask and research read attached documents with `prism docs`, so they get the shell, but
+        // only prism's reading commands are allowed (`profile::reads_only`), and the default
+        // permission mode refuses whatever else would change files, as a chat never prompts.
+        // Other harnesses run a read-only turn in a sandbox whose project folder is read-only.
+        if docs_shell {
+            req.spec.permission_mode = "default".into();
+            req.spec.allow.retain(|a| crate::profile::reads_only(a));
+        }
         if let Some(a) = &run_role {
             req.spec.allow = crate::profile::effective_allow(ws, &self.config, Some(a), &extra);
         }

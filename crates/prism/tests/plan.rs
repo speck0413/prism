@@ -334,17 +334,25 @@ fn a_feature_plan_reads_the_open_project_but_may_not_change_it_and_asks_for_its_
         "{argv}"
     );
     assert!(argv.contains("where its tests live"), "{argv}");
-    // Read-only tools, in the project: never Edit, Write or Bash.
-    let tools = argv
-        .split('\0')
-        .skip_while(|a| *a != "--allowedTools" && *a != "--tools")
-        .nth(1)
-        .unwrap_or("")
-        .to_string();
+    // Read-only tools, in the project: never Edit or Write, and the shell only for prism's
+    // reading commands (attached documents), in the mode that refuses anything else.
+    let args: Vec<&str> = argv.split('\0').collect();
+    let after = |flag: &str| args.iter().position(|a| *a == flag).map(|i| args[i + 1]);
+    let tools = after("--tools").unwrap_or("");
     assert!(tools.contains("Read") && tools.contains("Grep"), "{argv}");
     assert!(
-        !tools.contains("Edit") && !tools.contains("Write") && !tools.contains("Bash"),
+        !tools.contains("Edit") && !tools.contains("Write"),
         "{tools}"
+    );
+    assert_eq!(after("--permission-mode"), Some("default"), "{argv}");
+    let allow = args.iter().skip_while(|a| **a != "--allowedTools").skip(1);
+    let shell: Vec<_> = allow
+        .take_while(|a| !a.starts_with("--"))
+        .filter(|a| a.starts_with("Bash("))
+        .collect();
+    assert!(
+        shell.iter().all(|a| a.starts_with("Bash(prism ")),
+        "{shell:?}"
     );
 }
 

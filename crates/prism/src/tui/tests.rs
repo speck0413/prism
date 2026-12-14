@@ -1268,7 +1268,7 @@ fn a_plain_turn_can_search_the_topics_of_this_chat() {
     send(&mut t, "@we discussed the mixer, what was it?");
     t.wait_frame("found: # which audio mixer for a studio");
     let args = std::fs::read_to_string(t.path("t/argv.live.2")).unwrap();
-    assert!(args.contains("--tools\0Read,Grep,Glob\0"), "{args:?}");
+    assert!(args.contains("--tools\0Read,Grep,Glob,Bash\0"), "{args:?}");
 }
 
 #[test]

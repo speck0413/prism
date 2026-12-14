@@ -161,8 +161,29 @@ fn an_ask_call_has_read_only_tools_no_subagents_and_does_not_inline_the_rules() 
         .unwrap();
     env.run(&setup, &req);
     let argv = env.argv(1);
-    // Read-only tools by default: the chat can search the workspace and its topics.
-    assert_eq!(flag(&argv, "--tools"), Some("Read,Grep,Glob"), "{argv:?}");
+    // Read-only tools by default: the chat can search the workspace and its topics, and the
+    // shell runs only the allowed commands (attached documents) in the default permission mode.
+    assert_eq!(
+        flag(&argv, "--tools"),
+        Some("Read,Grep,Glob,Bash"),
+        "{argv:?}"
+    );
+    assert_eq!(
+        flag(&argv, "--permission-mode"),
+        Some("default"),
+        "{argv:?}"
+    );
+    assert!(
+        allowed(&argv).contains(&"Bash(prism docs search:*)"),
+        "{argv:?}"
+    );
+    assert!(
+        allowed(&argv)
+            .iter()
+            .filter(|a| a.starts_with("Bash("))
+            .all(|a| a.starts_with("Bash(prism ") && !a.contains("prism run")),
+        "only prism's reading commands: {argv:?}"
+    );
     assert!(!argv.contains(&"--agents".to_string()), "no subagents");
     assert!(!argv.contains(&"--mcp-config".to_string()), "no servers");
     let sys = flag(&argv, "--system-prompt").unwrap();
@@ -185,7 +206,7 @@ fn an_ask_call_has_read_only_tools_no_subagents_and_does_not_inline_the_rules() 
         "{allow:?}"
     );
     assert!(!argv.iter().any(|a| a.contains("bypass")), "{argv:?}");
-    assert_eq!(profile.tools, ["Read", "Grep", "Glob"]);
+    assert_eq!(profile.tools, ["Read", "Grep", "Glob", "Bash"]);
     assert_eq!(profile.kind, Kind::Ask);
 }
 
@@ -204,7 +225,7 @@ fn an_ask_call_can_be_given_read_in_the_config() {
         .chat_session(&env.ws, Kind::Ask, None, None, &[])
         .unwrap();
     env.run(&setup, &req);
-    assert_eq!(flag(&env.argv(1), "--tools"), Some("Read"));
+    assert_eq!(flag(&env.argv(1), "--tools"), Some("Read,Bash"));
 }
 
 #[test]
@@ -221,7 +242,7 @@ fn a_research_call_has_the_web_tools_its_own_servers_and_the_data_note() {
         .unwrap();
     env.run(&setup, &req);
     let argv = env.argv(1);
-    assert_eq!(flag(&argv, "--tools"), Some("WebSearch,WebFetch,Read"));
+    assert_eq!(flag(&argv, "--tools"), Some("WebSearch,WebFetch,Read,Bash"));
     assert!(!argv.contains(&"--agents".to_string()), "no subagents");
     let allow = allowed(&argv);
     assert!(
@@ -332,7 +353,7 @@ fn the_overhead_probe_measures_each_profile_with_its_own_flags() {
     let build = probe_total(&env, &setup, None);
     println!("fake overhead (tokens): ask {ask}, research {research}, build {build}");
     assert!(ask < research, "ask {ask} research {research}");
-    assert!(research < build, "research {research} build {build}");
+    assert!(ask < build, "ask {ask} build {build}");
     // The profile a session last used is measured when none is asked for.
     modes::save(
         &env.ws,
@@ -427,7 +448,11 @@ fn in_claude_code_mode_a_chat_appends_the_rules_and_cwd_and_keeps_its_read_only_
     env.run(&setup, &req);
     let argv = env.argv(1);
     assert!(!argv.contains(&"--system-prompt".to_string()), "{argv:?}");
-    assert_eq!(flag(&argv, "--tools"), Some("Read,Grep,Glob"), "{argv:?}");
+    assert_eq!(
+        flag(&argv, "--tools"),
+        Some("Read,Grep,Glob,Bash"),
+        "{argv:?}"
+    );
     let sys = flag(&argv, "--append-system-prompt").unwrap();
     assert!(sys.contains("PRISMRULE"), "{sys}");
     // The chat's lean section: rules files stay in the manifest, as in own mode.

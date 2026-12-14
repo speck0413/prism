@@ -259,8 +259,11 @@ impl Backend for PiCli {
         let call_tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
         let mut writable = self.profile_dirs();
         writable.push(call_tmp.dir().to_path_buf());
-        let sandbox = AgentSandbox::resolve(&cfg, &spec.ws, &spec.hide, &writable)
+        let mut sandbox = AgentSandbox::resolve(&cfg, &spec.ws, &spec.hide, &writable)
             .map_err(anyhow::Error::new)?;
+        if spec.meta.read_only {
+            sandbox.rules.read_only.push(sandbox.rules.root.clone());
+        }
         line.extend(self.args(spec));
         let (binary, argv) = sandbox.wrap(&bin, &line);
         let tmp = call_tmp.env_path().display().to_string();
