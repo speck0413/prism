@@ -14,17 +14,47 @@ pub fn pid_alive(pid: u32) -> bool {
 }
 
 pub fn probe_pid(pid: u32) -> std::io::Result<bool> {
-    if cfg!(windows) {
-        let out = crate::shell::background_command("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-            .output()?;
-        if !out.status.success() {
-            return Err(std::io::Error::other(
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ));
-        }
-        return Ok(String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\"")));
+    #[cfg(windows)]
+    {
+        windows_probe(pid)
     }
+    #[cfg(not(windows))]
+    unix_probe(pid)
+}
+
+/// Asks the process table directly. The `tasklist` filter it replaces did not report an id that
+/// no process has as gone, so a dead owner's temp folders were never swept.
+#[cfg(windows)]
+fn windows_probe(pid: u32) -> std::io::Result<bool> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if h.is_null() {
+        return match unsafe { GetLastError() } {
+            // No process has this id.
+            ERROR_INVALID_PARAMETER => Ok(false),
+            // It exists, but belongs to someone this process may not watch.
+            ERROR_ACCESS_DENIED => Ok(true),
+            e => Err(std::io::Error::from_raw_os_error(e as i32)),
+        };
+    }
+    // An ended process stays openable while a handle to it is open; it is signalled then.
+    let waited = unsafe { WaitForSingleObject(h, 0) };
+    unsafe { CloseHandle(h) };
+    match waited {
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_OBJECT_0 => Ok(false),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(windows))]
+fn unix_probe(pid: u32) -> std::io::Result<bool> {
     if std::path::Path::new("/proc/self").exists() {
         let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
             Ok(bytes) => bytes,
@@ -248,4 +278,28 @@ pub fn step(ws: &Workspace) -> Option<String> {
 
 pub fn clear_step(ws: &Workspace) {
     let _ = std::fs::remove_file(step_path(ws));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_process_is_alive_and_an_ended_one_is_not() {
+        assert!(probe_pid(std::process::id()).unwrap());
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "exit"])
+                .spawn()
+        } else {
+            std::process::Command::new("true").spawn()
+        }
+        .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        // The child's handle is closed with it: its id now names no process.
+        drop(child);
+        assert!(!probe_pid(pid).unwrap());
+        assert!(!probe_pid(4_294_967_290).unwrap());
+    }
 }
