@@ -684,6 +684,7 @@ let page;
     check(await log.locator('.app-msg.user .app-chip').count() === 2, 'the transcript shows the attachments');
     await page.waitForFunction(() => window.__previews.size === 0, null, { timeout: 5000 }).catch(() => {});
     check(await page.evaluate(() => window.__previews.size) === 0, 'the sent pictures let go of their previews');
+    await page.waitForFunction(() => [...document.querySelectorAll('#transcript .app-msg.user img.app-thumb')].every((i) => i.complete && i.naturalWidth > 0), null, { timeout: 10000 }).catch(() => {});
     check(await page.evaluate(() => [...document.querySelectorAll('#transcript .app-msg.user img.app-thumb')].every((i) => i.complete && i.naturalWidth > 0)), 'and still show');
     await shot(page, 'attach-sent');
     const saved = echoed.match(/\.prism\/chats\/[^/]+\/uploads\/\d+\/(?:shot|image)\.png/g);
