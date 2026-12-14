@@ -3,12 +3,36 @@ use super::*;
 use crate::markdown::PARSES;
 use egui_kittest::{kittest::Queryable, Harness};
 
-fn chat(count: usize) -> (tempfile::TempDir, Harness<'static, App>) {
+/// A scratch folder that stays gone. Background threads (a staged attachment's conversion, the
+/// discard of an abandoned draft) can write into it after the window closes, so removal repeats
+/// until nothing comes back.
+struct Scratch(Option<tempfile::TempDir>);
+impl Scratch {
+    fn path(&self) -> &std::path::Path {
+        self.0.as_ref().unwrap().path()
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let dir = self.0.take().unwrap();
+        let path = dir.path().to_path_buf();
+        let start = std::time::Instant::now();
+        let mut quiet = 0;
+        while quiet < 10 && start.elapsed() < std::time::Duration::from_secs(10) {
+            let _ = std::fs::remove_dir_all(&path);
+            quiet = if path.exists() { 0 } else { quiet + 1 };
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        drop(dir);
+    }
+}
+
+fn chat(count: usize) -> (Scratch, Harness<'static, App>) {
     build_chat(count, false)
 }
 
-fn build_chat(count: usize, render: bool) -> (tempfile::TempDir, Harness<'static, App>) {
-    let dir = tempfile::tempdir().unwrap();
+fn build_chat(count: usize, render: bool) -> (Scratch, Harness<'static, App>) {
+    let dir = Scratch(Some(tempfile::tempdir().unwrap()));
     let root = dir.path().join("Garden");
     std::fs::create_dir(&root).unwrap();
     prism_core::init::init(&root).unwrap();
