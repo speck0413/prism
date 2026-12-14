@@ -215,6 +215,8 @@ attach_limits: PDF, Office, pictures or text, up to 20 MB each.
 attach_fix: Retry or remove the failed file before sending.
 attach_converting: Converting…
 attach_converting_page: Converting… page {{done}} of {{total}}
+attach_sends_when_done: sends when done
+attach_stop: Stop converting
 attach_cancelled: Conversion stopped.
 attach_password: This PDF needs a password. Save a copy without one and attach that.
 attach_pages: This file has more than {{max}} pages, the most one attachment takes.

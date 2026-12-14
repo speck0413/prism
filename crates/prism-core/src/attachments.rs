@@ -293,15 +293,18 @@ pub fn for_backend(ws: &Workspace, prompt: &str, claude: bool) -> String {
     };
     let mode = Mode::of(ws);
     let mut library = None;
+    let mut last = None;
     let mut out: Vec<String> = prompt
         .split('\n')
-        .map(|line| {
+        .enumerate()
+        .map(|(i, line)| {
             let Some(path) = line.strip_prefix(pre).and_then(|l| l.strip_suffix(post)) else {
                 return line.into();
             };
             if !stored(path) && !path.starts_with(".prism/uploads/") {
                 return line.into();
             }
+            last = Some(i);
             let Some(file) = crate::viewer::confined(&ws.root, path) else {
                 return words("attached_missing");
             };
@@ -314,19 +317,22 @@ pub fn for_backend(ws: &Workspace, prompt: &str, claude: bool) -> String {
             )
         })
         .collect();
-    if let Some(lib) = library {
+    if let (Some(lib), Some(at)) = (library, last) {
         let name = if mode == Mode::LibraryCode {
             "docs-query"
         } else {
             "docs-library"
         };
-        out.push(crate::templates::text(Some(ws), name, &[("library", &lib)]));
+        out.insert(
+            at + 1,
+            crate::templates::text(Some(ws), name, &[("library", &lib)]),
+        );
     }
     out.join("\n")
 }
 
 /// How the agent reads one attached file, for the chosen mode. A library line sets `library`, so
-/// the commands are explained once after all the files.
+/// the commands are explained once, after the last file.
 fn describe(
     ws: &Workspace,
     path: &str,

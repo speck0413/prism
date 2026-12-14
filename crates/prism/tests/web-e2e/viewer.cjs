@@ -15,7 +15,7 @@ let server = null;
 
 function start() {
   return new Promise((resolve, reject) => {
-    const p = spawn(BIN, ['web', '--listen', '127.0.0.1:0', '--root', ROOT], { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, HOME: process.env.WEB_HOME } });
+    const p = spawn(BIN, ['web', '--listen', '127.0.0.1:0', '--root', ROOT], { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, HOME: process.env.WEB_HOME, PRISM_TEST_PAGE_MS: '5' } });
     let out = '';
     const timer = setTimeout(() => reject(new Error('prism web did not start: ' + out)), 15000);
     p.stdout.on('data', (d) => {
@@ -25,6 +25,25 @@ function start() {
     });
     p.on('exit', (c) => { clearTimeout(timer); if (!server) reject(new Error('prism web exited ' + c + ': ' + out)); });
   });
+}
+
+// A text PDF of `pages` pages (page N says "Section N").
+function textPdf(pages) {
+  const objects = ['<< /Type /Catalog /Pages 2 0 R >>', '', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
+  const kids = [];
+  for (let n = 1; n <= pages; n++) {
+    const content = `BT /F1 12 Tf 72 720 Td (Page ${n} Section ${n} of the board) Tj ET`;
+    objects.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${objects.length} 0 R >>`);
+    kids.push(`${objects.length} 0 R`);
+  }
+  objects[1] = `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${pages} >>`;
+  let out = '%PDF-1.4\n';
+  const offsets = objects.map((o, i) => { const at = out.length; out += `${i + 1} 0 obj\n${o}\nendobj\n`; return at; });
+  const xref = out.length;
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` + offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('');
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, 'latin1');
 }
 
 let n = 0;
@@ -218,7 +237,7 @@ function outside() {
     await msg.press('Enter');
     await page.waitForFunction(() => document.querySelector('#message').value === 'compare documents' && document.querySelectorAll('#attached .app-chip').length === 3);
     await msg.press('Enter');
-    await page.locator('.app-msg.assistant').filter({ hasText: 'spec.docx.md' }).last().waitFor({ timeout: 20000 });
+    await page.locator('.app-msg.assistant').filter({ hasText: 'prism docs search' }).last().waitFor({ timeout: 20000 });
     await page.reload();
     const docsRow = page.locator('.app-msg.user').filter({ hasText: 'compare documents' }).last();
     await docsRow.getByRole('button', { name: 'Open sheet.pdf' }).click();
@@ -226,6 +245,28 @@ function outside() {
     check(await docsRow.locator('.app-chip').count() === 3, 'all documents survive retry and reload');
     await shot(page, 'viewer-pdf');
     await page.getByRole('button', { name: 'Close' }).click();
+
+    // A long PDF converts in the background: the chip counts its pages (yellow), a message sent
+    // meanwhile waits for it (the chip says so), Stop ends the conversion (red) and keeps the
+    // message in the box; once a conversion ends, the waiting message goes by itself.
+    await page.locator('#file-input').setInputFiles({ name: 'manual.pdf', mimeType: 'application/pdf', buffer: textPdf(1500) });
+    const converting = page.locator('#attached .app-chip.up .app-chipstate', { hasText: /Converting… page \d/ });
+    await converting.waitFor({ timeout: 20000 });
+    await msg.fill('summarise the manual');
+    await msg.press('Enter');
+    await page.locator('#attached .app-chipstate', { hasText: 'sends when done' }).waitFor({ timeout: 10000 });
+    await shot(page, 'attachment-waiting');
+    check(await msg.inputValue() === 'summarise the manual', 'a message waits in the box while its file converts');
+    await page.getByRole('button', { name: 'Stop converting' }).click();
+    await page.locator('#attached .app-chip.failed', { hasText: 'Conversion stopped.' }).waitFor({ timeout: 20000 });
+    check(await msg.inputValue() === 'summarise the manual', 'Stop ends the conversion and keeps the message');
+    await shot(page, 'attachment-stopped');
+    await page.locator('#attached').getByRole('button', { name: 'Remove manual.pdf' }).click();
+    await page.locator('#file-input').setInputFiles({ name: 'manual.pdf', mimeType: 'application/pdf', buffer: textPdf(400) });
+    await converting.waitFor({ timeout: 20000 });
+    await msg.press('Enter');
+    await page.locator('.app-msg.assistant').filter({ hasText: '(400 pages)' }).last().waitFor({ timeout: 30000 });
+    check(true, 'the waiting message went by itself once the conversion ended');
 
     // Outside sites: one that refuses framing gets the plain message; one that allows it shows.
     for (const p of ['deny', 'csp']) {

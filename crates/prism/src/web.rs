@@ -398,6 +398,8 @@ fn chat_words() -> Value {
         "retry": words("attach_retry"),
         "limits": words("attach_limits"),
         "fix": words("attach_fix"),
+        "sends": words("attach_sends_when_done"),
+        "stop": words("attach_stop"),
         "install": &*prism_core::checkup::INSTALL_GUIDE,
         "empty": words("web_projects_empty"),
         "where": words("web_projects_where"),
@@ -760,6 +762,25 @@ fn upload(
     if !same_origin(req, ctx) {
         return say(sock, "403 Forbidden", "wrong origin");
     }
+    // A staged file's conversion: how far it is (`status`), or stop it (`cancel`).
+    for (key, stop) in [("status", false), ("cancel", true)] {
+        let Some(path) = query_value(&req.query, key) else {
+            continue;
+        };
+        let Some(ws) = project(req, root) else {
+            return say(sock, "404 Not Found", "That project is not here.");
+        };
+        if stop {
+            prism_core::attachments::cancel(&ws, &path);
+        }
+        let body = conversion(prism_core::attachments::status(&ws, &path));
+        return respond(
+            sock,
+            "200 OK",
+            "application/json",
+            body.to_string().as_bytes(),
+        );
+    }
     if let Some(path) = query_value(&req.query, "discard") {
         if let Some(ws) = project(req, root) {
             if prism_core::attachments::discard(&ws, &path).is_ok() {
@@ -808,14 +829,29 @@ fn upload(
         }
     };
     let saved = rel.rsplit('/').next().unwrap_or_default();
+    let mut body = conversion(prism_core::attachments::status(&ws, &rel));
+    body["path"] = json!(rel);
+    body["name"] = json!(saved);
+    body["size"] = json!(len);
     respond(
         sock,
         "200 OK",
         "application/json",
-        json!({ "path": rel, "name": saved, "size": len })
-            .to_string()
-            .as_bytes(),
+        body.to_string().as_bytes(),
     )
+}
+
+/// A conversion's state for the attachment chip: `converting` (yellow), `failed` (red, the
+/// original still goes with the message) or `ready`, with the chip's words.
+fn conversion(status: Option<prism_core::attachments::Status>) -> serde_json::Value {
+    use prism_core::attachments::{status_words, Status};
+    let state = match &status {
+        Some(Status::Converting { .. }) => "converting",
+        Some(Status::Failed { .. }) => "failed",
+        _ => "ready",
+    };
+    let words = status.as_ref().map(status_words).unwrap_or_default();
+    json!({ "state": state, "words": words })
 }
 
 type Paired = Option<(pairing::Store, String)>;

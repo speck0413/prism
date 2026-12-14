@@ -264,9 +264,17 @@ pub(super) fn start(file: PathBuf, mode: Mode) {
         jobs.insert(dir.clone(), job.clone());
     }
     std::thread::spawn(move || {
+        // `$PRISM_TEST_PAGE_MS` (tests only): slow each page down, to watch a conversion run.
+        let pause = std::env::var("PRISM_TEST_PAGE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(std::time::Duration::from_millis);
         let progress: docmill::Progress = {
             let job = job.clone();
             Arc::new(move |done, total| {
+                if let Some(p) = pause {
+                    std::thread::sleep(p);
+                }
                 if let Ok(mut s) = job.status.lock() {
                     *s = Status::Converting { done, total };
                 }

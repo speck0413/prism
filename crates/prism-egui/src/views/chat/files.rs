@@ -1,8 +1,8 @@
-//! Keep drafts in their chat while files are converted off the UI thread.
+//! Keep drafts in their chat while files are saved and converted off the UI thread.
 use super::*;
 use egui::DroppedFile;
 use prism_core::{
-    attachments::{self, words},
+    attachments::{self, words, Status},
     workspace::Workspace,
 };
 use std::io::Read;
@@ -17,8 +17,10 @@ struct Saved {
 }
 impl Drop for Saved {
     fn drop(&mut self) {
-        if let Some(ws) = &self.ws {
-            let _ = attachments::discard(ws, &self.path);
+        // Discarding waits for a running conversion to stop: never on the UI thread.
+        if let Some(ws) = self.ws.take() {
+            let path = std::mem::take(&mut self.path);
+            std::thread::spawn(move || attachments::discard(&ws, &path));
         }
     }
 }
@@ -86,6 +88,30 @@ impl Draft {
             None
         }
     }
+    /// The conversion of a saved draft, while this window converts it.
+    fn conversion(&self) -> Option<attachments::Status> {
+        match &self.state {
+            State::Done(Saved {
+                path, ws: Some(ws), ..
+            }) => attachments::status(ws, path),
+            _ => None,
+        }
+    }
+    fn converting(&self) -> bool {
+        matches!(
+            self.conversion(),
+            Some(attachments::Status::Converting { .. })
+        )
+    }
+    /// Stop the conversion (Stop while a message waits for it).
+    fn cancel(&self) {
+        if let State::Done(Saved {
+            path, ws: Some(ws), ..
+        }) = &self.state
+        {
+            attachments::cancel(ws, path);
+        }
+    }
     pub(super) fn into_path(self) -> Option<String> {
         if let State::Done(mut saved) = self.state {
             saved.ws = None;
@@ -94,7 +120,7 @@ impl Draft {
             None
         }
     }
-    fn chip(&mut self, ui: &mut Ui, retry: &mut Option<DroppedFile>) -> bool {
+    fn chip(&mut self, ui: &mut Ui, retry: &mut Option<DroppedFile>, waiting: bool) -> bool {
         self.poll();
         let file = name(&self.source);
         let t = *theme::current(ui.ctx());
@@ -134,8 +160,27 @@ impl Draft {
         }
         ui.label(RichText::new(fmt::clip(&file, 36)).size(12.))
             .on_hover_text(&file);
+        let conversion = self.conversion();
         match &self.state {
+            State::Done(_) if matches!(conversion, Some(Status::Converting { .. })) => {
+                let mut text = attachments::status_words(conversion.as_ref().unwrap());
+                if waiting {
+                    text = format!("{text} · {}", words("attach_sends_when_done"));
+                }
+                chip_icon(ui, Some(Icon::Running), &text, &t.running);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            State::Done(_) if matches!(conversion, Some(Status::Failed { .. })) => {
+                let reason = attachments::status_words(conversion.as_ref().unwrap());
+                chip_icon(ui, Some(Icon::Error), &reason, &t.error);
+            }
             State::Done(saved) => {
+                if let Some(Status::Ready { note }) = &conversion {
+                    if !note.is_empty() {
+                        ui.label(RichText::new(note).size(12.).color(t.text_secondary));
+                    }
+                }
                 let size = &saved.size;
                 let size = if *size < 1024 {
                     format!("{size} B")
@@ -274,6 +319,7 @@ impl App {
             return;
         }
         let mut retry = None;
+        let waiting = self.chat.send_waiting;
         egui::ScrollArea::horizontal()
             .id_salt("draft-files")
             .show(ui, |ui| {
@@ -283,7 +329,7 @@ impl App {
                         egui::Frame::group(ui.style())
                             .inner_margin(4)
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| remove = d.chip(ui, &mut retry));
+                                ui.horizontal(|ui| remove = d.chip(ui, &mut retry, waiting));
                             });
                         !remove
                     });
@@ -293,8 +339,27 @@ impl App {
             self.attach(ui.ctx(), vec![file]);
         }
     }
+    /// A message waits for its files' conversions (the chips say so) and goes when they end.
+    pub(super) fn send_when_converted(&mut self) {
+        if self.chat.send_waiting && !self.chat.files.iter().any(Draft::converting) {
+            self.chat.send_waiting = false;
+            self.submit_chat();
+        }
+    }
+    /// Stop the conversions a waiting message holds for; the message stays in the box.
+    pub(crate) fn stop_waiting(&mut self) -> bool {
+        if !std::mem::take(&mut self.chat.send_waiting) {
+            return false;
+        }
+        self.chat.files.iter().for_each(Draft::cancel);
+        true
+    }
     pub(super) fn files_ready(&mut self) -> bool {
         if self.chat.files.iter().all(|f| f.path().is_some()) {
+            if self.chat.files.iter().any(Draft::converting) {
+                self.chat.send_waiting = true;
+                return false;
+            }
             return true;
         }
         let failed = self

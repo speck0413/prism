@@ -104,6 +104,8 @@ pub struct ChatState {
     items: Vec<Item>,
     markdown: crate::markdown::Cache,
     files: Vec<files::Draft>,
+    /// The message was sent while files were still converting: it goes when they are done.
+    send_waiting: bool,
     v_handled: bool,
     input: String,
     gen: u64,
@@ -219,6 +221,11 @@ impl ChatState {
 
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    /// A sent message waits for its files' conversions.
+    pub fn is_waiting(&self) -> bool {
+        self.send_waiting
     }
 
     /// The chat's model is writing a handoff note.
@@ -1162,6 +1169,9 @@ impl App {
     }
 
     pub(crate) fn stop_chat(&mut self) {
+        if self.stop_waiting() {
+            return;
+        }
         match &self.chat.conn {
             Conn::Starting => {
                 self.cancel_pending();
@@ -2249,8 +2259,9 @@ impl App {
 
     // While a turn runs, an empty draft offers Stop. A new message queues instead.
     fn send_button(&mut self, ui: &mut Ui, t: &Tokens, who: &str) -> bool {
-        let can = !self.chat.input.trim().is_empty() || !self.chat.files.is_empty();
-        let stop = self.chat.busy && !can;
+        let waiting = self.chat.send_waiting;
+        let can = !waiting && (!self.chat.input.trim().is_empty() || !self.chat.files.is_empty());
+        let stop = waiting || (self.chat.busy && !can);
         let side = if touch(ui) { 44. } else { 28. };
         let (btn, br) = ui.allocate_exact_size(
             Vec2::splat(side),
@@ -2293,7 +2304,9 @@ impl App {
                 t.text_disabled
             },
         );
-        let name = if stop {
+        let name = if waiting {
+            prism_core::attachments::words("attach_stop")
+        } else if stop {
             format!("Stop {who}")
         } else {
             "Send".to_string()
@@ -2301,13 +2314,20 @@ impl App {
         br.widget_info(move || {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, can || stop, name.clone())
         });
-        let br = br.on_hover_text(if stop {
+        let br = br.on_hover_text(if waiting {
+            format!(
+                "{}  (Ctrl+.)",
+                prism_core::attachments::words("attach_stop")
+            )
+        } else if stop {
             format!("Stop {who}… (Ctrl+.)")
         } else {
             "Send (Enter)".to_string()
         });
         if br.clicked() {
-            if stop {
+            if waiting {
+                self.stop_waiting();
+            } else if stop {
                 self.chat.dialog = ChatDialog::Stop;
             } else {
                 return true;
@@ -2331,6 +2351,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let focused = ctx.memory(|m| m.has_focus(id));
         self.file_input(ui, focused);
+        self.send_when_converted();
         let mut send = false;
         let popup = self.slash_popup(ui, id, focused);
         if focused {

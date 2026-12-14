@@ -3262,19 +3262,19 @@ fn attach_documents_and_paste_a_picture() {
     shot(&mut h, "chat-attachments");
     send_msg(&mut h, "compare");
     wait_until(&mut h, "received", |_| {
-        env.t("order.log").contains("spec.docx.md")
+        env.t("order.log").contains("prism docs search")
     });
     let log = env.t("order.log");
     for word in [
         "/uploads/1/",
         "sheet.pdf",
-        "sheet.pdf.md",
-        "only for figures",
-        "no extractable text",
+        "document 1 (1 page)",
         "part.png",
         "see the image",
-        "spec.docx.md",
-        "offset and limit",
+        "spec.docx",
+        "document 2",
+        "in this chat's document library",
+        "library.docs",
     ] {
         assert!(log.contains(word), "{log}");
     }
@@ -3612,4 +3612,97 @@ echo '{"models":[{"slug":"swift","display_name":"Swift","supported_reasoning_lev
         toml_of(&env).contains("effort = \"ultra\"")
     });
     std::env::remove_var("PRISM_CODEX_BIN");
+}
+
+/// A text PDF of `pages` pages built by hand (page N says "Section N").
+fn text_pdf(pages: usize) -> Vec<u8> {
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        String::new(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut kids = vec![];
+    for n in 1..=pages {
+        let content = format!("BT /F1 12 Tf 72 720 Td (Page {n} Section {n} of the board) Tj ET");
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ));
+        let page = objects.len() + 1;
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+            page - 1
+        ));
+        kids.push(format!("{page} 0 R"));
+    }
+    objects[1] = format!(
+        "<< /Type /Pages /Kids [{}] /Count {pages} >>",
+        kids.join(" ")
+    );
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![];
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+    for o in offsets {
+        out.extend(format!("{o:010} 00000 n \n").bytes());
+    }
+    out.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .bytes(),
+    );
+    out
+}
+
+#[test]
+fn a_message_waits_for_a_converting_file_and_stop_cancels_the_conversion() {
+    let env = Env::new();
+    env.init_workspace();
+    env.sign_in();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    let drop = |h: &mut egui_kittest::Harness<'static, prism_egui::App>, pages| {
+        h.input_mut().dropped_files.push(egui::DroppedFile {
+            name: "manual.pdf".into(),
+            bytes: Some(text_pdf(pages).into()),
+            ..Default::default()
+        });
+    };
+    // Slow enough to watch: 20 ms a page.
+    std::env::set_var("PRISM_TEST_PAGE_MS", "20");
+    drop(&mut h, 400);
+    wait_until(&mut h, "converting chip", |h| {
+        h.query_by_label_contains("Converting… page").is_some()
+    });
+    shot(&mut h, "chat-attachment-converting");
+    send_msg(&mut h, "summarise");
+    wait_until(&mut h, "waiting chip", |h| {
+        h.query_by_label_contains("sends when done").is_some()
+    });
+    assert!(!env.t("order.log").contains("summarise"));
+    shot(&mut h, "chat-attachment-waiting");
+    click(&mut h, "Stop converting");
+    wait_until(&mut h, "stopped chip", |h| has(h, "Conversion stopped."));
+    shot(&mut h, "chat-attachment-stopped");
+    assert!(!env.t("order.log").contains("summarise"));
+    assert!(h.query_by_label_contains("sends when done").is_none());
+    click(&mut h, "Remove manual.pdf");
+
+    drop(&mut h, 150);
+    wait_until(&mut h, "chip", |h| has(h, "Remove manual.pdf"));
+    send_msg(&mut h, "summarise");
+    wait_until(&mut h, "sent after the conversion", |_| {
+        env.t("order.log").contains("summarise")
+    });
+    let log = env.t("order.log");
+    assert!(
+        log.contains("document 1 (150 pages)") && log.contains("prism docs search"),
+        "{log}"
+    );
 }

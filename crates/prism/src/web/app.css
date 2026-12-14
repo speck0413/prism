@@ -411,6 +411,7 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-chip { position: relative; border-radius: 14px; }
 .app-filesize { white-space: nowrap; color: var(--ui-text-secondary); }
 .app-chip.up { border-left: 3px solid var(--ui-status-running-fg); }
+.app-chip.up .app-chipstate { white-space: normal; }
 .app-chip.failed { border-left-width: 3px; max-width: 100%; }
 @media (pointer: coarse) {
   .app-chip .app-ref-x, .app-chip-open, .app-chip .ui-btn { min-height: 44px !important; min-width: 44px; }
