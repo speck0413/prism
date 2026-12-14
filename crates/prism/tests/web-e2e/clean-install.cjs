@@ -50,6 +50,21 @@ async function watchBubbles(page) {
     }).observe(document.querySelector('#transcript') || document.body, { childList: true, subtree: true });
   });
 }
+// Note every notice shown from now on, even one gone again.
+async function watchToasts(page) {
+  await page.evaluate(() => {
+    window.__toasts = [];
+    new MutationObserver(() => { const t = document.querySelector('#toasts').innerText.trim(); if (t) window.__toasts.push(t); })
+      .observe(document.querySelector('#toasts'), { childList: true, subtree: true, characterData: true });
+  });
+}
+const harnessNames = ['Claude Code', 'pi', 'Codex', 'OpenCode'];
+// No notice since watchToasts names a harness other than the chat's own (`name`).
+async function onlyHarness(page, name) {
+  const said = await page.evaluate(() => window.__toasts);
+  const other = said.filter(t => harnessNames.some(h => h !== name && new RegExp(`\\b${h}\\b`).test(t)));
+  assert.deepEqual(other, [], `a notice names another harness than ${name}`);
+}
 // The setup card needs the person: tinted, a red stripe, a badge naming the reason; the header
 // says the same (never "Not started" or "Ready").
 async function needsYou(page) {
@@ -134,9 +149,13 @@ async function needsYou(page) {
     // Opening Settings reads the setup again; when that read comes after the copy, the setup is
     // already fine and Check again (shown only for a problem) is gone before it can be clicked.
     const installed = setup.getByText('Claude Code is installed.');
+    // A read that started before the install must not answer for the Check again after it.
+    await watchToasts(page);
     await setup.getByRole('button', { name: 'Check again' }).click({ timeout: 5000 })
       .catch(async (e) => { if (!(await installed.isVisible())) throw e; });
     await installed.waitFor();
+    await page.waitForTimeout(500);
+    assert.deepEqual((await page.evaluate(() => window.__toasts)).filter(t => /Claude Code/.test(t)), [], 'no notice says Claude Code is missing once it is installed');
     await page.locator('.ui-bottombar').getByRole('button', { name: 'Chat' }).click();
     assert.equal(await box.inputValue(), 'please keep my draft');
     assert.equal(await chat.getByRole('link', { name: 'Get pi' }).count(), 0);
@@ -151,6 +170,7 @@ async function needsYou(page) {
     await page.evaluate(() => { chat.pick = { model: 'opencode:opencode/free', effort: null }; localStorage.setItem(pickKey(), JSON.stringify(chat.pick)); chip(); });
     await box.fill('which harness');
     await watchBubbles(page);
+    await watchToasts(page);
     await box.press('Enter');
     await chat.getByText('OpenCode is not installed on this computer.').waitFor();
     assert.equal(await box.inputValue(), 'which harness');
@@ -159,6 +179,13 @@ async function needsYou(page) {
     await chat.getByRole('button', { name: 'Check setup' }).click();
     await setup.getByText('OpenCode is not installed on this computer.').waitFor();
     assert.doesNotMatch(await setup.innerText(), /Claude Code is installed|signed in to Claude/);
+    await setup.getByRole('button', { name: 'Check again' }).click();
+    await page.locator('#toasts').getByText(/OpenCode is not installed/).waitFor();
+    await onlyHarness(page, 'OpenCode');
+    // Back in the chat the card says it: the notice from Settings does not follow.
+    await page.locator('.ui-bottombar').getByRole('button', { name: 'Chat' }).click();
+    assert.equal(await page.locator('#toasts .ui-toast').count(), 0, 'the Check setup notice stays in Settings');
+    await chat.getByText('OpenCode is not installed on this computer.').waitFor();
     await page.screenshot({ path: path.join(process.env.WEB_SHOTS, 'clean-opencode-checkup.png') });
     assert.deepEqual(errors, []);
   } finally {

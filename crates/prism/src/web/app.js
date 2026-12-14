@@ -71,12 +71,13 @@ function ago(ms) {
 const newCid = () => 'w' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 // A short notice sits just above the message box (or the tab bar), never over the top bar or
 // the panel; only the newest shows, and it goes after about 2 s.
-function toast(text) {
+// `cls`: a kind of notice that can be taken back (see show()).
+function toast(text, cls) {
   // Placed by `top`, from the message box's own rectangle (the same coordinates whatever the
   // keyboard or the viewport does), and placed again every frame while it shows, so a box that
   // grows or a view drawn anew never ends up under it.
   const box = $('#toasts');
-  const t = h('div', { class: 'ui-toast', role: 'status' }, text);
+  const t = h('div', { class: 'ui-toast' + (cls ? ` ${cls}` : ''), role: 'status' }, text);
   box.replaceChildren(t);
   box.style.bottom = 'auto';
   const place = () => {
@@ -236,6 +237,8 @@ function buildTabs() {
   }
 }
 function show(tab) {
+  // A harness notice from Check setup is about Settings: the chat has its own setup card.
+  if (tab !== 'settings') for (const t of document.querySelectorAll('#toasts .app-toast-setup')) t.remove();
   app.tab = tab;
   save();
   crumbs();
@@ -3166,13 +3169,17 @@ async function openSettings() {
   renderSettings();
   if (rpc.up) await Promise.all([loadSettings(), loadRemote(), loadNotif(), loadFallback(), loadModelServers()]);
 }
+// Reads overlap (opening Settings, Check again, a reconnect): only the newest one counts, so an
+// answer from before an install never stands for a check made after it.
+let settingsRead = 0;
 async function loadSettings() {
   if (!app.project) return;
   const path = app.project;
+  const read = ++settingsRead;
   if (settings.path !== path) Object.assign(settings, { path, data: null, checkup: null, selftest: null, draft: {}, errors: {}, failed: false });
   try {
     const [d, c, m] = await Promise.all([rpc.call('settings.get', { path }), rpc.call('checkup', { path, model: (path === chat.path ? pick() : pick(path)).model }), rpc.call('chat.choices', { path })]);
-    if (path !== app.project) return;
+    if (path !== app.project || read !== settingsRead) return;
     for (const line of c.lines) {
       const tool = chatWords.install.tools.find(t => line.fix?.id === 'install_' + t.key);
       if (tool) line.text = installIssue(tool, m);
@@ -3185,7 +3192,7 @@ async function loadSettings() {
       refreshInstallCard(m);
     }
   } catch (e) {
-    if (e.link) return;
+    if (e.link || read !== settingsRead) return;
     settings.failed = e.type === 'not_initialised' ? 'This folder is not set up for Prism yet.' : "The settings couldn't be read.";
   }
   if (app.tab === 'settings') renderSettings();
@@ -3296,7 +3303,7 @@ function checkupSection() {
         class: 'ui-btn', type: 'button', onclick: async () => {
           const checked = await loadSettings();
           const missing = checked?.find(l => l.fix?.id.startsWith('install_'));
-          if (missing && app.tab === 'settings') toast(missing.text + ' ' + chatWords.install.restart);
+          if (missing && app.tab === 'settings') toast(missing.text + ' ' + chatWords.install.restart, 'app-toast-setup');
         },
       }, chatWords.install.again) : null]);
 }
