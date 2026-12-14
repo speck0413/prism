@@ -177,7 +177,7 @@ impl App {
                 self.chat_focus();
             } else if ctrl(Key::O) {
                 self.pick_attachments();
-            } else if ctrl(Key::Period) && self.chat.is_waiting() {
+            } else if self.chat.is_waiting() && ctrl(Key::Period) {
                 self.stop_waiting();
             } else if ctrl(Key::Period) && self.chat.is_busy() {
                 self.chat.dialog = crate::views::chat::ChatDialog::Stop;

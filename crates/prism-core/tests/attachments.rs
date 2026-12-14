@@ -176,7 +176,12 @@ fn scanned_pages_say_when_the_ocr_models_are_missing() {
         }
     );
     let f = stage(&ws, "text.pdf", &pdf(2, (0, ""))).unwrap();
-    assert_eq!(wait_ready(&ws, &f), Status::Ready { note: String::new() });
+    assert_eq!(
+        wait_ready(&ws, &f),
+        Status::Ready {
+            note: String::new()
+        }
+    );
 }
 
 #[test]

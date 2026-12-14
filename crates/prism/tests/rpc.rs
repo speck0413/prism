@@ -2702,7 +2702,7 @@ fn a_model_choice_for_a_holder_that_died_is_refused() {
 }
 
 #[test]
-fn a_text_model_gets_the_office_copy_and_a_picture_warning() {
+fn a_text_model_gets_the_office_file_in_the_library_and_a_picture_warning() {
     let t = pi_project(false);
     let mut r = Rpc::open(&t);
     let p = path(&t);
@@ -2728,7 +2728,8 @@ fn a_text_model_gets_the_office_copy_and_a_picture_warning() {
     t.wait_text(&t.proj(), &id, "pi says hi");
     let prompt = tfile(&t, "pi-stdin.1");
     assert!(
-        prompt.contains("spec.docx.md")
+        prompt.contains("document 1 (1 page)")
+            && prompt.contains("prism docs search")
             && prompt.contains("cannot see images")
             && !prompt.contains("Example spec"),
         "{prompt}"
