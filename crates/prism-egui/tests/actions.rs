@@ -415,6 +415,9 @@ fn summarize_and_fork_writes_a_note_and_opens_a_new_chat_from_it() {
     say(&mut h, "alpha");
     line(&mut h, "/chat:summarize-fork");
     wait_until(&mut h, "the note", |h| has(h, "Handoff note"));
+    // A waiting handoff note is a card that needs the person: the header and status bar say so.
+    assert!(has(&h, "Needs you 1"), "handoff card counts as Needs you");
+    assert!(!has(&h, "Idle"));
     click(&mut h, "Use this");
     wait_until(&mut h, "the new chat", |h| {
         contains(h, "Handed off to a new chat") && !contains(h, "echo alpha")

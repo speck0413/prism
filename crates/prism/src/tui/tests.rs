@@ -703,6 +703,16 @@ fn setup_models_pin_unpin_memory_and_reload_all() {
 // ---------------------------------------------------------------- status line
 
 #[test]
+fn an_open_card_counts_as_needs_you_in_the_status_line_and_the_tab_row() {
+    let mut t = T::new();
+    t.assert_frame("Nothing needs you");
+    t.app.chat.sandbox_card = Some("The sandbox could not start".to_string());
+    let frame = t.assert_frame("! 1 needs you");
+    assert!(frame.contains("● 1"), "{frame}");
+    assert!(!frame.contains("Nothing needs you"), "{frame}");
+}
+
+#[test]
 fn the_status_line_shows_the_reload_indicator_when_files_change() {
     let mut t = T::new();
     // Reload is shown only when something needs it; "tips" and "reload: ok" are gone.

@@ -111,6 +111,19 @@ enum SizeSource {
     Holder(String),
 }
 
+impl Chat {
+    /// How many cards wait for the person: size, sandbox and switch questions, the topic card,
+    /// a pick (replay, handoff question) and a handoff note.
+    pub(super) fn open_cards(&self) -> usize {
+        usize::from(self.size_card.is_some())
+            + usize::from(self.sandbox_card.is_some())
+            + usize::from(self.switch_card.is_some())
+            + usize::from(self.topics.as_ref().is_some_and(|t| t.card().is_some()))
+            + usize::from(self.acts.pick.is_some())
+            + usize::from(self.acts.note.is_some())
+    }
+}
+
 pub(super) struct Chat {
     pub items: Vec<Entry>,
     pub input: Editor,

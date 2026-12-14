@@ -3709,3 +3709,39 @@ fn a_message_waits_for_a_converting_file_and_stop_cancels_the_conversion() {
         "{log}"
     );
 }
+
+#[test]
+fn text_typed_while_a_chat_starts_comes_back_after_the_window_closes() {
+    use prism_core::detached;
+    let env = Env::new();
+    env.init_workspace();
+    env.sign_in();
+    let ws = env.ws();
+    let cfg = prism_core::config::Config::load(&ws).unwrap();
+    let chat = prism_core::topics::Topics::open(&ws, &cfg.topics, &cfg.backend, None)
+        .unwrap()
+        .index
+        .chat;
+    let lock = detached::lock(&detached::chat_lock(&ws, &chat), std::time::Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let settings =
+        serde_json::json!({"reduced_motion":true,"chats":{(ws.root.display().to_string()):chat}});
+    std::fs::write(env.path("config/settings.json"), settings.to_string()).unwrap();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    // The chat is still starting: the message waits, and the window closes.
+    send_msg(&mut h, "do not lose me");
+    assert!(!h.state().chat_ready());
+    h.run();
+    drop(h);
+    drop(lock);
+    let saved = std::fs::read_to_string(env.path("config/settings.json")).unwrap();
+    assert!(saved.contains("do not lose me"), "{saved}");
+    // Reopen: the words are back in the message box.
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main again", |h| h.state().stage_name() == "main");
+    wait_until(&mut h, "the draft", |h| {
+        h.state().chat_input_text() == "do not lose me"
+    });
+}

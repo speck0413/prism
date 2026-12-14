@@ -273,12 +273,26 @@ impl ChatState {
         format!("{what}-{}", self.next_row)
     }
 
+    /// How many cards wait for the person in this chat: every open ask (size stop, switch,
+    /// probe, topic question), the topic card and an unsent handoff note.
+    pub(crate) fn open_cards(&self) -> usize {
+        self.acts.asks.len()
+            + usize::from(self.topic_card.is_some())
+            + usize::from(self.acts.note.is_some())
+    }
+
+    /// Why the first waiting card waits, in plain words.
     pub(crate) fn guard_reason(&self) -> Option<&str> {
+        if let Some(ask) = self.acts.asks.first() {
+            return Some(ask.text.as_str());
+        }
+        if self.topic_card.is_some() {
+            return Some("Choose a topic for this message");
+        }
         self.acts
-            .asks
-            .iter()
-            .find(|ask| ask.id.starts_with("guard-"))
-            .map(|ask| ask.text.as_str())
+            .note
+            .as_ref()
+            .map(|_| "A handoff note waits for your choice")
     }
 
     /// The live thinking gets `piece` (or is replaced by `whole`, which ends it).
@@ -1188,8 +1202,10 @@ impl App {
             c.close();
         }
         self.chat.gen += 1;
+        // Words being typed stay in the box when a chat is opened or started.
         self.chat = ChatState {
             gen: self.chat.gen,
+            input: std::mem::take(&mut self.chat.input),
             ..ChatState::default()
         };
     }
@@ -1248,6 +1264,56 @@ impl App {
             self.control(json!({"cmd":"refresh_topics","pin":topic.unwrap_or("")}));
         }
         self.show_main(crate::app::Main::Chat);
+    }
+
+    /// Everything typed and not yet with the holder, in order: messages still waiting for the
+    /// chat to start, then the message box.
+    fn unsent_text(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (text, _) in &self.chat.pending {
+            parts.push(visible_prompt(text));
+        }
+        for request in &self.chat.waiting {
+            if request.0 == "session.send" {
+                if let Some(text) = request.1["text"].as_str() {
+                    parts.push(visible_prompt(text));
+                }
+            }
+        }
+        parts.push(self.chat.input.clone());
+        parts.retain(|p| !p.is_empty());
+        parts.join("\n\n")
+    }
+
+    /// Keep the unsent text of this folder on disk (so closing the window during a slow start
+    /// loses nothing) and put it back when the folder opens with an empty message box.
+    pub(crate) fn sync_draft(&mut self) {
+        let Some(key) = self
+            .ws()
+            .filter(|_| !self.is_remote())
+            .map(|w| w.root.display().to_string())
+        else {
+            return;
+        };
+        if self.draft_for.as_deref() != Some(&key) {
+            self.draft_for = Some(key.clone());
+            if let Some(saved) = self.settings.drafts.get(&key) {
+                if self.chat.input.is_empty() {
+                    self.chat.input = saved.clone();
+                }
+            }
+            return;
+        }
+        let now = self.unsent_text();
+        let saved = self.settings.drafts.get(&key).cloned().unwrap_or_default();
+        if now != saved {
+            if now.is_empty() {
+                self.settings.drafts.remove(&key);
+            } else {
+                self.settings.drafts.insert(key, now);
+            }
+            self.settings.save(&self.cfg.config_dir);
+        }
     }
 
     fn remember_chat(&mut self, chat: &str) {

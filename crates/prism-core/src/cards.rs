@@ -491,6 +491,18 @@ impl Plan {
         any
     }
 
+    /// Whether a build has run here: a card needs the person or is in progress, or a built card
+    /// has a commit. An import's already-built cards are done without one. Every screen reads
+    /// this one answer ("Build" or "Resume build").
+    pub fn build_started(&self) -> bool {
+        self.build_order().iter().any(|t| {
+            let c = self.card(&t.id);
+            c.status == Status::NeedsAttention
+                || c.status == Status::InProgress
+                || !c.commit.is_empty()
+        })
+    }
+
     /// The cards the build runs, in order: the person's list without held, dropped and archived
     /// done cards, the final check last.
     pub fn build_order(&self) -> Vec<Ticket> {
@@ -780,6 +792,20 @@ mod tests {
             });
         }
         p
+    }
+
+    #[test]
+    fn an_imported_project_with_built_cards_has_not_started_a_build() {
+        let mut p = plan();
+        assert!(!p.build_started());
+        // Imported: done without a commit, so no build has run.
+        p.card_mut("T01").status = Status::Done;
+        assert!(!p.build_started());
+        p.card_mut("T02").status = Status::InProgress;
+        assert!(p.build_started());
+        p.card_mut("T02").status = Status::NotStarted;
+        p.card_mut("T01").commit = "abc123".into();
+        assert!(p.build_started());
     }
 
     #[test]

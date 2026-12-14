@@ -644,9 +644,11 @@ impl App {
         let has_effort = !levels.is_empty();
         let changed = next_model.is_some() || next_effort.is_some() || back;
         if let Some(m) = next_model {
-            // A model with its own thinking settings has no effort of its own to carry over.
-            if !self.setup.lists.levels(&d.config, &m).contains(&effort) {
-                self.chat.effort_override = Some(String::new());
+            // Keep the chosen level, or the nearest one the new model takes; a model with its
+            // own thinking settings has none to carry over.
+            let next = self.setup.lists.levels(&d.config, &m);
+            if !next.contains(&effort) {
+                self.chat.effort_override = Some(nearest_effort(&next, &effort));
             }
             self.chat.model_override = Some(m);
         }
@@ -666,5 +668,41 @@ impl App {
                 self.put("chat.effort", Value::String(effort.clone()));
             }
         }
+    }
+}
+
+/// The level a model takes closest to `chosen` (core's rule, so every surface agrees); empty
+/// (the model's default) when it takes none or nothing was chosen.
+fn nearest_effort(levels: &[String], chosen: &str) -> String {
+    prism_core::settings::Levels {
+        levels: levels.to_vec(),
+        on_off: levels.len() == 2 && levels.iter().any(|l| l == "off"),
+    }
+    .to_send(chosen)
+    .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod nearest_tests {
+    use super::nearest_effort;
+
+    fn lv(l: &[&str]) -> Vec<String> {
+        l.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn a_model_switch_keeps_the_nearest_level() {
+        // pi's levels: "max" is missing on a model that tops out at "high".
+        assert_eq!(
+            nearest_effort(&lv(&["off", "low", "medium", "high"]), "xhigh"),
+            "high"
+        );
+        assert_eq!(
+            nearest_effort(&lv(&["off", "low", "high"]), "medium"),
+            "low"
+        );
+        assert_eq!(nearest_effort(&lv(&["off", "high"]), "low"), "high");
+        assert_eq!(nearest_effort(&lv(&["low", "high"]), ""), "");
+        assert_eq!(nearest_effort(&[], "high"), "");
     }
 }

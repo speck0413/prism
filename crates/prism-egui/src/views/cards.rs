@@ -689,11 +689,8 @@ impl App {
             .iter()
             .filter(|x| p.card(&x.id).status == Status::Done)
             .count();
-        let any_red = order
-            .iter()
-            .any(|x| p.card(&x.id).status == Status::NeedsAttention);
         let can = order.iter().any(|x| p.card(&x.id).status != Status::Done);
-        let started = done > 0 || any_red;
+        let started = p.build_started();
         let n = order.len();
         match self.plan.cards.build.clone() {
             Some(ctl) => {

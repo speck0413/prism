@@ -262,19 +262,13 @@ fn cards_view(p: &Plan) -> Value {
         .iter()
         .filter(|t| p.card(&t.id).status == Status::Done)
         .count();
-    let red = order
-        .iter()
-        .any(|t| p.card(&t.id).status == Status::NeedsAttention);
     json!({
         "areas": areas,
         "cards": cards,
         "total": order.len(),
         "done": done,
         // A build has run (an import's built cards are done without one).
-        "started": red || order.iter().any(|t| {
-            let c = p.card(&t.id);
-            !c.commit.is_empty() || c.status == Status::InProgress
-        }),
+        "started": p.build_started(),
         "can_build": order.iter().any(|t| p.card(&t.id).status != Status::Done),
         "has_archived": p.cards.values().any(|c| c.archived),
         "build_note": p.build_note,

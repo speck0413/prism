@@ -274,6 +274,8 @@ pub struct App {
     pub(crate) link_down: bool,
     /// The keyboard is moving the focus (Tab), so the focused control shows a ring.
     pub(crate) keyboard_nav: bool,
+    /// The folder whose saved draft was last put back into the message box.
+    pub(crate) draft_for: Option<String>,
     /// Settings > Remote access: the helpers this window hosts with and what the page shows.
     pub(crate) hosting: crate::views::remote::RemoteState,
 }
@@ -344,6 +346,7 @@ impl App {
             connect: None,
             link_down: false,
             keyboard_nav: false,
+            draft_for: None,
             hosting: Default::default(),
             settings,
             cfg,
@@ -981,6 +984,7 @@ impl App {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
+        self.sync_draft();
         // Width class and touch decide sizes (UI-33).
         let class = theme::width_class(&ctx);
         let touch = ctx.input(|i| i.has_touch_screen());

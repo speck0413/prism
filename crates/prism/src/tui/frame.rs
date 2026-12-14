@@ -177,9 +177,9 @@ impl App {
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    /// How many things wait for the person: a missing sign-in.
+    /// How many things wait for the person: a missing sign-in and every open card.
     pub(super) fn needs_you(&self) -> usize {
-        usize::from(self.signed_in == Some(false))
+        usize::from(self.signed_in == Some(false)) + self.chat.open_cards()
     }
 
     /// The one line under the tabs while something is working or needs a look. A short message
