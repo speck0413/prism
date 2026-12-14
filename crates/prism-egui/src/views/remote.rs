@@ -474,7 +474,10 @@ impl App {
                 if button(ui, label).clicked() {
                     match access::pairing::issue() {
                         Ok(c) => self.toast(format!("New code {}", access::pairing::show(&c))),
-                        Err(e) => self.toast(format!("A code couldn't be made: {e}")),
+                        Err(e) => {
+                            self.log(format!("pairing code: {e}"));
+                            self.toast("A code couldn't be made.");
+                        }
                     }
                     self.hosting.last = None;
                 }
@@ -643,7 +646,10 @@ impl App {
                     self.writing("config");
                     match push::set(k.word(), on) {
                         Ok(m) => self.toast(m),
-                        Err(e) => self.toast(format!("That couldn't be saved: {e}")),
+                        Err(e) => {
+                            self.log(format!("saving a notification choice: {e}"));
+                            self.toast("That couldn't be saved.");
+                        }
                     }
                     self.hosting.last = None;
                 }
@@ -682,7 +688,10 @@ impl App {
                     {
                         match push::Store::user().remove(&b.id) {
                             Ok(_) => self.toast(format!("{} gets no more notifications.", b.name)),
-                            Err(e) => self.toast(format!("That browser couldn't be removed: {e}")),
+                            Err(e) => {
+                                self.log(format!("removing a notification browser: {e}"));
+                                self.toast("That browser couldn't be removed.");
+                            }
                         }
                         self.hosting.last = None;
                     }
@@ -695,7 +704,10 @@ impl App {
         self.writing("config");
         match access::set(key, &value) {
             Ok(m) => self.toast(m),
-            Err(e) => self.toast(format!("That couldn't be saved: {e}")),
+            Err(e) => {
+                self.log(format!("saving {key}: {e}"));
+                self.toast("That couldn't be saved.");
+            }
         }
         self.hosting.last = None;
     }
@@ -863,7 +875,10 @@ impl App {
                 if go {
                     match access::pairing::forget(&id) {
                         Ok(_) => self.toast(format!("{name} removed")),
-                        Err(e) => self.toast(format!("That browser couldn't be removed: {e}")),
+                        Err(e) => {
+                            self.log(format!("removing a paired browser: {e}"));
+                            self.toast("That browser couldn't be removed.");
+                        }
                     }
                     self.hosting.last = None;
                 }

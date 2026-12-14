@@ -18,6 +18,10 @@ enum SortBy {
     Cost,
 }
 
+/// Calls listed before the rest fold behind "Show N earlier calls" (house style: a list that can
+/// grow collapses).
+const CALLS_SHOWN: usize = 50;
+
 #[derive(Default)]
 pub struct RunsState {
     history: stats::History,
@@ -34,6 +38,10 @@ pub struct RunsState {
     pending_request: String,
     /// Calls whose details the person opened or closed, by position in the append-only log.
     toggled: std::collections::HashSet<usize>,
+    /// The calls beyond the newest `CALLS_SHOWN` are open (a long history folds).
+    all_calls: bool,
+    /// The person folded the totals by model away (they start open).
+    totals_closed: bool,
     /// The option picked that needs a line of text, and that line.
     pub(crate) picked: Option<String>,
     pub(crate) answer_text: String,
@@ -894,7 +902,9 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for key in rows {
+                let hidden = rows.len().saturating_sub(CALLS_SHOWN);
+                let limit = if self.runs.all_calls { rows.len() } else { CALLS_SHOWN };
+                for key in rows.into_iter().take(limit) {
                     let r = &self.runs.history.records[key];
                     let earlier = self.runs.history.earlier.get(&key);
                     // R-03: a click opens the row's details under it.
@@ -1004,11 +1014,31 @@ impl App {
                         }
                     }
                 }
+                if hidden > 0 {
+                    let label = if self.runs.all_calls {
+                        "Show only the newest calls".to_string()
+                    } else {
+                        format!("Show {hidden} earlier calls")
+                    };
+                    if quiet_button(ui, &label).clicked() {
+                        self.runs.all_calls = !self.runs.all_calls;
+                    }
+                }
                 if show_models && !self.runs.by_model.is_empty() {
                     ui.add_space(16.0);
-                    ui.label(RichText::new("Totals by model").text_style(theme::label()));
-                    ui.add_space(4.0);
-                    totals_table(self, ui, &self.runs.by_model, &t, full);
+                    let by_model = egui::CollapsingHeader::new(
+                        RichText::new(format!("Totals by model ({})", self.runs.by_model.len()))
+                            .text_style(theme::label()),
+                    )
+                    .id_salt("runs_totals_by_model")
+                    .open(Some(!self.runs.totals_closed))
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        totals_table(self, ui, &self.runs.by_model, &t, full);
+                    });
+                    if by_model.header_response.clicked() {
+                        self.runs.totals_closed = !self.runs.totals_closed;
+                    }
                 }
             });
         if let Some(key) = toggle {

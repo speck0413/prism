@@ -3867,3 +3867,43 @@ fn the_files_screen_browses_opens_a_file_and_shows_what_changed() {
     });
     shot(&mut h, "11-files-diff");
 }
+
+// ---------------------------------------------------------------- lists that grow fold
+
+#[test]
+fn a_long_list_of_rules_shows_the_first_few_and_folds_the_rest() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    let rules: String = (1..=11).map(|n| format!("- rule number {n}\n")).collect();
+    std::fs::write(env.ws_root().join(".prism/memory.md"), rules).unwrap();
+    click(&mut h, "Settings");
+    wait_until(&mut h, "settings", |h| has(h, "Reload everything"));
+    click(&mut h, "Rules we keep section");
+    wait_until(&mut h, "the first rules", |h| has(h, "Delete rule 1"));
+    assert!(has(&h, "Delete rule 8"));
+    assert!(!has(&h, "Delete rule 9"), "the ninth rule starts folded");
+    click(&mut h, "3 more");
+    wait_until(&mut h, "the rest", |h| has(h, "Delete rule 11"));
+}
+
+#[test]
+fn a_long_run_history_folds_its_oldest_calls_and_the_totals_fold_away() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    std::fs::create_dir_all(env.ws_root().join(".prism/runs")).unwrap();
+    let lines: String = (0..55)
+        .map(|n| dispatch_line("claude-haiku-9-1", 0.01 + f64::from(n) / 1000.0, None))
+        .collect();
+    std::fs::write(env.ws_root().join(".prism/runs/dispatches.jsonl"), lines).unwrap();
+    click(&mut h, "Runs");
+    wait_until(&mut h, "the fold", |h| has(h, "Show 5 earlier calls"));
+    wait_until(&mut h, "totals by model open", |h| {
+        h.query_all_by_label_contains("Total for Haiku").next().is_some()
+    });
+    click(&mut h, "Show 5 earlier calls");
+    wait_until(&mut h, "folded back", |h| has(h, "Show only the newest calls"));
+    click(&mut h, "Totals by model (1)");
+    wait_until(&mut h, "totals folded", |h| {
+        h.query_all_by_label_contains("Total for Haiku").next().is_none()
+    });
+}

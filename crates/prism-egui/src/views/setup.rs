@@ -664,7 +664,8 @@ impl App {
             if list.is_empty() {
                 help(ui, "None. The agent can change files only in this project.");
             }
-            for g in &list {
+            long_list(ui, "folders", list.len(), |ui, i| {
+                let g = &list[i];
                 let shown = g.path.display().to_string();
                 if list_row(
                     ui,
@@ -675,7 +676,7 @@ impl App {
                 ) {
                     remove = Some(g.path.clone());
                 }
-            }
+            });
             if !list.is_empty() {
                 help(
                     ui,
@@ -750,6 +751,10 @@ impl App {
                     scope.words()
                 )),
                 Err(Refusal::Broad(_)) => self.setup.folder_confirm = Some(p),
+                Err(Refusal::Other(e)) => {
+                    self.log(format!("adding a folder: {e}"));
+                    self.toast("That folder couldn't be added.");
+                }
                 Err(e) => self.toast(e.to_string()),
             }
         }
@@ -834,7 +839,8 @@ impl App {
             if memory.is_empty() {
                 help(ui, "No rules yet.");
             }
-            for (i, line) in memory.iter().enumerate() {
+            long_list(ui, "rules", memory.len(), |ui, i| {
+                let line = &memory[i];
                 if list_row(
                     ui,
                     line.trim_start_matches("- "),
@@ -849,7 +855,7 @@ impl App {
                         "That rule couldn't be deleted.",
                     );
                 }
-            }
+            });
         });
         section(ui, "Add a rule", |ui| {
             field(
@@ -881,7 +887,8 @@ impl App {
             if list.is_empty() {
                 help(ui, "No MCP servers yet.");
             }
-            for (name, summary) in list {
+            long_list(ui, "mcp", list.len(), |ui, i| {
+                let (name, summary) = &list[i];
                 if list_row(
                     ui,
                     name,
@@ -896,7 +903,7 @@ impl App {
                         "That tool couldn't be removed.",
                     );
                 }
-            }
+            });
         });
         section(ui, "Add an MCP server", |ui| {
             field(ui, "Name", &mut self.setup.mcp_name, "files");
@@ -931,7 +938,8 @@ impl App {
             if list.is_empty() {
                 help(ui, "No subagents yet.");
             }
-            for (name, desc) in list {
+            long_list(ui, "agents", list.len(), |ui, i| {
+                let (name, desc) = &list[i];
                 // S-01: the helpers Prism itself needs carry a tag and no Remove.
                 let builtin = prism_core::init::is_builtin_agent(name);
                 let detail = if builtin {
@@ -953,7 +961,7 @@ impl App {
                         "That subagent couldn't be removed.",
                     );
                 }
-            }
+            });
         });
         section(ui, "Add a subagent", |ui| {
             field(ui, "Name", &mut self.setup.agent_name, "reviewer");
@@ -1015,7 +1023,8 @@ impl App {
             if list.is_empty() {
                 help(ui, "No skills yet.");
             }
-            for (name, desc) in list {
+            long_list(ui, "skills", list.len(), |ui, i| {
+                let (name, desc) = &list[i];
                 if list_row(
                     ui,
                     name,
@@ -1030,7 +1039,7 @@ impl App {
                         "That skill couldn't be removed.",
                     );
                 }
-            }
+            });
         });
         section(ui, "Add a skill", |ui| {
             field(ui, "Name", &mut self.setup.skill_name, "release-checklist");

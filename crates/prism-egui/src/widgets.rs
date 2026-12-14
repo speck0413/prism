@@ -675,3 +675,24 @@ pub fn accessible_name(ctx: &egui::Context, r: &Response, name: &str) {
     let name = name.to_string();
     ctx.accesskit_node_builder(r.id, |b| b.set_label(name));
 }
+
+/// How many rows of a list that can grow show before the rest fold away.
+pub const LIST_SHOWN: usize = 8;
+
+/// A list that can grow (house style: everything that can grow collapses): the first rows, then
+/// the rest behind a closed "N more" header.
+pub fn long_list(ui: &mut Ui, id: &str, len: usize, mut row: impl FnMut(&mut Ui, usize)) {
+    for i in 0..len.min(LIST_SHOWN) {
+        row(ui, i);
+    }
+    if len > LIST_SHOWN {
+        egui::CollapsingHeader::new(format!("{} more", len - LIST_SHOWN))
+            .id_salt(("long_list", id))
+            .default_open(false)
+            .show(ui, |ui| {
+                for i in LIST_SHOWN..len {
+                    row(ui, i);
+                }
+            });
+    }
+}
