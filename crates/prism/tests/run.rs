@@ -31,6 +31,32 @@ const CATALOGUE: &str = r#"{
      "cost": {"input": 15.0, "output": 75.0, "cache_read": 1.5, "cache_write": 18.75}}}}
 }"#;
 
+/// One shared trust store folder for the whole test process (entries are per workspace), kept
+/// only while an `Env` is alive so the last one to go removes it.
+static TRUST: std::sync::Mutex<(usize, Option<tempfile::TempDir>)> =
+    std::sync::Mutex::new((0, None));
+
+fn trust_hold() {
+    let mut t = TRUST.lock().unwrap_or_else(|e| e.into_inner());
+    t.0 += 1;
+    let dir = t.1.get_or_insert_with(|| tempfile::tempdir().unwrap());
+    std::env::set_var("PRISM_TRUST_DIR", dir.path());
+}
+
+fn trust_release() {
+    let mut t = TRUST.lock().unwrap_or_else(|e| e.into_inner());
+    t.0 -= 1;
+    if t.0 == 0 {
+        t.1 = None;
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        trust_release();
+    }
+}
+
 struct Env {
     dir: tempfile::TempDir,
 }
@@ -38,9 +64,7 @@ struct Env {
 impl Env {
     /// An initialised workspace (no git) whose claude is the fake; `test` is the project's check.
     fn new(test: Option<&str>) -> Self {
-        static TRUST: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        let trust = TRUST.get_or_init(|| tempfile::tempdir().unwrap());
-        std::env::set_var("PRISM_TRUST_DIR", trust.path());
+        trust_hold();
         let env = Self {
             dir: tempfile::tempdir().unwrap(),
         };

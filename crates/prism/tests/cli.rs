@@ -422,6 +422,32 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"
 printf '%s\n' '{"type":"result","session_id":"route'$n'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.001,"usage":{"input_tokens":5,"output_tokens":2},"result":"'"$text"'"}'
 "#;
 
+/// One shared trust store folder for the whole test process (entries are per workspace), kept
+/// only while an `Env` is alive so the last one to go removes it.
+static TRUST: std::sync::Mutex<(usize, Option<tempfile::TempDir>)> =
+    std::sync::Mutex::new((0, None));
+
+fn trust_hold() {
+    let mut t = TRUST.lock().unwrap_or_else(|e| e.into_inner());
+    t.0 += 1;
+    let dir = t.1.get_or_insert_with(|| tempfile::tempdir().unwrap());
+    std::env::set_var("PRISM_TRUST_DIR", dir.path());
+}
+
+fn trust_release() {
+    let mut t = TRUST.lock().unwrap_or_else(|e| e.into_inner());
+    t.0 -= 1;
+    if t.0 == 0 {
+        t.1 = None;
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        trust_release();
+    }
+}
+
 struct Env {
     dir: tempfile::TempDir,
     bin: &'static str,
@@ -429,10 +455,7 @@ struct Env {
 
 impl Env {
     fn new() -> Self {
-        // One shared trust store folder for the whole test process; entries are per workspace.
-        static TRUST: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        let trust = TRUST.get_or_init(|| tempfile::tempdir().unwrap());
-        std::env::set_var("PRISM_TRUST_DIR", trust.path());
+        trust_hold();
         let env = Self {
             dir: tempfile::tempdir().unwrap(),
             bin: "fake-claude",
