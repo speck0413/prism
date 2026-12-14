@@ -1,6 +1,8 @@
 //! Shared Cargo build script for the two executables. MSVC and lld-link both
 //! accept .res files directly, even on a build host without rc.exe.
 //! prism.ico is the web app's icon.svg at 16, 24, 32, 48, 64, 128 and 256 px.
+//! It also gives the main thread the 8 MiB stack it has on Linux and macOS: Windows gives 1 MiB,
+//! and a debug build's command-line parser alone takes most of that.
 use std::{env, fs, path::PathBuf};
 
 // Win32 RESOURCEHEADER with ordinal type and name, language neutral, DWORD aligned.
@@ -23,6 +25,7 @@ fn main() {
     {
         return;
     }
+    println!("cargo:rustc-link-arg-bins=/STACK:8388608");
     let ico = include_bytes!("prism.ico");
     let count = u16::from_le_bytes([ico[4], ico[5]]);
     let mut res = Vec::new();
