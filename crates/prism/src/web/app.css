@@ -210,6 +210,8 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-item-name { font: var(--ui-type-label); overflow-wrap: anywhere; }
 .app-item-detail { font: var(--ui-type-caption); color: var(--ui-text-secondary); overflow-wrap: anywhere; }
 .app-check { display: grid; gap: var(--ui-space-1); padding: var(--ui-space-2) 0 var(--ui-space-2) var(--ui-space-2); border-left: 3px solid var(--ui-cur-status-solid); }
+/* A link or button in a check row is as wide as its words, not the row (a grid item stretches). */
+.app-check > .app-install-link, .app-check > .ui-btn, .app-sec-body > .app-again { justify-self: start; }
 .app-check-text { font: var(--ui-type-dense); overflow-wrap: anywhere; }
 .app-fixrow { display: flex; gap: var(--ui-space-2); }
 .app-fixrow .ui-input { flex: 1; min-width: 0; }

@@ -121,6 +121,13 @@ async function needsYou(page) {
     const install = setup.getByRole('link', { name: 'How to install' });
     await install.waitFor();
     assert.equal(await install.getAttribute('href'), urls['Claude Code']);
+    // The link is as wide as its words, not the row: blank space beside it must not open the download page.
+    const [linkW, rowW] = await install.evaluate(a => [a.getBoundingClientRect().width, a.closest('.app-check').getBoundingClientRect().width]);
+    assert.ok(linkW < rowW * 0.5, `the install link is ${linkW}px in a ${rowW}px row`);
+    await setup.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: path.join(process.env.WEB_SHOTS, 'clean-setup-link.png') });
+    const again = await setup.getByRole('button', { name: 'Check again' }).evaluate(b => [b.getBoundingClientRect().width, b.parentElement.getBoundingClientRect().width]);
+    assert.ok(again[0] < again[1] * 0.9 || again[1] < 200, `Check again is ${again[0]}px in a ${again[1]}px section`);
     assert.doesNotMatch(await setup.innerText(), /not signed in/);
     const models = page.locator('[data-sec="models"]');
     if (!(await models.evaluate(el => el.open))) await models.locator('summary').first().click();

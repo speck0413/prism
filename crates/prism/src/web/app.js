@@ -3304,7 +3304,7 @@ function checkupSection() {
       settings.errors.checkup ? errorBox(settings.errors.checkup.text, settings.errors.checkup.details) : null,
       ...lines.map(row),
       lines.some(l => l.fix?.id.startsWith('install_')) ? h('button', {
-        class: 'ui-btn', type: 'button', onclick: async () => {
+        class: 'ui-btn app-again', type: 'button', onclick: async () => {
           const checked = await loadSettings();
           const missing = checked?.find(l => l.fix?.id.startsWith('install_'));
           if (missing && app.tab === 'settings') toast(missing.text + ' ' + chatWords.install.restart, 'app-toast-setup');
