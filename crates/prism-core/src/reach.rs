@@ -275,8 +275,9 @@ mod tests {
         let rest: Vec<_> = h.events.iter().collect();
         assert!(started.load(std::sync::atomic::Ordering::SeqCst));
         assert!(matches!(&rest[0], Event::Status { status: None }));
-        // The slot is free again once the turn's events end.
-        assert!(take_at(&path, "next").unwrap().is_some());
+        // The slot is free again once the turn's events end. A process another test forks at that
+        // moment shares the lock's file until it execs, so allow a moment (turns retry every 300 ms).
+        assert!(free_soon(&path));
     }
 
     #[test]
