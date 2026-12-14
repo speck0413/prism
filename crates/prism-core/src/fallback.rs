@@ -176,6 +176,23 @@ pub fn until_words(u: &Unavailable) -> String {
     String::new()
 }
 
+/// The reset words of a held chat for a header or a list: "until 6:50", "Resets tomorrow at noon",
+/// or empty when the harness gave none.
+pub fn limit_words(u: &Unavailable) -> String {
+    let w = until_words(u);
+    let w = w.trim().trim_start_matches('(').trim_end_matches(')');
+    w.to_string()
+}
+
+/// What a surface says for a chat held by a usage limit, with its reset words when known.
+pub fn held_text(until: &str) -> String {
+    if until.is_empty() {
+        "Held by a usage limit".into()
+    } else {
+        format!("Held by a usage limit, {until}")
+    }
+}
+
 /// "Claude is out of tokens until 6:50" / "Qwen can't be reached".
 pub fn why_words(ws: Option<&Workspace>, from: &str, u: &Unavailable) -> String {
     let key = if u.reason == UNREACHABLE {

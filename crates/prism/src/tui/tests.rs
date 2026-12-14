@@ -1914,3 +1914,63 @@ fn the_handoff_card_compact_key_asks_the_session_to_compact() {
     let log = std::fs::read_to_string(t.path("t/order.log")).unwrap();
     assert!(log.contains("recv:/compact"), "{log}");
 }
+
+#[test]
+fn a_chat_held_by_a_usage_limit_says_so_with_its_reset_and_the_next_message_clears_it() {
+    let mut t = T::new();
+    t.key(KeyCode::F(2));
+    let gen = t.app.chat.gen;
+    t.app.chat_event(
+        gen,
+        prism_core::stream::Event::Unavailable {
+            reason: "usage_limit".into(),
+            resets_at: None,
+            resets: "Resets tomorrow at noon".into(),
+            detail: String::new(),
+        },
+    );
+    let frame = t.draw();
+    assert!(frame.contains("Held by a usage limit"), "{frame}");
+    assert!(frame.contains("Resets tomorrow at noon"), "{frame}");
+    // Its colour is the kit's purple, never the red or yellow of other states.
+    let held = t
+        .last
+        .content()
+        .iter()
+        .find(|c| c.symbol() == "‖")
+        .expect("the held glyph is drawn");
+    assert_eq!(held.fg, t.app.theme.c(super::theme::Tok::Usage));
+    // Another harness being unreachable is not a usage limit.
+    t.app.chat.held_limit = None;
+    t.app.chat_event(
+        gen,
+        prism_core::stream::Event::Unavailable {
+            reason: "unreachable".into(),
+            resets_at: None,
+            resets: String::new(),
+            detail: String::new(),
+        },
+    );
+    t.assert_not_frame("Held by a usage limit");
+    t.app.chat.held_limit = Some(String::new());
+    t.type_text("hello");
+    t.key(KeyCode::Enter);
+    assert!(t.app.chat.held_limit.is_none());
+}
+
+#[test]
+fn the_dashboard_lists_a_project_held_by_a_usage_limit() {
+    let mut t = T::new();
+    t.other_workspace("held-ws", 10, |ws| {
+        let (_id, paths) = prism_core::detached::create(ws).unwrap();
+        let mut st = prism_core::detached::State::new("x", "m");
+        st.status = prism_core::detached::Status::Idle;
+        st.limit = Some("until 6:50".into());
+        paths.write_state(&st).unwrap();
+    });
+    t.app = App::with_registry(t.ws.clone(), t.registry.clone()).unwrap();
+    t.key(KeyCode::F(1));
+    let frame = t.draw();
+    assert!(frame.contains("Held by a usage limit"), "{frame}");
+    assert!(frame.contains("until 6:50"), "{frame}");
+}

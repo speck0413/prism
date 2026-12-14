@@ -13,6 +13,8 @@ pub fn dash_colors(t: &Tokens, c: Colour) -> StatusColors {
         Colour::NeedsYou => t.error,
         Colour::Red => t.error,
         Colour::Grey => t.waiting,
+        // Held by a usage limit: the kit's purple.
+        Colour::Purple => t.usage,
     }
 }
 
@@ -21,6 +23,7 @@ pub fn state_word(s: State) -> &'static str {
         State::NeedsYou => "Needs you",
         State::Failed => "Failed",
         State::Running => "Running",
+        State::Held => "Held by a usage limit",
         State::Idle => "Idle",
         State::Unknown => "Unknown",
         State::Missing => "Folder not found",
@@ -32,6 +35,7 @@ pub fn state_icon(s: State) -> Icon {
         State::NeedsYou => Icon::Person,
         State::Failed => Icon::Error,
         State::Running => Icon::Running,
+        State::Held => Icon::Hourglass,
         State::Idle => Icon::Idle,
         State::Unknown => Icon::Info,
         State::Missing => Icon::Warning,
@@ -53,5 +57,20 @@ pub fn reason_icon(r: Reason) -> Icon {
         Reason::SignIn => Icon::Lock,
         Reason::ConnectionLost => Icon::LinkOff,
         Reason::Choose => Icon::Person,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_by_a_usage_limit_is_the_kits_purple_with_a_word_and_an_icon() {
+        let t = crate::theme::tokens(egui::Theme::Light);
+        assert_eq!(dash_colors(t, Colour::Purple), t.usage);
+        assert_eq!(state_word(State::Held), "Held by a usage limit");
+        assert_eq!(state_icon(State::Held), Icon::Hourglass);
+        assert_ne!(t.usage.fg, t.error.fg);
+        assert_ne!(t.usage.fg, t.running.fg);
     }
 }

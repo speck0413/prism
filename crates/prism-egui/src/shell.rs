@@ -582,6 +582,7 @@ impl App {
                     icon: Icon::ChatBubble,
                     name: format!("Open chat {title}"),
                     menu: false,
+                    held: false,
                 },
             );
             if row.r.clicked() || row.more.clicked() {
@@ -965,6 +966,11 @@ impl App {
                 }
             } else if self.chat.is_busy() {
                 bar_item(ui, Icon::Running, "Working", t.running.fg, t, false);
+            } else if let Some(until) = &self.chat.held_limit {
+                // Held by a usage limit: the kit's purple, a word and the reset when known.
+                let label = prism_core::fallback::held_text(until);
+                let r = bar_item(ui, Icon::Hourglass, &label, t.usage.fg, t, false);
+                accessible_name(ui.ctx(), &r, &label);
             }
             // Sign-in is per computer: a remote workspace shows the host's state, and asks for
             // nothing here.

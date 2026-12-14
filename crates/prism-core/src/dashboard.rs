@@ -19,6 +19,8 @@ pub enum State {
     NeedsYou,
     Failed,
     Running,
+    /// Nothing runs and a chat is held by a usage limit (`detail` has its reset words).
+    Held,
     Idle,
     /// A remote workspace nobody could ask (see `detail`), or a folder that is not set up.
     Unknown,
@@ -34,9 +36,10 @@ impl State {
             Self::NeedsYou => 0,
             Self::Failed => 1,
             Self::Running => 2,
-            Self::Idle => 3,
-            Self::Unknown => 4,
-            Self::Missing => 5,
+            Self::Held => 3,
+            Self::Idle => 4,
+            Self::Unknown => 5,
+            Self::Missing => 6,
         }
     }
 }
@@ -59,6 +62,8 @@ pub enum Colour {
     Yellow,
     Red,
     Grey,
+    /// Held by a usage limit.
+    Purple,
     NeedsYou,
 }
 
@@ -106,6 +111,7 @@ impl Summary {
             State::NeedsYou => Colour::NeedsYou,
             State::Failed => Colour::Red,
             State::Running => Colour::Yellow,
+            State::Held => Colour::Purple,
             State::Idle | State::Unknown | State::Missing => Colour::Grey,
         };
     }
@@ -312,6 +318,9 @@ fn local_summary(entry: &Entry, cx: &Context) -> Summary {
             crate::templates::message(Some(&ws), "dash_run_now", &[("request", r.trim())])
         });
         s.set(State::Running, None);
+    } else if let Some(until) = sessions.iter().find_map(|d| d.limit.clone()) {
+        s.detail = Some(crate::fallback::held_text(&until));
+        s.set(State::Held, None);
     } else if history.failed() > 0 {
         s.set(State::Failed, None);
     } else {
@@ -385,6 +394,31 @@ mod tests {
         paths.write_state(&st).unwrap();
         assert_eq!(sum(&e).state, State::Running);
         st.heartbeat -= 100;
+        paths.write_state(&st).unwrap();
+        assert_eq!(sum(&e).state, State::Idle);
+    }
+
+    #[test]
+    fn a_chat_held_by_a_usage_limit_is_held_and_purple_with_its_reset_words() {
+        let (_d, ws, e) = project();
+        let (_id, paths) = detached::create(&ws).unwrap();
+        let mut st = detached::State::new("x", "m");
+        st.status = detached::Status::Idle;
+        st.limit = Some("until 6:50".into());
+        paths.write_state(&st).unwrap();
+        let s = sum(&e);
+        assert_eq!((s.state, s.colour), (State::Held, Colour::Purple));
+        assert_eq!(
+            s.detail.as_deref(),
+            Some("Held by a usage limit, until 6:50")
+        );
+        assert_eq!(serde_json::to_value(&s).unwrap()["state"], "held");
+        // Working beats held; cleared, the project is idle again.
+        st.status = detached::Status::Working;
+        paths.write_state(&st).unwrap();
+        assert_eq!(sum(&e).state, State::Running);
+        st.status = detached::Status::Idle;
+        st.limit = None;
         paths.write_state(&st).unwrap();
         assert_eq!(sum(&e).state, State::Idle);
     }

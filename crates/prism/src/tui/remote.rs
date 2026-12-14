@@ -445,6 +445,7 @@ impl App {
 
     /// An event that came from the host's session.
     pub(super) fn remote_user_event(&mut self, text: String, cid: Option<String>) {
+        self.chat.held_limit = None;
         // What this window sent is on screen already.
         if cid.as_deref() == Some(OWN) {
             return;

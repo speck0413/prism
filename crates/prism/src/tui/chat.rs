@@ -164,6 +164,8 @@ pub(super) struct Chat {
     pub attaching: bool,
     /// Messages typed in a remote chat before its session was attached.
     pub held: Vec<(String, prism_core::modes::SendOpts)>,
+    /// Held by a usage limit: the reset words (empty when unknown). Cleared by the next message.
+    pub held_limit: Option<String>,
     /// Topics of this chat (`[topics]`): the router, the selector and the offer in front of it.
     pub(super) topics: Option<Topics>,
     /// What the agent said and the files it touched in the turn that is running (for the topic file).
@@ -257,6 +259,7 @@ impl Chat {
             last_route: None,
             attaching: false,
             held: Vec::new(),
+            held_limit: None,
             topics: None,
             turn_text: String::new(),
             turn_msg: String::new(),
@@ -935,6 +938,21 @@ impl App {
                 self.chat_error(message)
             }
             // A holder says what it does about these in its own notes and questions.
+            Event::Unavailable {
+                reason,
+                resets_at,
+                resets,
+                detail,
+            } if reason == prism_core::fallback::USAGE_LIMIT => {
+                self.chat.held_limit = Some(prism_core::fallback::limit_words(
+                    &prism_core::fallback::Unavailable {
+                        reason,
+                        resets_at,
+                        resets,
+                        detail,
+                    },
+                ));
+            }
             Event::RateLimit { .. }
             | Event::Status { .. }
             | Event::Unavailable { .. }
@@ -2096,6 +2114,7 @@ impl App {
     }
 
     fn chat_deliver(&mut self, text: &str, kind: Kind) {
+        self.chat.held_limit = None;
         if let Err(e) = self.chat_ensure(kind) {
             self.chat_error(format!("{e:#}"));
             return;

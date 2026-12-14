@@ -18,16 +18,18 @@ pub(crate) enum Filter {
     NeedsYou,
     Failed,
     Running,
+    Held,
     Idle,
     NotFound,
 }
 
 impl Filter {
-    const ALL: [Filter; 6] = [
+    const ALL: [Filter; 7] = [
         Filter::All,
         Filter::NeedsYou,
         Filter::Failed,
         Filter::Running,
+        Filter::Held,
         Filter::Idle,
         Filter::NotFound,
     ];
@@ -37,6 +39,7 @@ impl Filter {
             Filter::NeedsYou => "Needs you",
             Filter::Failed => "Failed",
             Filter::Running => "Running",
+            Filter::Held => "Held",
             Filter::Idle => "Idle",
             Filter::NotFound => "Not found",
         }
@@ -47,6 +50,7 @@ impl Filter {
             Filter::NeedsYou => s.state == State::NeedsYou,
             Filter::Failed => s.state == State::Failed,
             Filter::Running => s.state == State::Running,
+            Filter::Held => s.state == State::Held,
             Filter::Idle => matches!(s.state, State::Idle | State::Unknown),
             Filter::NotFound => s.state == State::Missing,
         }
@@ -233,7 +237,7 @@ impl App {
                     }
                     for f in Filter::ALL {
                         // "Not found" shows only when something is not found (or is the open filter).
-                        if f == Filter::NotFound && self.dash.count(f) == 0 {
+                        if matches!(f, Filter::NotFound | Filter::Held) && self.dash.count(f) == 0 {
                             if self.dash.filter == f {
                                 self.dash.filter = Filter::All;
                             }
@@ -483,6 +487,7 @@ fn filter_chip(ui: &mut Ui, f: Filter, n: usize, on: bool, t: &Tokens) -> bool {
     let sc = match f {
         Filter::NeedsYou | Filter::Failed if n > 0 => Some(t.error),
         Filter::Running if n > 0 => Some(t.running),
+        Filter::Held if n > 0 => Some(t.usage),
         _ => None,
     };
     let ink = match sc {

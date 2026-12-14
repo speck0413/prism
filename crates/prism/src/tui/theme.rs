@@ -250,6 +250,8 @@ pub enum Look {
     NeedsYou,
     Running,
     Failed,
+    /// Held by a usage limit (purple).
+    Held,
     Idle,
 }
 
@@ -259,6 +261,7 @@ impl Look {
             Look::NeedsYou => "!",
             Look::Running => "◐",
             Look::Failed => "✕",
+            Look::Held => "‖",
             Look::Idle => "○",
         }
     }
@@ -267,6 +270,7 @@ impl Look {
         match self {
             Look::Running => Tok::Running,
             Look::Failed | Look::NeedsYou => Tok::Error,
+            Look::Held => Tok::Usage,
             Look::Idle => Tok::Waiting,
         }
     }

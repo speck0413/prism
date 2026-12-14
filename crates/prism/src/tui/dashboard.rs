@@ -23,16 +23,18 @@ pub enum Filter {
     NeedsYou,
     Failed,
     Running,
+    Held,
     Idle,
     NotFound,
 }
 
 impl Filter {
-    const ALL: [Filter; 6] = [
+    const ALL: [Filter; 7] = [
         Filter::All,
         Filter::NeedsYou,
         Filter::Failed,
         Filter::Running,
+        Filter::Held,
         Filter::Idle,
         Filter::NotFound,
     ];
@@ -43,6 +45,7 @@ impl Filter {
             Filter::NeedsYou => "Needs you",
             Filter::Failed => "Failed",
             Filter::Running => "Running",
+            Filter::Held => "Held",
             Filter::Idle => "Idle",
             Filter::NotFound => "Not found",
         }
@@ -54,6 +57,7 @@ impl Filter {
             Filter::NeedsYou => s.state == State::NeedsYou,
             Filter::Failed => s.state == State::Failed,
             Filter::Running => s.state == State::Running,
+            Filter::Held => s.state == State::Held,
             Filter::Idle => s.state == State::Idle,
             Filter::NotFound => s.state == State::Missing,
         }
@@ -206,6 +210,7 @@ fn look(s: &Summary) -> Look {
         State::NeedsYou => Look::NeedsYou,
         State::Failed => Look::Failed,
         State::Running => Look::Running,
+        State::Held => Look::Held,
         State::Idle | State::Unknown | State::Missing => Look::Idle,
     }
 }
@@ -215,6 +220,7 @@ fn state_word(s: &Summary) -> &'static str {
         State::NeedsYou => "Needs you",
         State::Failed => "Failed",
         State::Running => "Running",
+        State::Held => "Held by a usage limit",
         State::Idle => "Idle",
         State::Missing => "Folder not found",
         State::Unknown if s.host.is_some() => "No answer",

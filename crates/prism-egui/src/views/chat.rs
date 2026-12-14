@@ -112,6 +112,8 @@ pub struct ChatState {
     conn: Conn,
     pending: Vec<(String, SendOpts)>,
     busy: bool,
+    /// Held by a usage limit: the reset words (empty when unknown); cleared by the next message.
+    pub(crate) held_limit: Option<String>,
     pub(crate) model: String,
     limit: Option<u64>,
     context_tokens: Option<u64>,
@@ -246,6 +248,7 @@ impl ChatState {
     }
 
     fn working(&mut self) {
+        self.held_limit = None;
         if !self.busy {
             self.busy_from = Some(std::time::Instant::now());
         }
@@ -590,6 +593,7 @@ impl App {
                 }
             }
             Event::User { text, cid, files } => {
+                c.held_limit = None;
                 if !remote && text.starts_with('/') {
                     return;
                 }
@@ -704,6 +708,21 @@ impl App {
                     "You've reached a usage limit for now. Try again a little later.",
                     true,
                 );
+            }
+            Event::Unavailable {
+                reason,
+                resets_at,
+                resets,
+                detail,
+            } if reason == prism_core::fallback::USAGE_LIMIT => {
+                c.held_limit = Some(prism_core::fallback::limit_words(
+                    &prism_core::fallback::Unavailable {
+                        reason,
+                        resets_at,
+                        resets,
+                        detail,
+                    },
+                ));
             }
             // A holder says what it does about these in its own notes and questions.
             Event::RateLimit { .. }
@@ -1055,6 +1074,7 @@ impl App {
                     self.chat.busy_from = Some(std::time::Instant::now());
                 }
                 self.chat.busy = true;
+                self.chat.held_limit = None;
                 self.chat.last_event = Some(std::time::Instant::now());
                 if d == Delivery::Queued {
                     if let Some(Item::User { queued, .. }) = self
@@ -3626,6 +3646,38 @@ mod tests {
         app.local_line("first");
         assert_eq!(app.chat.waiting.len(), 1);
         assert_eq!(app.chat.waiting[0].1["text"], "first");
+    }
+
+    #[test]
+    fn a_usage_limit_holds_the_chat_with_its_reset_words_until_the_next_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::desktop(dir.path());
+        let limit = |reason: &str| Event::Unavailable {
+            reason: reason.into(),
+            resets_at: None,
+            resets: "Resets tomorrow at noon".into(),
+            detail: String::new(),
+        };
+        app.on_chat_event(0, limit("unreachable"));
+        assert_eq!(app.chat.held_limit, None, "an unreachable server is not a limit");
+        app.on_chat_event(0, limit("usage_limit"));
+        assert_eq!(
+            app.chat.held_limit.as_deref(),
+            Some("Resets tomorrow at noon")
+        );
+        assert_eq!(
+            prism_core::fallback::held_text(app.chat.held_limit.as_deref().unwrap()),
+            "Held by a usage limit, Resets tomorrow at noon"
+        );
+        app.on_chat_event(
+            0,
+            Event::User {
+                text: "again".into(),
+                cid: None,
+                files: Vec::new(),
+            },
+        );
+        assert_eq!(app.chat.held_limit, None);
     }
 
     #[test]

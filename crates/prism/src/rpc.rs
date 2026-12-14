@@ -707,10 +707,10 @@ fn chats_list(c: &Call) -> Res {
     let records = prism_core::stats::load(&ws, None).unwrap_or_default();
     let cfg = detached::settings(&ws);
     // A chat runs in at most one holder; several chats of a folder may be live at once.
-    let live: HashMap<String, (String, &'static str)> = detached::list(&ws)
+    let live: HashMap<String, (String, &'static str, Option<String>)> = detached::list(&ws)
         .into_iter()
         .filter(|s| !s.chat.is_empty() && !s.status.is_over() && !s.is_gone(&cfg))
-        .map(|s| (s.chat.clone(), (s.id.clone(), s.status.name())))
+        .map(|s| (s.chat.clone(), (s.id.clone(), s.status.name(), s.limit.clone())))
         .collect();
     // A chat whose holder died before its record filled has no messages: they come back from
     // Claude's transcript of its session; where there is none, a holder's first message is the title.
@@ -783,11 +783,14 @@ fn chats_list(c: &Call) -> Res {
                 // The chat's model choice (`""`: Auto); absent when no holder of it is known.
                 "model": pins.get(&i.chat),
                 // running: answering now; idle: open and waiting; none: not open anywhere.
-                "state": match live.get(&i.chat).map(|l| l.1) {
-                    Some("working") | Some("starting") => "running",
+                // held: idle, and its harness said it is out of tokens (`limit` has the reset words).
+                "state": match live.get(&i.chat).map(|l| (l.1, l.2.is_some())) {
+                    Some(("working", _)) | Some(("starting", _)) => "running",
+                    Some((_, true)) => "held",
                     Some(_) => "idle",
                     None => "none",
                 },
+                "limit": live.get(&i.chat).and_then(|l| l.2.as_ref()),
             })
         })
         .collect();
@@ -818,8 +821,10 @@ fn chats_list(c: &Call) -> Res {
             "unsaved": true,
             "state": match s.status.name() {
                 "working" | "starting" => "running",
+                _ if s.limit.is_some() => "held",
                 _ => "idle",
             },
+            "limit": s.limit,
         }));
     }
     Ok(json!({ "chats": chats }))

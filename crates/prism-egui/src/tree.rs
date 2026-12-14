@@ -216,6 +216,7 @@ impl App {
                     icon: Icon::ChatBubble,
                     name: format!("Open chat {name}"),
                     menu: true,
+                    held: on_screen && self.chat.held_limit.is_some(),
                 },
             );
             if row.arrow_clicked {
@@ -285,6 +286,7 @@ impl App {
                     icon: Icon::Chat,
                     name: format!("Open topic {label}"),
                     menu: true,
+                    held: false,
                 },
             );
             let row_r = row.r.on_hover_text(format!(
@@ -687,6 +689,8 @@ pub(crate) struct RowLook<'a> {
     pub(crate) name: String,
     /// The row has a menu: show its "…".
     pub(crate) menu: bool,
+    /// The chat is held by a usage limit: the icon is the kit's purple hourglass.
+    pub(crate) held: bool,
 }
 
 pub(crate) struct Row {
@@ -749,9 +753,9 @@ pub(crate) fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
     let icon_x = x0 + 18.0 + 8.0;
     icons::paint(
         ui,
-        look.icon,
+        if look.held { Icon::Hourglass } else { look.icon },
         Rect::from_center_size(Pos2::new(icon_x, rect.center().y), Vec2::splat(14.0)),
-        t.text_secondary,
+        if look.held { t.usage.fg } else { t.text_secondary },
     );
     let time = ui.painter().layout_no_wrap(
         look.when.to_string(),

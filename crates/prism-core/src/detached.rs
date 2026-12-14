@@ -130,6 +130,11 @@ pub struct State {
     /// This holder reads choices from the inbox, including choices on individual messages.
     #[serde(default)]
     pub message_choices: bool,
+    /// Held by a usage limit: the reset words ("until 6:50", "Resets tomorrow at noon"), empty
+    /// when the harness gave none. Set when the turn's harness reports the limit, cleared by the
+    /// next message. `None`: not held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<String>,
 }
 
 impl State {
@@ -151,6 +156,7 @@ impl State {
             exe: String::new(),
             pin: None,
             message_choices: false,
+            limit: None,
         }
     }
     pub fn same_owner(&self, other: &Self) -> bool {

@@ -574,6 +574,14 @@ impl Ctx {
                     }
                     Event::Interrupted { .. } if !control.is_busy() => s.status = Status::Idle,
                     Event::Error { .. } if seq == 1 => s.status = Status::Error,
+                    // Held until the next message: lists and the dashboard show it.
+                    Event::Unavailable { .. } => {
+                        if let Some(u) = prism_core::fallback::Unavailable::of(&event)
+                            .filter(|u| u.reason == prism_core::fallback::USAGE_LIMIT)
+                        {
+                            s.limit = Some(prism_core::fallback::limit_words(&u));
+                        }
+                    }
                     _ => {}
                 });
                 cx.persist();
@@ -3644,6 +3652,7 @@ impl Worker {
     fn deliver(&mut self, setup: &Setup, text: &str, kind: Kind) {
         self.last_turn = Some((text.to_string(), kind));
         self.turn_unavailable = false;
+        touch(&self.cx.state, |s| s.limit = None);
         // Before the turn: can the model be reached at all? Never a silent switch: the fallback
         // list's question when there is a list, else a card.
         let model = self.chat_model();

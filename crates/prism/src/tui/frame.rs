@@ -211,6 +211,14 @@ impl App {
                 on(th.dim()),
             ));
             spans.push(Span::styled("  Ctrl+C stops it", on(th.dim())));
+        } else if let Some(until) = &self.chat.held_limit {
+            spans.push(Span::styled(
+                format!(" {} Held by a usage limit ", Look::Held.glyph()),
+                on(th.bold(Look::Held.tok())),
+            ));
+            if !until.is_empty() {
+                spans.push(Span::styled(format!(" {until}"), on(th.text())));
+            }
         } else {
             return None;
         }
