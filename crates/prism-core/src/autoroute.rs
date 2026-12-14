@@ -913,8 +913,10 @@ fn spend_at(path: &std::path::Path, model: &str, usd: f64) {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
+    // `read` is for Windows: LockFileEx needs read or write access, and append alone is neither.
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
     {
