@@ -105,6 +105,15 @@ struct SizeCard {
     source: SizeSource,
 }
 
+/// A question the host's holder put to the person, with its choices and the box that goes with them.
+pub(super) struct AskCard {
+    pub(super) id: String,
+    pub(super) text: String,
+    pub(super) choices: Vec<prism_core::stream::TopicChoice>,
+    pub(super) option: Option<prism_core::stream::TopicChoice>,
+    pub(super) ticked: bool,
+}
+
 #[derive(PartialEq)]
 enum SizeSource {
     Local(String),
@@ -118,6 +127,7 @@ impl Chat {
         usize::from(self.size_card.is_some())
             + usize::from(self.sandbox_card.is_some())
             + usize::from(self.switch_card.is_some())
+            + usize::from(self.ask_card.is_some())
             + usize::from(self.topics.as_ref().is_some_and(|t| t.card().is_some()))
             + usize::from(self.acts.pick.is_some())
             + usize::from(self.acts.note.is_some())
@@ -201,6 +211,9 @@ pub(super) struct Chat {
     route_gen: u64,
     /// Auto wants another model for a message: the question, until S or K.
     pub(super) switch_card: Option<(prism_core::autoroute::Offer, Held)>,
+    /// A question a host's chat holder asks (Auto's model switch, a fallback): its choices as
+    /// numbered keys, until answered.
+    pub(super) ask_card: Option<AskCard>,
     /// The chat's mode (Ask, Code, Plan), loaded with its first message.
     pub(super) mode: modes::ChatMode,
     pub(super) mode_loaded: bool,
@@ -280,6 +293,7 @@ impl Chat {
             routing: None,
             route_gen: 0,
             switch_card: None,
+            ask_card: None,
             mode: modes::ChatMode::default(),
             mode_loaded: false,
             code_turn: None,
@@ -914,7 +928,25 @@ impl App {
                     source: SizeSource::Holder(id),
                 });
             }
+            Event::Ask {
+                id,
+                text,
+                choices,
+                option,
+            } if !choices.is_empty() && self.api.is_remote() => {
+                let ticked = option.as_ref().is_some_and(|o| o.on);
+                self.chat.ask_card = Some(AskCard {
+                    id,
+                    text,
+                    choices,
+                    option,
+                    ticked,
+                });
+            }
             Event::Answered { id, .. } => {
+                if self.chat.ask_card.as_ref().is_some_and(|c| c.id == id) {
+                    self.chat.ask_card = None;
+                }
                 if self
                     .chat
                     .size_card
@@ -1190,6 +1222,7 @@ impl App {
         if self.ref_key(k)
             || self.slash_key(k)
             || self.switch_card_key(k)
+            || self.ask_card_key(k)
             || self.size_card_key(k)
             || self.sandbox_card_key(k)
             || self.topic_card_key(k)
@@ -1725,6 +1758,73 @@ impl App {
         }
     }
 
+    /// Keys of a holder's question: 1, 2, … pick a choice, O ticks the box that goes with it.
+    /// They are the card's only while the message line is empty.
+    fn ask_card_key(&mut self, k: KeyEvent) -> bool {
+        let Some(card) = self.chat.ask_card.as_mut() else {
+            return false;
+        };
+        if !self.chat.input.is_empty() || !k.modifiers.is_empty() {
+            return false;
+        }
+        let KeyCode::Char(c) = k.code else {
+            return false;
+        };
+        if matches!(c, 'o' | 'O') && card.option.is_some() {
+            card.ticked = !card.ticked;
+            return true;
+        }
+        let Some(choice) = c
+            .to_digit(10)
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| card.choices.get(n as usize))
+        else {
+            return false;
+        };
+        let key = match (&card.option, card.ticked) {
+            (Some(o), true) => format!("{}-{}", choice.key, o.key),
+            _ => choice.key.clone(),
+        };
+        let id = card.id.clone();
+        if let Some(live) = &self.chat.live {
+            live.choose(&id, &key);
+        }
+        // The host's `Answered` closes the card for everyone; until then it cannot be pressed twice.
+        self.chat.ask_card = None;
+        true
+    }
+
+    /// The holder question's lines: the text, then the numbered choices.
+    fn ask_card_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let Some(card) = &self.chat.ask_card else {
+            return Vec::new();
+        };
+        let th = self.theme;
+        let w = width.saturating_sub(4).max(20);
+        let bar = |text: String, style| {
+            Line::from(vec![
+                Span::styled("│ ", th.fg(Tok::Error)),
+                Span::styled(text, style),
+            ])
+        };
+        let mut out = vec![Line::styled("┌ Needs you ──", th.fg(Tok::Error))];
+        for l in wrap(&card.text, w) {
+            out.push(bar(l, th.text()));
+        }
+        let keys: Vec<String> = card
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{} {}", i + 1, c.label))
+            .collect();
+        out.push(bar(keys.join("   "), th.fg(Tok::Accent)));
+        if let Some(o) = &card.option {
+            let mark = if card.ticked { "[x]" } else { "[ ]" };
+            out.push(bar(format!("O {mark} {}", o.label), th.dim()));
+        }
+        out
+    }
+
     /// The switch card's lines: the question, the message that waits, and the two keys.
     fn switch_card_lines(&self, width: usize) -> Vec<Line<'static>> {
         let Some((offer, held)) = &self.chat.switch_card else {
@@ -1785,6 +1885,9 @@ impl App {
         let th = self.theme;
         if self.chat.switch_card.is_some() {
             return self.switch_card_lines(width);
+        }
+        if self.chat.ask_card.is_some() {
+            return self.ask_card_lines(width);
         }
         if let Some(card) = &self.chat.size_card {
             let mut out = vec![Line::styled("┌ Needs you ──", th.fg(Tok::Error))];

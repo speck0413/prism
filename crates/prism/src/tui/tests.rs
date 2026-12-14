@@ -1682,6 +1682,64 @@ fn remote_size_limit_uses_the_holders_choices() {
     t.assert_not_frame("Stop here");
 }
 
+#[test]
+fn remote_holder_questions_show_their_choices_and_send_the_answer() {
+    use prism_core::session::{new_session, Cmd};
+    use prism_core::stream::{Event, TopicChoice};
+    let (mut t, _host) = remote_t();
+    t.key(KeyCode::F(2));
+    let (handle, wiring) = new_session();
+    t.app.chat.live = Some(handle.control());
+    let gen = t.app.chat.gen;
+    let choice = |key: &str, label: &str| TopicChoice {
+        key: key.into(),
+        label: label.into(),
+        on: false,
+    };
+    t.app.chat_event(
+        gen,
+        Event::Ask {
+            id: "auto-1".into(),
+            text: "Switch to the large model for this message?".into(),
+            choices: vec![choice("switch", "Switch"), choice("keep", "Keep")],
+            option: Some(choice("undo", "Also undo their file changes")),
+        },
+    );
+    t.assert_frame("Switch to the large model");
+    t.assert_frame("1 Switch");
+    t.assert_frame("2 Keep");
+    assert_eq!(t.app.chat.open_cards(), 1);
+    t.key(KeyCode::Char('o'));
+    t.assert_frame("[x] Also undo");
+    t.key(KeyCode::Char('1'));
+    match wiring.cmds.try_recv() {
+        Ok(Cmd::Choose(ask, key)) => {
+            assert_eq!((ask.as_str(), key.as_str()), ("auto-1", "switch-undo"))
+        }
+        other => panic!("{other:?}"),
+    }
+    t.assert_not_frame("Switch to the large model");
+    // Answered on another screen: the card goes.
+    t.app.chat_event(
+        gen,
+        Event::Ask {
+            id: "auto-2".into(),
+            text: "Use another model?".into(),
+            choices: vec![choice("continue", "Yes"), choice("stop", "No")],
+            option: None,
+        },
+    );
+    t.assert_frame("Use another model?");
+    t.app.chat_event(
+        gen,
+        Event::Answered {
+            id: "auto-2".into(),
+            key: "stop".into(),
+        },
+    );
+    t.assert_not_frame("Use another model?");
+}
+
 // ---------------------------------------------------------------- tool rows
 
 #[test]
