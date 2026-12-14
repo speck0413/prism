@@ -37,17 +37,17 @@ trap cleanup EXIT
 mkdir -p "$work"/{bin,t,state,cache/prism,aroot/acts,aroot/garden,mroot/ms,iroot/acts,root/demo,root/other,root/build,root/stuck,proot/notify,home/shop,home/.hidden}
 cp "$repo/crates/prism-core/tests/fixtures/remote/claude" "$work/bin/claude"
 chmod +x "$work/bin/claude"
-# A fake pi for models of your own: it notes its arguments in the project folder (the only place
-# its sandbox lets it write) and answers in one line.
+# A fake pi for models of your own: it notes its arguments in the project's scratch folder
+# (.prism/tmp, the only place its sandbox lets a chat turn write) and answers in one line.
 cat > "$work/bin/pi" <<'SH'
 #!/bin/sh
 if [ "$1" = "--list-models" ]; then printf "%s\n" "openai swift 128K 16K yes yes" "anthropic hidden 128K 16K yes yes"; exit 0; fi
 if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
-n=$(( $(cat .pi-n 2>/dev/null || echo 0) + 1 )); echo $n > .pi-n
-printf '%s\0' "$@" > ".pi-argv.$n"
+n=$(( $(cat .prism/tmp/.pi-n 2>/dev/null || echo 0) + 1 )); echo $n > .prism/tmp/.pi-n
+printf '%s\0' "$@" > ".prism/tmp/.pi-argv.$n"
 cat > /dev/null
 for lib in .prism/chats/*/library.docs; do
-  [ -f "$lib" ] && "$PRISM_DOCS_BIN" docs search Datasheet -l "$lib" > ".pi-search.$n"
+  [ -f "$lib" ] && "$PRISM_DOCS_BIN" docs search Datasheet -l "$lib" > ".prism/tmp/.pi-search.$n"
 done
 echo '{"type":"session","version":3,"id":"pi-'$n'","cwd":"."}'
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"pi says hi"}],"usage":{"input":120,"output":10},"stopReason":"stop"}}'

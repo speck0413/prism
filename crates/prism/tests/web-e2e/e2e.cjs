@@ -1696,9 +1696,9 @@ let page;
     await box.press('Enter');
     await log.getByText('pi says hi').waitFor({ timeout: 20000 });
     const otherDir = path.join(ROOT, 'other');
-    const pn = Number(fs.readFileSync(path.join(otherDir, '.pi-n'), 'utf8'));
-    const piArgv = fs.readFileSync(path.join(otherDir, `.pi-argv.${pn}`), 'utf8').split('\0');
-    const searchHit = fs.readFileSync(path.join(otherDir, `.pi-search.${pn}`), 'utf8');
+    const pn = Number(fs.readFileSync(path.join(otherDir, '.prism/tmp/.pi-n'), 'utf8'));
+    const piArgv = fs.readFileSync(path.join(otherDir, `.prism/tmp/.pi-argv.${pn}`), 'utf8').split('\0');
+    const searchHit = fs.readFileSync(path.join(otherDir, `.prism/tmp/.pi-search.${pn}`), 'utf8');
     check(/^p1  doc 1 sheet\.pdf/.test(searchHit) && searchHit.includes('Datasheet'), `pi can search the chat's documents offline (${searchHit})`);
     check(piArgv[piArgv.indexOf('--thinking') + 1] === 'minimal', `the chosen level reaches pi (${piArgv.join(' ')})`);
     check(piArgv.includes('--model') && !piArgv.includes('--effort'), 'pi gets its model and no Claude effort flag');
@@ -1733,7 +1733,7 @@ let page;
     // Model choices and messages apply in the order they were made, also when they wait for the
     // link: a message typed on Auto, then pi picked, then a message for pi.
     await page.waitForFunction(() => chat.id && chat.attached && !chat.outbox.length, null, { timeout: 20000 });
-    const piCalls = () => Number(fs.readFileSync(path.join(otherDir, '.pi-n'), 'utf8'));
+    const piCalls = () => Number(fs.readFileSync(path.join(otherDir, '.prism/tmp/.pi-n'), 'utf8'));
     const piBefore = piCalls();
     await linkDown();
     await page.getByText('Reconnecting…').waitFor();
