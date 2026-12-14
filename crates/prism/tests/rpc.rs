@@ -3425,13 +3425,16 @@ fn a_busy_holder_finishes_its_turn_before_it_hands_over() {
     );
 }
 
+// Old-holder takeover is Linux only: the product finds a replaced program through /proc.
 /// A holder of a Prism from before holders handed over by themselves, idle, whose program file
 /// was replaced by this one: a shell run from a copy that is then replaced (so its program shows
 /// as deleted), which ends when asked to stop unless `stays`. Its inbox has a message it took
 /// (`one`, shown as a user event) and one it did not take yet (`pending`).
 /// A child process that is killed and waited for when the test ends, also when it fails.
+#[cfg(target_os = "linux")]
 struct Reap(Child);
 
+#[cfg(target_os = "linux")]
 impl Drop for Reap {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -3439,6 +3442,7 @@ impl Drop for Reap {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn legacy_holder(t: &T, stays: bool) -> (String, Reap) {
     let exe = t.p("rbin/oldprism");
     std::fs::copy("/bin/sh", &exe).unwrap();
@@ -3496,6 +3500,7 @@ fn legacy_holder(t: &T, stays: bool) -> (String, Reap) {
 }
 
 /// Session ids are local to a project. Other test projects also have an s100.
+#[cfg(target_os = "linux")]
 fn holders_of(t: &T, id: &str) -> usize {
     let project = t.proj().canonicalize().unwrap();
     std::fs::read_dir("/proc")
@@ -3512,6 +3517,7 @@ fn holders_of(t: &T, id: &str) -> usize {
         .count()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_old_holder_is_replaced_once_and_its_unread_message_still_runs() {
     let t = T::new();
@@ -3547,6 +3553,7 @@ fn an_old_holder_is_replaced_once_and_its_unread_message_still_runs() {
     b.close();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_old_holder_that_does_not_stop_keeps_its_session() {
     let t = T::new();
