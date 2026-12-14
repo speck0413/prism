@@ -49,6 +49,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp path.ps1 ../LICENSE "$stage/"
 touch "$stage"/prism{,-gui}.exe
+mkdir "$stage/ppocr" && touch "$stage"/ppocr/PP-OCRv6_{det,rec}_small.onnx
 for mode in user all; do
     log="$stage/$mode.log"
     makensis -V4 "-DSTAGE=$stage" "-DOUTFILE=$stage/$mode.exe" "prism-$mode.nsi" >"$log" || { cat "$log"; exit 1; }
