@@ -554,7 +554,7 @@ impl App {
     pub(crate) fn model_popup(&mut self, r: egui::Response, place: &'static str, label: &str) {
         accessible_name(&r.ctx, &r, &format!("{place}: {label}"));
         if r.clicked() {
-            if self.is_remote() || self.setup.data.is_none() || self.no_harness() {
+            if self.setup.data.is_none() || self.no_harness() {
                 self.run_cmd(crate::commands::Cmd::Go(
                     super::setup::Section::ModelsEffort,
                 ));
@@ -602,9 +602,16 @@ impl App {
         };
         let (model, effort) = self.chat_choice();
         let (model, effort) = (model.to_owned(), effort.to_owned());
+        // A chat on another computer keeps the model it runs there; only its effort is yours.
+        let remote = self.is_remote();
         let mut list = vec![auto_choice(&d)];
-        list.extend(self.models_to_pick(ui, &d, "This chat's", &model));
-        let mut next_model = pick(ui, "This chat's model", &model, &list);
+        let mut next_model = None;
+        if remote {
+            ui.label(egui::RichText::new(self.model_display(&model)).strong());
+        } else {
+            list.extend(self.models_to_pick(ui, &d, "This chat's", &model));
+            next_model = pick(ui, "This chat's model", &model, &list);
+        }
         let mut next_effort = None;
         let mut make_default = false;
         let mut back = false;
@@ -613,7 +620,12 @@ impl App {
         let ctx = ui.ctx().clone();
         let key = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
         if arrows {
-            if key(egui::Key::ArrowDown) {
+            if remote {
+                if key(egui::Key::Enter) {
+                    ui.close();
+                    self.chat.focus_input = true;
+                }
+            } else if key(egui::Key::ArrowDown) {
                 next_model = adjacent(&list, &model, false);
             } else if key(egui::Key::ArrowUp) {
                 next_model = adjacent(&list, &model, true);
@@ -634,12 +646,18 @@ impl App {
             }
         }
         ui.horizontal(|ui| {
-            make_default = quiet_button(ui, "Make this the default").clicked();
+            if !remote {
+                make_default = quiet_button(ui, "Make this the default").clicked();
+            }
             back = quiet_button(ui, "Back to the defaults").clicked();
         });
         help(
             ui,
-            "Applies from your next message. Your defaults in Settings stay as they are unless you choose \"Make this the default\".",
+            if remote {
+                "Applies from your next message, in this chat on the other computer. Its model and its defaults are changed in Settings."
+            } else {
+                "Applies from your next message. Your defaults in Settings stay as they are unless you choose \"Make this the default\"."
+            },
         );
         let has_effort = !levels.is_empty();
         let changed = next_model.is_some() || next_effort.is_some() || back;

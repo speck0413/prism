@@ -8,6 +8,7 @@
 
 mod common;
 use common::*;
+use egui_kittest::kittest::Queryable;
 use prism_core::client::SshTransport;
 use prism_core::remote::{Remote, Retry};
 use std::sync::Arc;
@@ -122,5 +123,128 @@ fn remote_size_limit_can_continue_and_stop() {
     click(&mut h, "Stop here");
     wait_until(&mut h, "dismissed", |h| {
         !has(h, "Stop here") && !h.state().chat_busy()
+    });
+}
+
+#[test]
+fn a_file_dropped_on_a_remote_chat_is_staged_on_the_host_and_goes_with_the_message() {
+    let s = setup();
+    let mut h = s.app();
+    s.connect(&mut h);
+    h.input_mut().dropped_files.push(egui::DroppedFile {
+        name: "note.txt".into(),
+        bytes: Some(b"remote notes".as_slice().into()),
+        ..Default::default()
+    });
+    wait_until(&mut h, "the chip", |h| has(h, "Remove note.txt"));
+    // Staged on the host, not on this computer, and no "use the phone app" note.
+    assert!(!has(&h, "phone app"));
+    let drafts = s.host.proj().join(".prism/uploads");
+    assert!(
+        std::fs::read_dir(&drafts)
+            .unwrap()
+            .flatten()
+            .any(|d| d.path().join("note.txt").is_file()),
+        "no draft under {drafts:?}"
+    );
+    type_into(&mut h, "Message", "read it");
+    click(&mut h, "Send");
+    wait_until(&mut h, "answer", |h| {
+        h.query_by_label_contains("echo").is_some()
+    });
+    let id = s.host.session_id().unwrap();
+    let events = std::fs::read_to_string(s.host.live_dir(&id).join("events.jsonl")).unwrap();
+    let sent = events
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .map(|e| e["event"].clone())
+        .find(|e| e["type"] == "user" && e["text"] == "read it")
+        .expect("the message");
+    let files = sent["files"].to_string();
+    assert!(files.contains("note.txt"), "{sent}");
+    // The host claimed it into the chat's own library.
+    let kept = std::fs::read_dir(s.host.proj().join(".prism/chats"))
+        .unwrap()
+        .flatten()
+        .any(|c| {
+            std::fs::read_dir(c.path().join("uploads"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|u| u.path().join("note.txt").is_file())
+        });
+    assert!(kept, "the file did not reach the chat's library");
+}
+
+#[test]
+fn a_remote_chat_changes_its_effort_on_the_host() {
+    let s = setup();
+    let mut h = s.app();
+    s.connect(&mut h);
+    type_into(&mut h, "Message", "first");
+    click(&mut h, "Send");
+    wait_until(&mut h, "answer", |h| has(h, "echo first"));
+    wait_until(&mut h, "the chip", |h| {
+        has(h, "Model and effort: Auto · Default")
+    });
+    click(&mut h, "Model and effort: Auto · Default");
+    // The picker opens (not Settings) and offers only the effort.
+    assert!(has(&h, "This chat's effort"));
+    assert!(!has(&h, "This chat's model"));
+    click(&mut h, "This chat's effort");
+    click(&mut h, "High");
+    let id = s.host.session_id().unwrap();
+    let inbox = s.host.live_dir(&id).join("inbox.jsonl");
+    wait_until(&mut h, "the host to take it", |_| {
+        std::fs::read_to_string(&inbox)
+            .unwrap_or_default()
+            .contains("\"effort\":\"high\"")
+    });
+    assert!(has(&h, "Model and effort: Auto · High"));
+}
+
+#[test]
+fn a_question_of_the_hosts_chat_is_a_card_to_answer_that_counts_as_needing_you() {
+    let s = setup();
+    let mut one = s.app();
+    s.connect(&mut one);
+    type_into(&mut one, "Message", "first");
+    click(&mut one, "Send");
+    wait_until(&mut one, "answer", |h| has(h, "echo first"));
+    // The host's holder asks about Auto's model switch (written as the holder writes it).
+    let id = s.host.session_id().unwrap();
+    let events = s.host.live_dir(&id).join("events.jsonl");
+    let ask = serde_json::json!({"seq": 1000, "event": {
+        "type": "ask", "id": "auto-1",
+        "text": "Switch to the large model for this message?",
+        "choices": [
+            {"key": "switch", "label": "Switch to the large model"},
+            {"key": "keep", "label": "Keep the current model"}],
+        "option": {"key": "undo", "label": "Also undo their file changes"}}});
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&events)
+            .unwrap();
+        writeln!(f, "{ask}").unwrap();
+    }
+    // A window that joins now sees it, as a card with its choices, counted as needing the person.
+    let mut two = s.app();
+    s.connect(&mut two);
+    wait_until(&mut two, "the question", |h| {
+        has(h, "Switch to the large model for this message?")
+    });
+    assert!(has(&two, "Keep the current model"));
+    assert!(has(&two, "Also undo their file changes"));
+    assert!(two.query_by_label_contains("Needs you 1").is_some());
+    shot(&mut two, "69-remote-host-question");
+    click(&mut two, "Also undo their file changes");
+    click(&mut two, "Switch to the large model");
+    let control = s.host.live_dir(&id).join("control");
+    wait_until(&mut two, "the answer to reach the host", |_| {
+        std::fs::read_to_string(&control)
+            .unwrap_or_default()
+            .contains("choose auto-1 switch-undo")
     });
 }

@@ -1,12 +1,14 @@
 //! Keep drafts in their chat while files are saved and converted off the UI thread.
 use super::*;
 use egui::DroppedFile;
+use prism_core::api::Workspace as Api;
 use prism_core::{
     attachments::{self, words, Status},
     workspace::Workspace,
 };
 use std::io::Read;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 
 // An abandoned conversion can finish after its chip or its window is gone.
 // Transferring the path to the holder disarms this guard.
@@ -14,6 +16,8 @@ struct Saved {
     path: String,
     size: u64,
     ws: Option<Workspace>,
+    /// The workspace on another computer that holds the staged file (a remote chat).
+    host: Option<Arc<dyn Api>>,
 }
 impl Drop for Saved {
     fn drop(&mut self) {
@@ -21,6 +25,9 @@ impl Drop for Saved {
         if let Some(ws) = self.ws.take() {
             let path = std::mem::take(&mut self.path);
             std::thread::spawn(move || attachments::discard(&ws, &path));
+        } else if let Some(host) = self.host.take() {
+            let path = std::mem::take(&mut self.path);
+            std::thread::spawn(move || host.discard_upload(&path));
         }
     }
 }
@@ -41,21 +48,39 @@ fn name(f: &DroppedFile) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| f.name.clone())
 }
-fn save(ws: &Workspace, f: &DroppedFile) -> anyhow::Result<Saved> {
-    let mut bytes = Vec::new();
-    let data = if let Some(path) = &f.path {
+/// What the person dropped or picked, read at most one byte past the limit.
+fn read(f: &DroppedFile) -> anyhow::Result<Vec<u8>> {
+    if let Some(path) = &f.path {
+        let mut bytes = Vec::new();
         let file = std::fs::File::open(path)?;
         anyhow::ensure!(file.metadata()?.is_file(), "invalid file");
         file.take(attachments::MAX as u64 + 1)
             .read_to_end(&mut bytes)?;
-        bytes.as_slice()
+        Ok(bytes)
     } else {
-        f.bytes.as_deref().unwrap_or_default()
-    };
+        Ok(f.bytes.as_deref().unwrap_or_default().to_vec())
+    }
+}
+fn save(ws: &Workspace, f: &DroppedFile) -> anyhow::Result<Saved> {
+    let data = read(f)?;
     Ok(Saved {
-        path: attachments::stage(ws, &name(f), data)?,
+        path: attachments::stage(ws, &name(f), &data)?,
         size: data.len() as u64,
         ws: Some(ws.clone()),
+        host: None,
+    })
+}
+/// Stage the file on the other computer: its bytes go over the connection and the host says
+/// where it kept them.
+fn save_remote(host: &Arc<dyn Api>, f: &DroppedFile) -> anyhow::Result<Saved> {
+    let data = read(f)?;
+    anyhow::ensure!(!data.is_empty(), words("attach_empty"));
+    anyhow::ensure!(data.len() <= attachments::MAX, words("attach_large"));
+    Ok(Saved {
+        path: host.stage_upload(&name(f), &data)?,
+        size: data.len() as u64,
+        ws: None,
+        host: Some(host.clone()),
     })
 }
 
@@ -66,7 +91,24 @@ impl Draft {
                 name: path.rsplit('/').next().unwrap_or_default().into(),
                 ..Default::default()
             },
-            state: State::Done(Saved { path, size, ws }),
+            state: State::Done(Saved {
+                path,
+                size,
+                ws,
+                host: None,
+            }),
+        }
+    }
+    fn start_remote(host: Arc<dyn Api>, source: DroppedFile, ctx: egui::Context) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let file = source.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(save_remote(&host, &file).map_err(|e| attachments::failure(&e)));
+            ctx.request_repaint();
+        });
+        Self {
+            source,
+            state: State::Saving(rx),
         }
     }
     fn start(ws: Workspace, source: DroppedFile, ctx: egui::Context) -> Self {
@@ -115,6 +157,7 @@ impl Draft {
     pub(super) fn into_path(self) -> Option<String> {
         if let State::Done(mut saved) = self.state {
             saved.ws = None;
+            saved.host = None;
             Some(std::mem::take(&mut saved.path))
         } else {
             None
@@ -228,8 +271,14 @@ impl App {
         if files.is_empty() {
             return;
         }
-        if self.is_remote() {
-            return self.chat.notice(words("attach_remote"), true);
+        if let Some(host) = self.api().filter(|a| a.is_remote()) {
+            for file in files {
+                self.chat
+                    .files
+                    .push(Draft::start_remote(host.clone(), file, ctx.clone()));
+            }
+            self.chat.focus_input = true;
+            return;
         }
         let Some(ws) = self.ws().cloned() else {
             return self.chat.notice(words("attach_failed"), true);
@@ -258,9 +307,6 @@ impl App {
     }
 
     pub(crate) fn pick_attachments(&mut self) {
-        if self.is_remote() {
-            return self.chat.notice(words("attach_remote"), true);
-        }
         self.run_picker(self.cfg.pick_files.clone(), Msg::FilesPicked);
     }
 

@@ -538,6 +538,9 @@ impl App {
                 self.chat.remote_key = s.remote_key;
                 self.chat.conn = Conn::Ready(s.control);
                 self.log("the assistant is ready");
+                if self.is_remote() && self.chat.effort_override.is_some() {
+                    self.send_remote_effort();
+                }
                 for (text, opts) in std::mem::take(&mut self.chat.pending) {
                     self.send_now_with(&text, opts);
                 }
@@ -810,7 +813,8 @@ impl App {
             } => {
                 c.busy = false;
                 c.running = false;
-                if remote && !id.starts_with("guard-") {
+                // A host's question with choices is a card to answer here; without any it is a note.
+                if remote && !id.starts_with("guard-") && choices.is_empty() {
                     c.notice(text, false);
                 } else {
                     c.acts.asks.push(actions::Ask {
@@ -992,7 +996,10 @@ impl App {
                 .into_iter()
                 .map(|r| r.0)
                 .collect(),
-            files: Vec::new(),
+            files: std::mem::take(&mut self.chat.files)
+                .into_iter()
+                .filter_map(files::Draft::into_path)
+                .collect(),
             device: None,
         }
     }
@@ -1003,7 +1010,7 @@ impl App {
         let opts = self.send_opts(web, profile);
         self.chat.last_route = None;
         self.chat.items.push(Item::User {
-            files: vec![],
+            files: opts.files.clone(),
             text: shown.to_string(),
             cid: None,
             queued: false,
@@ -1063,7 +1070,7 @@ impl App {
         let Conn::Ready(c) = &self.chat.conn else {
             return;
         };
-        let sent = if opts.routed() || !opts.refs.is_empty() {
+        let sent = if opts.routed() || !opts.refs.is_empty() || !opts.files.is_empty() {
             c.send_routed(prompt, opts.clone())
         } else {
             c.send(prompt)

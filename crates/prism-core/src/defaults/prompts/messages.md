@@ -212,7 +212,6 @@ attach_picker_missing: No files selected. Use Paste files or drag and drop files
 folder_picker_missing: I could not open the folder picker. Type the folder's path instead.
 attach_paste: Paste files
 attach_clipboard: Copy a picture or file first.
-attach_remote: Open this project in the phone app to attach files to a remote chat.
 attach_remove: Remove {{name}}
 attach_open: Open {{name}}
 attach_wait: Wait for the files to finish saving.

@@ -164,8 +164,19 @@ impl App {
         self.request(Request("session.control", params));
     }
 
+    /// The chat's effort for a session on another computer, from its next message on. Without a
+    /// session yet it goes when one is attached.
+    pub(crate) fn send_remote_effort(&mut self) {
+        let level = self.chat.effort_override.clone().unwrap_or_default();
+        if let Conn::Ready(c) = &self.chat.conn {
+            c.set_effort(&level);
+        }
+    }
+
     pub(crate) fn choose_chat_model(&mut self) {
         if self.is_remote() {
+            // Only the effort travels: the host's chat keeps the model it runs.
+            self.send_remote_effort();
             return;
         }
         self.chat.missing = None;
