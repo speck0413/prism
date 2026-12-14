@@ -3799,7 +3799,7 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
 name = "prism"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "clap",
@@ -3816,7 +3816,7 @@ dependencies = [
 
 [[package]]
 name = "prism-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "docmill",
@@ -3842,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "prism-egui"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "arboard",
