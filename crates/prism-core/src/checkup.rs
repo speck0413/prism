@@ -397,6 +397,10 @@ mod tests {
 
     #[test]
     fn a_fresh_folder_needs_setting_up_and_a_signed_out_one_says_so() {
+        // The Windows sandbox tests point the user folder at a synthetic one while they hold this.
+        let _g = crate::sandbox::FORCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let ws = Workspace::at(tmp.path());
         let lines = run(&ws, false, Some(false));
@@ -417,6 +421,10 @@ mod tests {
 
     #[test]
     fn a_set_up_folder_reports_its_check() {
+        // The Windows sandbox tests point the user folder at a synthetic one while they hold this.
+        let _g = crate::sandbox::FORCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         crate::init::init(tmp.path()).unwrap();
         std::fs::write(tmp.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
@@ -432,6 +440,10 @@ mod tests {
 
     #[test]
     fn a_chat_on_another_harness_is_checked_for_that_harness() {
+        // The Windows sandbox tests point the user folder at a synthetic one while they hold this.
+        let _g = crate::sandbox::FORCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         crate::init::init(tmp.path()).unwrap();
         let ws = Workspace::at(tmp.path());
