@@ -18,6 +18,7 @@ pub fn failure(error: &anyhow::Error) -> String {
         "attach_large",
         "attach_type",
         "attach_invalid",
+        "attach_heic",
     ]
     .iter()
     .any(|key| words(key) == reason)
@@ -112,15 +113,25 @@ pub const MAX_PAGES: usize = 3000;
 pub fn stage(ws: &Workspace, raw: &str, data: &[u8]) -> Result<String> {
     ensure!(data.len() <= MAX, words("attach_large"));
     ensure!(!data.is_empty(), words("attach_empty"));
-    let name = safe_name(raw);
-    let kind = ext(&name);
+    let mut name = safe_name(raw);
+    let mut kind = ext(&name);
+    // An iPhone photo becomes a JPEG where the system can do it; elsewhere it says so plainly.
+    let converted;
+    let mut data = data;
+    if matches!(kind.as_str(), "heic" | "heif") {
+        converted = heic_to_jpeg(data)?;
+        data = &converted;
+        name = format!(
+            "{}.jpg",
+            name.rsplit_once('.').map_or("photo", |(stem, _)| stem)
+        );
+        kind = "jpg".into();
+    }
     ensure!(
         matches!(kind.as_str(), "pptx" | "docx" | "xlsx" | "pdf")
             || matches!(kind.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
-            || (!matches!(
-                kind.as_str(),
-                "doc" | "ppt" | "xls" | "exe" | "heic" | "zip"
-            ) && !data.contains(&0)
+            || (!matches!(kind.as_str(), "doc" | "ppt" | "xls" | "exe" | "zip")
+                && !data.contains(&0)
                 && std::str::from_utf8(data).is_ok()),
         words("attach_type")
     );
@@ -143,6 +154,32 @@ pub fn stage(ws: &Workspace, raw: &str, data: &[u8]) -> Result<String> {
         token.file_name().unwrap().to_string_lossy(),
         name
     ))
+}
+
+/// A HEIC/HEIF photo as JPEG bytes. Only macOS can read the format without anything installed
+/// (its own `sips`); no HEVC decoder is bundled for Linux or Windows, so there the person is told
+/// how to share the photo as a JPEG.
+#[cfg(target_os = "macos")]
+fn heic_to_jpeg(data: &[u8]) -> Result<Vec<u8>> {
+    let dir = tempfile::tempdir()?;
+    let (from, to) = (dir.path().join("in.heic"), dir.path().join("out.jpg"));
+    fs::write(&from, data)?;
+    let done = std::process::Command::new("/usr/bin/sips")
+        .args(["-s", "format", "jpeg"])
+        .arg(&from)
+        .arg("--out")
+        .arg(&to)
+        .output();
+    match done {
+        Ok(o) if o.status.success() => {
+            fs::read(&to).map_err(|_| anyhow::anyhow!(words("attach_heic")))
+        }
+        _ => anyhow::bail!(words("attach_heic")),
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn heic_to_jpeg(_data: &[u8]) -> Result<Vec<u8>> {
+    anyhow::bail!(words("attach_heic"))
 }
 
 /// How long an upload draft or a raw copy may sit unused before it is swept.

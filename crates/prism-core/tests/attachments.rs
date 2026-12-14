@@ -568,3 +568,53 @@ fn stale_drafts_and_raw_copies_are_swept_and_raw_copies_stay_in_the_project() {
     attachments::sweep(&ws);
     assert!(!dir.exists(), "the old raw copy is swept");
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_heic_photo_where_nothing_can_read_it_says_how_to_share_a_jpeg() {
+    let (_t, ws) = workspace();
+    for name in ["IMG_0001.HEIC", "IMG_0002.heif"] {
+        let e = stage(&ws, name, b"\0\0\0\x18ftypheic\0\0\0\0mif1heic").unwrap_err();
+        let said = attachments::failure(&e);
+        assert_eq!(said, attachments::words("attach_heic"));
+        assert!(said.contains("HEIC") && said.contains("JPEG"), "{said}");
+    }
+    // Nothing half-saved is left behind.
+    let uploads = ws.root.join(".prism/uploads");
+    assert!(!uploads.exists() || std::fs::read_dir(uploads).unwrap().next().is_none());
+}
+
+/// macOS turns the photo into a JPEG with its own `sips` and stores that.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_heic_photo_on_a_mac_is_stored_as_a_jpeg() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("p.png");
+    // A 1x1 PNG.
+    std::fs::write(
+        &png,
+        [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52,
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0d, 0x49,
+            0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xff, 0xff, 0x3f, 0, 5, 0xfe, 2, 0xfe, 0xa7,
+            0x35, 0x81, 0x84, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ],
+    )
+    .unwrap();
+    let heic = dir.path().join("p.heic");
+    let made = std::process::Command::new("/usr/bin/sips")
+        .args(["-s", "format", "heic"])
+        .arg(&png)
+        .arg("--out")
+        .arg(&heic)
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let (_t, ws) = workspace();
+    let path = stage(&ws, "IMG_1.HEIC", &std::fs::read(&heic).unwrap()).unwrap();
+    assert!(path.ends_with("/IMG_1.jpg"), "{path}");
+    assert_eq!(
+        &std::fs::read(ws.root.join(&path)).unwrap()[..2],
+        &[0xff, 0xd8]
+    );
+}

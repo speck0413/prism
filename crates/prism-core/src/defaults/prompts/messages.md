@@ -205,6 +205,7 @@ attached_page: Page {{n}}
 attach_large: Choose a file up to 20 MB.
 attach_empty: This file is empty.
 attach_type: Choose a PDF, Word document (.docx), spreadsheet (.xlsx or .csv), slide deck (.pptx), PNG, JPEG, GIF, WebP or text file.
+attach_heic: This computer cannot read HEIC photos. Share the photo as a JPEG instead (on iPhone: Photos, Share, Options, Most Compatible) or attach it from the phone web app, which converts it.
 attach_failed: The file could not be saved.
 attach_retry: Retry
 attach_button: Attach
