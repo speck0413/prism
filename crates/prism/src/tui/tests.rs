@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-const WAIT: Duration = Duration::from_secs(8);
+/// How long the tests wait in silence for the app's next message. Generous because the fake
+/// agent is a shell script and a loaded machine can leave it unscheduled for seconds.
+const WAIT: Duration = Duration::from_secs(30);
 
 /// One fake `claude` for everything the TUI starts: `auth status|login`, live sessions
 /// (`--input-format stream-json`), the context overhead probe (prompt `ok`) and scripted one-shot
