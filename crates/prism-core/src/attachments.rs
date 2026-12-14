@@ -79,7 +79,7 @@ fn directory(ws: &Workspace, parts: &[&str]) -> Result<PathBuf> {
 /// How attachments reach the agent (`[attachments] mode` in prism.toml, a benchmark switch kept
 /// out of the settings screens; see docs/DESIGN.md, "Attachment arms"). A Code Mode arm
 /// (`prism docs query`, a JavaScript program against the library) was measured against `library`
-/// on the 30 corpus questions of harness-status/bench/attach-tokens with Haiku and removed: about
+/// on the 30 corpus questions of the attach-tokens benchmark with Haiku and removed: about
 /// as many tokens per right answer (2.5% fewer), one more wrong answer, 17% more cost per right
 /// answer (DESIGN.md, "Attachment arms").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
