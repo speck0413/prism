@@ -158,8 +158,25 @@ impl Backend for Cli {
         } else {
             None
         };
+        // Both take pictures on the command line, so the prompt only says they are attached.
+        let images = crate::attachments::image_files(&s.ws, &req.prompt);
+        let flag = |p: &std::path::Path| {
+            format!(
+                "--{}={}",
+                if h == "codex" { "image" } else { "file" },
+                p.display()
+            )
+        };
+        if h == "codex" {
+            // Before the flags, and after `resume ID` for a resumed thread (whose option takes one).
+            let at = args.iter().position(|a| a == "resume").map_or(1, |i| i + 2);
+            args.splice(at..at, images.iter().map(|p| flag(p)));
+        } else {
+            args.splice(1..1, images.iter().map(|p| flag(p)));
+        }
         let (binary, argv) = sandbox.wrap(&discovery::binary(h), &args);
-        let mut input = crate::attachments::for_backend(&s.ws, &req.prompt, false);
+        let mut input =
+            crate::attachments::for_cli(&s.ws, &req.prompt, crate::attachments::Pictures::Flag);
         if s.resume.is_none() && !s.system_prompt.is_empty() {
             input = format!("{}\n\n{input}", s.system_prompt)
         }

@@ -332,8 +332,86 @@ pub fn claim(ws: &Workspace, chat: &str, path: &str) -> Result<String> {
     Ok(format!(".prism/chats/{chat}/uploads/{id}/{name}"))
 }
 
+/// How a backend gets the pictures of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pictures {
+    /// The agent opens them itself with its Read tool (Claude).
+    Read,
+    /// The command line carries them (`--image`, `--file`): see [`image_files`].
+    Flag,
+    /// This backend cannot take them: the agent says so.
+    Blind,
+}
+
 /// Expand Prism's own saved reference lines at the final backend boundary.
 pub fn for_backend(ws: &Workspace, prompt: &str, claude: bool) -> String {
+    expand(
+        ws,
+        prompt,
+        if claude {
+            Pictures::Read
+        } else {
+            Pictures::Blind
+        },
+    )
+}
+
+/// [`for_backend`] for a command line backend (Codex, OpenCode, agy, pi): pictures per
+/// `pictures`, and the `prism docs` commands of the document library spelled with the real path of
+/// the `prism` program, which a backend's sandbox may not have on its PATH.
+pub fn for_cli(ws: &Workspace, prompt: &str, pictures: Pictures) -> String {
+    let text = expand(ws, prompt, pictures);
+    match prism_program() {
+        Some(p) => text.replace("`prism docs ", &format!("`{p} docs ")),
+        None => text,
+    }
+}
+
+/// The `prism` program that sits beside the running program (the desktop app and the terminal
+/// app ship it together), as a command word; `None` when there is none.
+pub fn prism_program() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    program_beside(exe.parent()?)
+}
+
+pub fn program_beside(dir: &Path) -> Option<String> {
+    let file = dir.join(if cfg!(windows) { "prism.exe" } else { "prism" });
+    let shown = file.canonicalize().ok().filter(|f| f.is_file())?;
+    let shown = shown.display().to_string();
+    let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_string();
+    Some(if shown.contains(' ') {
+        format!("\"{shown}\"")
+    } else {
+        shown
+    })
+}
+
+/// The pictures a message attaches, as real files in the project, in the order they appear.
+pub fn image_files(ws: &Workspace, prompt: &str) -> Vec<PathBuf> {
+    let template = message(Some(ws), "attached_file", &[("path", "\x01")]);
+    let Some((pre, post)) = template.split_once('\x01') else {
+        return vec![];
+    };
+    let mut out: Vec<PathBuf> = vec![];
+    for line in prompt.split('\n') {
+        let Some(path) = line.strip_prefix(pre).and_then(|l| l.strip_suffix(post)) else {
+            continue;
+        };
+        if !matches!(ext(path).as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
+            || (!stored(path) && !path.starts_with(".prism/uploads/"))
+        {
+            continue;
+        }
+        if let Some(f) = crate::viewer::confined(&ws.root, path).filter(|f| f.is_file()) {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+fn expand(ws: &Workspace, prompt: &str, pictures: Pictures) -> String {
     if !prompt.contains(".prism/") {
         return prompt.into();
     }
@@ -359,7 +437,7 @@ pub fn for_backend(ws: &Workspace, prompt: &str, claude: bool) -> String {
                 return words("attached_missing");
             };
             let size = file.metadata().map_or(0, |m| m.len()).to_string();
-            let how = describe(ws, path, &file, mode, claude, &mut library);
+            let how = describe(ws, path, &file, mode, pictures, &mut library);
             message(
                 Some(ws),
                 "attached_info",
@@ -383,9 +461,10 @@ fn describe(
     path: &str,
     file: &Path,
     mode: Mode,
-    claude: bool,
+    pictures: Pictures,
     library: &mut Option<String>,
 ) -> String {
+    let claude = pictures == Pictures::Read;
     let msg = |key, vars: &[(&str, &str)]| message(Some(ws), key, vars);
     let read = |p: &str| msg("attached_read", &[("file", p)]);
     let kind = ext(path);
@@ -402,10 +481,10 @@ fn describe(
     };
     match kind.as_str() {
         "png" | "jpg" | "jpeg" | "webp" | "gif" => msg(
-            if claude {
-                "attached_image"
-            } else {
-                "attached_blind"
+            match pictures {
+                Pictures::Read => "attached_image",
+                Pictures::Flag => "attached_image_sent",
+                Pictures::Blind => "attached_blind",
             },
             &[],
         ),

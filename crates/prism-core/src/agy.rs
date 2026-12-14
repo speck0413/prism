@@ -179,7 +179,11 @@ impl Backend for AgyCli {
         engine::spawn_turn(ProcessSpec {
             stdin: Some(Self::input(
                 spec,
-                &crate::attachments::for_backend(&spec.ws, &req.prompt, false),
+                &crate::attachments::for_cli(
+                    &spec.ws,
+                    &req.prompt,
+                    crate::attachments::Pictures::Blind,
+                ),
             )),
             ws: spec.ws.clone(),
             backend: self.name.clone(),
