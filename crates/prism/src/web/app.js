@@ -662,6 +662,7 @@ function renderHome() {
     class: 'ui-input app-search', type: 'search', placeholder: 'Search projects', 'aria-label': 'Search projects', value: app.search,
     oninput: (e) => { app.search = e.target.value; renderHome(); $('.app-search').focus(); },
   });
+  const unlisted = (app.unlisted || []).length ? h('p', { class: 'app-empty app-unlisted' }, chatWords.unlisted.replace('{{n}}', String(app.unlisted.length))) : null;
   let body;
   if (!app.loaded) body = h('div', { class: 'app-cards' }, h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
   else if (!all.length) {
@@ -671,7 +672,6 @@ function renderHome() {
       app.root ? h('details', { class: 'app-project-root' }, h('summary', {}, chatWords.where), h('code', {}, app.root)) : null,
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: addProjectSheet }, 'Add a project'));
   } else if (!shown.length) body = h('p', { class: 'app-empty' }, 'No projects match. Change the search or the filter.');
-  const unlisted = (app.unlisted || []).length ? h('p', { class: 'app-empty app-unlisted' }, chatWords.unlisted.replace('{{n}}', String(app.unlisted.length))) : null;
   else {
     body = h('div', { class: 'app-cards' }, shown.map((s) => h('div', { class: 'app-cardwrap' }, card(s),
       h('button', { class: 'ui-btn ui-btn-quiet app-round app-cardmore', type: 'button', 'aria-label': `Project actions ${s.name}`, onclick: () => projectSheet(s) }, icon('more')))));
