@@ -717,8 +717,11 @@ fn code_mode_folds_the_turn_into_a_row_and_undo_puts_the_file_back() {
     );
     // Thinking shows, and folds into the turn's row when it is done.
     send_msg(&mut h, "think");
+    // Wait for the turn's end too: the row is rebuilt when the turn folds.
     wait_until(&mut h, "thought", |h| {
-        has(h, "Thought") && h.query_by_label_contains("thought it over").is_some()
+        has(h, "Thought")
+            && h.query_by_label_contains("thought it over").is_some()
+            && !h.state().chat_busy()
     });
     assert!(h
         .query_by_label_contains("Weighing the two options.")
