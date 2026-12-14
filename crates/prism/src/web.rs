@@ -938,6 +938,8 @@ const PING_AFTER: Duration = Duration::from_secs(15);
 /// ...and its connection is closed when it still said nothing after this long: a phone that went
 /// away without a goodbye (a half-open connection) stops being a viewer of its chat.
 const SILENT_LIMIT: Duration = Duration::from_secs(45);
+/// How long a connection of a removed browser waits for the reply that tells it so.
+const REVOKE_GRACE: Duration = Duration::from_millis(500);
 
 /// Move frames to the rpc server and its lines back to the browser until either side ends, or
 /// the browser stops answering.
@@ -954,6 +956,14 @@ fn pump_with(
     loop {
         if checked.elapsed() >= Duration::from_millis(250) {
             if !allowed(paired) {
+                // The reply that removes this very browser may still be on its way: let it
+                // out before the socket closes, so the browser sees "removed" and not a drop.
+                if let Ok(line) = output.recv_timeout(REVOKE_GRACE) {
+                    let _ = ws.send(Message::text(line));
+                    while let Ok(line) = output.try_recv() {
+                        let _ = ws.send(Message::text(line));
+                    }
+                }
                 return;
             }
             checked = std::time::Instant::now();
@@ -1177,6 +1187,54 @@ mod tests {
             let _ = done_tx.send(t.elapsed());
         });
         done_rx.recv_timeout(wait).ok()
+    }
+
+    #[test]
+    fn a_removed_browser_still_gets_the_removed_reply() {
+        let t = tempfile::tempdir().unwrap();
+        let store = pairing::Store::at(t.path());
+        let code = store.issue().unwrap();
+        let Tried::Paired { id, .. } = store.try_code(&code, "phone").unwrap() else {
+            panic!("pairing failed");
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let (mut ws, _) =
+                tungstenite::client("ws://localhost/ws", TcpStream::connect(addr).unwrap())
+                    .unwrap();
+            let mut got = Vec::new();
+            while let Ok(m) = ws.read() {
+                if let Message::Text(t) = m {
+                    got.push(t.to_string());
+                }
+            }
+            got
+        });
+        let (sock, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(sock).unwrap();
+        ws.get_ref().set_read_timeout(Some(POLL)).unwrap();
+        store.forget(&id).unwrap();
+        let (in_tx, _in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        // The reply comes after the access check has already seen the removal.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            out_tx.send("{\"removed\":true}".into()).unwrap();
+        });
+        let paired = Some((store, id));
+        pump_with(
+            &mut ws,
+            &in_tx,
+            &out_rx,
+            Duration::from_secs(15),
+            Duration::from_secs(45),
+            &paired,
+        );
+        let _ = ws.close(None);
+        let _ = ws.flush();
+        drop(ws);
+        assert_eq!(client.join().unwrap(), vec!["{\"removed\":true}"]);
     }
 
     #[test]
