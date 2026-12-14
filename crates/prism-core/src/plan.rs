@@ -387,6 +387,10 @@ pub struct Plan {
     /// What the card runs of the build cost, red and green.
     #[serde(default)]
     pub build_cost: f64,
+    /// How many times a card was reopened: a FINAL check that began before the latest reopen
+    /// judged the old cards and cannot pass the plan.
+    #[serde(default)]
+    pub reopens: u64,
     /// Not used any more; kept so older plan files still read.
     #[serde(default)]
     pub cost_seen: f64,

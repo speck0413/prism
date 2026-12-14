@@ -312,7 +312,9 @@ fn build_cards(
         if queued {
             roll_in(ws, plan_id, r)?;
         }
+        let mut seen = 0;
         let next = edit(ws, plan_id, |p| {
+            seen = p.reopens;
             p.ensure_tests_card(ws);
             p.ensure_final(ws);
             match pick(p) {
@@ -384,6 +386,11 @@ fn build_cards(
                     Ok(c) => {
                         edit(ws, plan_id, |p| {
                             let k = p.cards.entry(id.clone()).or_default();
+                            if id == FINAL_ID && p.reopens != seen {
+                                // A card was reopened while FINAL ran: it checked the old cards.
+                                k.status = Status::NotStarted;
+                                return;
+                            }
                             k.status = Status::Done;
                             k.commit = c.hash.clone();
                             k.evidence = evidence.clone();
@@ -1353,6 +1360,25 @@ mod tests {
             .unwrap()
             .spec
             .contains("also check colour"));
+    }
+
+    #[test]
+    fn a_card_reopened_while_final_runs_cannot_be_passed_by_that_final_check() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[])]);
+        let mut r = ScriptRunner::default();
+        let (w2, id2) = (ws.clone(), id.clone());
+        let mut reopened = false;
+        r.on_run = Some(Box::new(move |t| {
+            if t.id == FINAL_ID && !reopened {
+                reopened = true;
+                edit(&w2, &id2, |p| assert!(p.reopen("T01", "also check colour"))).unwrap();
+            }
+        }));
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        // The first FINAL checked the old T01: it ran again after the fix.
+        assert_eq!(runs(&r), ["T01", "FINAL", "T01", "FINAL"]);
+        let p = Plan::load(&ws, &id).unwrap();
+        assert_eq!(p.card(FINAL_ID).status, Status::Done);
     }
 
     #[test]

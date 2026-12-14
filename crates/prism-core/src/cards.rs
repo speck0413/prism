@@ -409,6 +409,7 @@ impl Plan {
             return false;
         }
         let wrong = what_is_wrong.trim().to_string();
+        self.reopens += 1;
         if let Some(t) = self.tickets.iter_mut().find(|t| t.id == id) {
             if !t.title.starts_with("Fix: ") {
                 t.title = format!("Fix: {}", t.title);
