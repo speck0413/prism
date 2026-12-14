@@ -47,11 +47,10 @@ fn main() {
         group.extend(id.to_le_bytes());
     }
     resource(&mut res, 14, 1, &group); // RT_GROUP_ICON
-    let name = env::var("CARGO_PKG_NAME").unwrap();
-    let description = if name == "prism-gui" {
-        "prism window"
-    } else {
-        "prism command line"
+                                       // The window's package is prism-egui; its program is prism-gui.
+    let (name, description) = match env::var("CARGO_PKG_NAME").unwrap().as_str() {
+        "prism-egui" => ("prism-gui", "prism window"),
+        _ => ("prism", "prism command line"),
     };
     let version = env::var("CARGO_PKG_VERSION").unwrap();
     // RT_VERSION
@@ -59,7 +58,7 @@ fn main() {
         &mut res,
         16,
         1,
-        &versioninfo::version_info(&name, description, &version),
+        &versioninfo::version_info(name, description, &version),
     );
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("prism.res");
     fs::write(&path, res).unwrap();
