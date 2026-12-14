@@ -191,7 +191,7 @@ attached_pdf_text: {{pages}} pages. {{how}}
 attached_image: Use Read to see the image.
 attached_blind: This model cannot see images. Tell the user and ask for a description.
 attached_missing: This model cannot read this file. Tell the user and ask for a text copy.
-attached_doc: It is document {{doc}} ({{pages}} pages) in this chat's document library.
+attached_doc: It is document {{doc}} ({{pages}}) in this chat's document library.
 attached_unconverted: It could not be converted: {{reason}} {{how}}
 attached_pdf_source: Read the PDF itself with your Read tool, at most 10 pages at a time.
 attached_scanned: This page has no extractable text. It may be scanned.

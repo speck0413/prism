@@ -1969,6 +1969,36 @@ pub fn stats(by: GroupBy, since: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// `prism stats --chat ID --json`: each turn of one chat with its tokens and cost.
+pub fn chat_stats(chat: &str) -> Result<()> {
+    let ws = workspace()?;
+    let turns = stats::chat_turns(&ws, chat)?;
+    let (_, total) = stats::aggregate(&turns, GroupBy::Model);
+    let row = |ts: &str, model: &str, r: &Row| {
+        serde_json::json!({
+            "ts": ts, "model": model, "input_tokens": r.input_tokens,
+            "cache_read_tokens": r.cache_read_tokens,
+            "cache_creation_tokens": r.cache_creation_tokens,
+            "output_tokens": r.output_tokens, "cost_usd": r.cost_usd,
+        })
+    };
+    let list: Vec<_> = turns
+        .iter()
+        .map(|t| {
+            row(
+                &t.ts,
+                &t.model,
+                &stats::aggregate(std::slice::from_ref(t), GroupBy::Model).1,
+            )
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::json!({"chat": chat, "turns": list, "total": row("", "", &total)})
+    );
+    Ok(())
+}
+
 fn print_row(r: &Row) {
     println!(
         "{:<24} {:>6} {:>10} {:>10} {:>11} {:>11} {:>10.4} {:>11}",

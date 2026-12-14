@@ -5399,11 +5399,11 @@ fn pi_searches_an_attachment_without_system_ripgrep() {
     env.init_plain();
     set_toml(
         &env,
-        &toml_text(&env).replacen(
+        &(toml_text(&env).replacen(
             r#"tools = ["Read", "Edit", "Write", "Bash"]"#,
             r#"tools = ["Read", "Grep"]"#,
             1,
-        ) + "\n[attachments]\nmode = \"markdown\"\n",
+        ) + "\n[attachments]\nmode = \"markdown\"\n"),
     );
     pi_model(&env);
     let ws = prism_core::workspace::Workspace::at(env.workspace());
@@ -5511,4 +5511,79 @@ echo '{"type":"agent_settled","aborted":false}'
             .count(),
         2
     );
+}
+
+#[test]
+fn docs_commands_read_a_chats_library_and_one_chats_turns_are_json() {
+    let env = Env::new();
+    env.init_plain();
+    let ws = prism_core::workspace::Workspace::at(env.workspace());
+    let draft = prism_core::attachments::stage(
+        &ws,
+        "limits.csv",
+        "Parameter,Typ,Unit\nQuiescent current,35,µA\nSupply,3.3,V\n".as_bytes(),
+    )
+    .unwrap();
+    let saved = prism_core::attachments::claim(&ws, "chat1", &draft).unwrap();
+    let m = prism_core::modes::with_attachments(Some(&ws), std::slice::from_ref(&saved), "x");
+    assert!(prism_core::attachments::for_backend(&ws, &m, false).contains("document 1"));
+    let lib = ".prism/chats/chat1/library.docs";
+    assert_eq!(
+        env.ok(&["docs", "list", "-l", lib]),
+        "1  limits.csv  1 page  57 bytes\n"
+    );
+    let hit = env.ok(&["docs", "search", "quiescent current", "-l", lib]);
+    assert!(hit.starts_with("p1  doc 1 limits.csv  lines"), "{hit}");
+    let page = env.ok(&["docs", "read", "limits.csv", "--table", "0", "-l", lib]);
+    assert!(page.contains("| Quiescent current | 35 | µA |"), "{page}");
+    let raw = env.ok(&["docs", "raw", "1", "-l", lib]);
+    assert_eq!(
+        std::fs::read(raw.trim()).unwrap(),
+        std::fs::read(env.workspace().join(&saved)).unwrap()
+    );
+    std::fs::remove_dir_all(Path::new(raw.trim()).parent().unwrap()).unwrap();
+    let q = env.ok(&[
+        "docs",
+        "query",
+        "async (lib) => lib.list().map(d => d.name)",
+        "-l",
+        lib,
+    ]);
+    assert_eq!(q, "[\"limits.csv\"]\n");
+    // From the chat's folder, no --library is needed.
+    let mut cmd = prism_cmd();
+    cmd.args(["docs", "list"])
+        .current_dir(env.workspace().join(".prism/chats/chat1"));
+    env.isolate(&mut cmd);
+    let out = cmd.output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("limits.csv"));
+    let missing = env.prism(&["docs", "read", "7", "-l", lib]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no document 7"));
+    // Claude may run them without asking.
+    let tools = env.ok(&["tools"]);
+    assert!(tools.contains("Bash(prism docs search:*)"), "{tools}");
+
+    std::fs::write(
+        env.workspace().join(".prism/chats/chat1/index.json"),
+        r#"{"chat":"chat1","name":"x","current":"t1","threads":[{"session":"s-1"}]}"#,
+    )
+    .unwrap();
+    let line = |sid: &str, cost: f64| {
+        format!(
+            r#"{{"ts":"2026-12-13T00:00:00Z","session_id":"{sid}","model":"haiku","duration_ms":1,"num_turns":1,"input_tokens":10,"output_tokens":5,"cache_read_tokens":100,"cache_creation_tokens":0,"cost_usd":{cost},"tool_counts":{{}},"is_error":false,"permission_denials":[],"transcript":""}}"#
+        )
+    };
+    let runs = env.workspace().join(".prism/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(
+        runs.join("dispatches.jsonl"),
+        format!("{}\n{}\n", line("s-1", 0.01), line("other", 9.0)),
+    )
+    .unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&env.ok(&["stats", "--chat", "chat1", "--json"])).unwrap();
+    assert_eq!(json["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(json["turns"][0]["cache_read_tokens"], 100);
+    assert_eq!(json["total"]["cost_usd"], 0.01);
 }

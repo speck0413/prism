@@ -284,8 +284,8 @@ fn older_chats_add_their_uploads_to_the_library_when_needed() {
     std::fs::write(&file, "Signal,Current\nADC_EN,120µA\n").unwrap();
     let m = modes::with_attachments(Some(&ws), &[path.into()], "summarise");
     assert!(!chat_library(&ws).exists());
-    assert!(for_backend(&ws, &m, false).contains("document 1 (1 pages)"));
-    assert!(for_backend(&ws, &m, false).contains("document 1 (1 pages)"));
+    assert!(for_backend(&ws, &m, false).contains("document 1 (1 page)"));
+    assert!(for_backend(&ws, &m, false).contains("document 1 (1 page)"));
     assert_eq!(
         library::list(&chat_library(&ws)).unwrap().lines().count(),
         1

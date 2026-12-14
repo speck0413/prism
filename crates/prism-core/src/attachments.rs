@@ -375,7 +375,7 @@ fn describe(
                     "attached_doc",
                     &[
                         ("doc", &doc.id.to_string()),
-                        ("pages", &doc.pages.to_string()),
+                        ("pages", &crate::text::plural(doc.pages, "page", "pages")),
                     ],
                 );
                 library.get_or_insert(lib);

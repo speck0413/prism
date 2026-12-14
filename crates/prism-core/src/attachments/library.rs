@@ -409,8 +409,11 @@ pub fn list(path: &Path) -> Result<String> {
     let mut out = String::new();
     for d in lib.list().map_err(lib_error)? {
         out.push_str(&format!(
-            "{}  {}  {} pages  {} bytes\n",
-            d.id, d.name, d.pages, d.size
+            "{}  {}  {}  {} bytes\n",
+            d.id,
+            d.name,
+            crate::text::plural(d.pages, "page", "pages"),
+            d.size
         ));
     }
     Ok(cap(out, OUTPUT_CAP))

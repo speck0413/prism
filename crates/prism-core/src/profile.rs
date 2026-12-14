@@ -11,10 +11,16 @@ use crate::config::Config;
 use crate::workspace::Workspace;
 
 /// What every call may run: looking things up, never changing anything.
-pub const COMMON: [&str; 3] = [
+pub const COMMON: [&str; 8] = [
     "Bash(prism ctx load:*)",
     "Bash(prism ctx list:*)",
     "Bash(prism * --help)",
+    // Attached documents (the chat's library): reading only.
+    "Bash(prism docs search:*)",
+    "Bash(prism docs read:*)",
+    "Bash(prism docs list:*)",
+    "Bash(prism docs raw:*)",
+    "Bash(prism docs query:*)",
 ];
 
 /// The same, for a bare `prism --help`.

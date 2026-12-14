@@ -289,6 +289,9 @@ enum Command {
     /// Lazy context: list the items an agent can load, or load one
     #[command(subcommand)]
     Ctx(CtxCommand),
+    /// Read a chat's attached documents: search, read a page or table, list, or get the original
+    #[command(subcommand)]
+    Docs(DocsCommand),
     /// Manage MCP servers in .prism/mcp.json
     #[command(subcommand)]
     Mcp(McpCommand),
@@ -400,6 +403,11 @@ enum Command {
         /// Only runs on or after this date (YYYY-MM-DD)
         #[arg(long)]
         since: Option<String>,
+        /// One chat's turns (tokens and cost of each), as JSON
+        #[arg(long, requires = "json")]
+        chat: Option<String>,
+        #[arg(long, requires = "chat")]
+        json: bool,
     },
 }
 
@@ -578,6 +586,68 @@ enum CtxCommand {
     Load { name: String },
 }
 
+#[derive(clap::Args)]
+struct LibraryArg {
+    /// The library file (a chat's .prism/chats/<chat>/library.docs); default: the one of the
+    /// chat folder this runs in
+    #[arg(short = 'l', long = "library")]
+    library: Option<std::path::PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum DocsCommand {
+    /// Find passages; each hit starts with its page
+    Search {
+        query: String,
+        #[command(flatten)]
+        lib: LibraryArg,
+        /// Only this document (its number or name)
+        #[arg(long)]
+        doc: Option<String>,
+        /// Only these pages, A-B
+        #[arg(long)]
+        pages: Option<String>,
+        /// text, table or figure
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+    },
+    /// Read part of a document: --page N, --lines A-B, --table T or --figure F
+    Read {
+        doc: String,
+        #[command(flatten)]
+        lib: LibraryArg,
+        #[arg(long, group = "part")]
+        page: Option<usize>,
+        #[arg(long, group = "part")]
+        lines: Option<String>,
+        #[arg(long, group = "part")]
+        table: Option<String>,
+        #[arg(long, group = "part")]
+        figure: Option<String>,
+        #[arg(long, default_value_t = prism_core::attachments::library::OUTPUT_CAP)]
+        max_bytes: usize,
+    },
+    /// The documents: number, name, pages, size
+    List {
+        #[command(flatten)]
+        lib: LibraryArg,
+    },
+    /// Save the original file to a new read-only path and print the path
+    Raw {
+        doc: String,
+        #[command(flatten)]
+        lib: LibraryArg,
+    },
+    /// Run one async JavaScript function of `lib` and print its JSON result (Code Mode)
+    Query {
+        program: String,
+        #[command(flatten)]
+        lib: LibraryArg,
+    },
+}
+
 #[derive(Subcommand)]
 enum ExtCommand {
     /// Write a commented starter extension that uses every hook
@@ -666,6 +736,7 @@ fn main() -> Result<()> {
     prism_core::sandbox::launch::run_if_asked();
     prism_core::pi::search::run_if_asked();
     prism_core::compat::adopt_legacy_env();
+    prism_core::attachments::library::init_ocr();
     match Cli::parse().command {
         None => tui::run_or_help(|| Ok(Cli::command().print_help()?)),
         Some(Command::Init { verbose }) => commands::init(verbose),
@@ -889,6 +960,7 @@ fn main() -> Result<()> {
             CtxCommand::List => commands::ctx_list(),
             CtxCommand::Load { name } => commands::ctx_load(&name),
         },
+        Some(Command::Docs(c)) => docs(c),
         Some(Command::Ext(c)) => match c {
             ExtCommand::New { name } => commands::ext_new(&name),
             ExtCommand::Trust => commands::ext_trust(),
@@ -934,8 +1006,70 @@ fn main() -> Result<()> {
             out,
         }) => flowcmds::design(&what, dir, force, &paths, out),
         Some(Command::Retro { since }) => commands::retro(since.as_deref()),
-        Some(Command::Stats { by, since }) => commands::stats(by.into(), since.as_deref()),
+        Some(Command::Stats {
+            by,
+            since,
+            chat,
+            json: _,
+        }) => match chat {
+            Some(chat) => commands::chat_stats(&chat),
+            None => commands::stats(by.into(), since.as_deref()),
+        },
     }
+}
+
+fn docs(c: DocsCommand) -> Result<()> {
+    use prism_core::attachments::{library, query};
+    let at = |l: &LibraryArg| library::locate(l.library.as_deref());
+    let out = match c {
+        DocsCommand::Search {
+            query,
+            lib,
+            doc,
+            pages,
+            kind,
+            limit,
+        } => library::search(
+            &at(&lib)?,
+            &query,
+            &library::Find {
+                doc: doc.as_deref(),
+                pages: pages.as_deref(),
+                kind: kind.as_deref(),
+                limit,
+            },
+        )?,
+        DocsCommand::Read {
+            doc,
+            lib,
+            page,
+            lines,
+            table,
+            figure,
+            max_bytes,
+        } => {
+            let part = if let Some(p) = page {
+                library::Part::Page(p)
+            } else if let Some(l) = &lines {
+                let (a, b) = l.split_once('-').unwrap_or((l, l));
+                library::Part::Lines(a.trim().parse()?, b.trim().parse()?)
+            } else if let Some(t) = &table {
+                library::Part::Table(t)
+            } else if let Some(f) = &figure {
+                library::Part::Figure(f)
+            } else {
+                library::Part::Page(1)
+            };
+            library::read(&at(&lib)?, &doc, part, max_bytes)?
+        }
+        DocsCommand::List { lib } => library::list(&at(&lib)?)?,
+        DocsCommand::Raw { doc, lib } => {
+            format!("{}\n", library::raw(&at(&lib)?, &doc)?.display())
+        }
+        DocsCommand::Query { program, lib } => format!("{}\n", query::run(&at(&lib)?, &program)?),
+    };
+    print!("{out}");
+    Ok(())
 }
 
 impl From<By> for prism_core::stats::GroupBy {

@@ -60,6 +60,25 @@ pub fn load(ws: &Workspace, since: Option<&str>) -> Result<Vec<DispatchRecord>> 
         .collect())
 }
 
+/// The records of one saved chat: the calls of the backend sessions its threads ran.
+pub fn chat_turns(ws: &Workspace, chat: &str) -> Result<Vec<DispatchRecord>> {
+    let index = crate::topics::chats_dir(ws).join(chat).join("index.json");
+    let text = std::fs::read_to_string(&index)
+        .with_context(|| format!("no chat {chat} in this project"))?;
+    let index: serde_json::Value = serde_json::from_str(&text)?;
+    let sessions: Vec<&str> = index["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["session"].as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(load(ws, None)?
+        .into_iter()
+        .filter(|r| sessions.contains(&r.session_id.as_str()))
+        .collect())
+}
+
 /// Group records and return the rows sorted by key, plus a totals row keyed `total`.
 pub fn aggregate(records: &[DispatchRecord], by: GroupBy) -> (Vec<Row>, Row) {
     let mut groups: BTreeMap<String, Row> = BTreeMap::new();

@@ -51,6 +51,7 @@ fn main() -> eframe::Result {
     prism_core::sandbox::launch::run_if_asked();
     prism_core::pi::search::run_if_asked();
     prism_core::compat::adopt_legacy_env();
+    prism_core::attachments::library::init_ocr();
     // Both renderers are built in and eframe's own default would pick wgpu: name glow first.
     let first = run(eframe::Renderer::Glow);
     // No OpenGL 2 (a VM, a remote desktop): try the other renderer.
