@@ -1877,6 +1877,40 @@ impl Topics {
         out
     }
 
+    /// The topics of this project a message may point to with `@`, newest chat first (what the
+    /// web app lists): those with something said in them, matched by `query` against the topic's
+    /// and its chat's name. `here` is the open chat, shown as "This chat".
+    pub fn pickable(ws: &Workspace, here: &str, query: &str) -> Vec<TopicChoice> {
+        let q = query.to_lowercase();
+        let mut out = Vec::new();
+        for i in Index::all(ws) {
+            let chat = if i.chat == here {
+                "This chat".to_string()
+            } else {
+                i.name()
+            };
+            for t in i.threads.iter().filter(|t| !t.messages.is_empty()) {
+                let label = if t.label.is_empty() {
+                    i.name()
+                } else {
+                    t.label.clone()
+                };
+                if q.is_empty()
+                    || label.to_lowercase().contains(&q)
+                    || chat.to_lowercase().contains(&q)
+                {
+                    out.push(TopicChoice {
+                        reference: format!("{}/{}", i.chat, t.id),
+                        label,
+                        chat: chat.clone(),
+                    });
+                }
+            }
+        }
+        out.truncate(30);
+        out
+    }
+
     /// An `@` reference to the topic `<chat>/<thread>`: one line that names the topic and the file
     /// it can be read from (never its text), and whether the session must restart because the
     /// file of another chat was opened to the agent just now. `None` for an unknown topic.
@@ -2651,6 +2685,23 @@ pub fn is_edit_command(line: &str) -> bool {
 }
 
 /// The message has an `@word` in it.
+/// A topic the `@` picker offers: `reference` is `<chat>/<thread>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicChoice {
+    pub reference: String,
+    pub label: String,
+    pub chat: String,
+}
+
+/// The `@` word being typed at the end of `text` (after nothing or a space): where it starts
+/// and what follows the `@`.
+pub fn at_query(text: &str) -> Option<(usize, &str)> {
+    let at = text.rfind('@')?;
+    let word = &text[at + 1..];
+    let before_ok = at == 0 || text[..at].ends_with(char::is_whitespace);
+    (before_ok && !word.contains(char::is_whitespace)).then_some((at, word))
+}
+
 fn has_at_ref(text: &str) -> bool {
     text.split_whitespace()
         .any(|w| w.starts_with('@') && w.len() > 1)
@@ -3208,5 +3259,43 @@ mod tests {
         assert!(!again, "already open");
         assert!(t.reference("old/nope").is_none());
         assert!(t.reference("nochat/t1").is_none());
+    }
+
+    #[test]
+    fn the_at_picker_lists_topics_with_words_and_filters_by_what_is_typed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let mk = |chat: &str, id: &str, label: &str, msgs: &[&str]| Index {
+            chat: chat.into(),
+            threads: vec![Thread {
+                id: id.into(),
+                label: label.into(),
+                messages: msgs.iter().map(|m| m.to_string()).collect(),
+                ..Thread::default()
+            }],
+            ..Index::default()
+        };
+        mk("a", "t1", "tax forms", &["help"]).save(&ws).unwrap();
+        mk("b", "t1", "garden plan", &["hi"]).save(&ws).unwrap();
+        mk("c", "t1", "empty one", &[]).save(&ws).unwrap();
+        let all = Topics::pickable(&ws, "a", "");
+        let refs: Vec<_> = all.iter().map(|c| c.reference.as_str()).collect();
+        assert!(refs.contains(&"a/t1") && refs.contains(&"b/t1"), "{refs:?}");
+        assert!(!refs.contains(&"c/t1"), "a topic nobody wrote in is not offered");
+        let here = all.iter().find(|c| c.reference == "a/t1").unwrap();
+        assert_eq!((here.label.as_str(), here.chat.as_str()), ("tax forms", "This chat"));
+        let some = Topics::pickable(&ws, "a", "GARD");
+        assert_eq!(some.len(), 1);
+        assert_eq!(some[0].reference, "b/t1");
+    }
+
+    #[test]
+    fn at_query_is_the_at_word_at_the_end() {
+        assert_eq!(at_query("see @ta"), Some((4, "ta")));
+        assert_eq!(at_query("@"), Some((0, "")));
+        assert_eq!(at_query("mail me@x"), None);
+        assert_eq!(at_query("@done and more"), None);
+        assert_eq!(at_query("plain"), None);
     }
 }
