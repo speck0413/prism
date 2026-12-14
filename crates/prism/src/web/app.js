@@ -1186,9 +1186,10 @@ const EFFORT = { '': 'Default', off: 'Off', minimal: 'Minimal', low: 'Low', medi
 // A model's own words for a level: a model whose thinking is only on or off reads On for its level.
 const effortWord = (m, e) => (m && m.on_off && e && e !== 'off' ? 'On' : EFFORT[e] || e);
 // A model in a list: its name, and for a model of your own the model id it runs beside it.
-const pickWords = (x) => {
-  if (x.value.startsWith(x.harness + ':')) return routed(x.name, x.harness);
-  return routed(x.own && x.id && x.id !== x.label ? `${x.label} · ${x.id}` : x.name || x.label, x.harness);
+// `alone`: a list of one harness's models (its harness is chosen above it), so no " · Claude".
+const pickWords = (x, alone) => {
+  const name = x.value.startsWith(x.harness + ':') ? x.name : x.own && x.id && x.id !== x.label ? `${x.label} · ${x.id}` : x.name || x.label;
+  return alone ? name : routed(name, x.harness);
 };
 function choiceOf(value) {
   const c = models.choices;
@@ -1286,7 +1287,7 @@ async function modelSheet() {
     }, h('span', { class: 'app-check-mark', 'aria-hidden': 'true' }, on ? '✓' : ''),
     h('span', { class: 'app-choice-main' }, h('span', {}, label), caption ? h('span', { class: 'app-choice-cap' }, caption) : null));
     const one = (x) => item(x.value === (m ? m.value : 'auto'),
-      x.value === 'auto' ? 'Auto' : pickWords(x),
+      x.value === 'auto' ? 'Auto' : pickWords(x, !!c.harnesses),
       x.value.startsWith('pi:') ? x.value.slice(3).split('/')[0] : null,
       () => {
         const fit = nearestEffort(p.effort, x.efforts, x.on_off);

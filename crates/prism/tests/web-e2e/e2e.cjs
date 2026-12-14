@@ -340,9 +340,13 @@ let page;
     await shot(page, 'model-sheet');
     const harness = msheet.getByLabel('Harness', { exact: true });
     await harness.selectOption('pi');
-    await msheet.getByText('swift · pi', { exact: true }).waitFor();
+    await msheet.getByText('swift', { exact: true }).waitFor();
     check(!/hidden|Sonnet/.test(await msheet.innerText()), 'only allowed models from pi');
     await msheet.getByLabel('Harness', { exact: true }).selectOption('claude');
+    // The harness is chosen above the list, so its rows do not repeat it (" · Claude").
+    await msheet.getByRole('menuitemradio', { name: /Haiku 5\.5/ }).waitFor();
+    const rows = (await msheet.getByRole('menu', { name: 'Model' }).getByRole('menuitemradio').allInnerTexts()).map((t) => t.replace('✓', '').trim());
+    check(rows.length > 0 && rows.every((t) => !/ · (Claude|pi)$/.test(t)), `the model rows do not repeat the harness (${rows})`);
     // Every Claude family offers every level Claude Code takes (`settings::Levels`), Haiku too.
     await msheet.getByRole('menuitemradio', { name: /Haiku 5\.5/ }).click();
     const effortsOf = async () => (await msheet.getByRole('menu', { name: 'Effort' }).getByRole('menuitemradio').allInnerTexts())
