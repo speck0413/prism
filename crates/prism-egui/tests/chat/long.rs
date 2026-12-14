@@ -670,6 +670,13 @@ fn project_and_chat_rows_show_running_and_needs_you() {
     h.state_mut().chat.working();
     h.step();
     assert_eq!(state(&h), ("Running".to_string(), "Running"));
+    h.state_mut().chat.held_limit = Some("3 pm".into());
+    h.step();
+    assert_eq!(
+        state(&h),
+        ("Held by a usage limit".to_string(), "Held by a usage limit")
+    );
+    h.state_mut().chat.held_limit = None;
     // A run's guard stopped it: needs you, red, first.
     h.state_mut().chat.acts.asks.push(actions::Ask {
         id: "guard-1".into(),
