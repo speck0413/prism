@@ -47,6 +47,8 @@ pub struct Config {
     pub plan: PlanConfig,
     pub review: ReviewConfig,
     pub packs: PacksConfig,
+    /// `[attachments]`: a benchmark switch, kept out of the settings screens and the template.
+    pub attachments: AttachmentsConfig,
     /// `[fallback]`: where a chat or run goes when its harness is unavailable (user file only).
     pub fallback: crate::fallback::FallbackConfig,
 }
@@ -506,6 +508,13 @@ impl Default for ReviewConfig {
             model: String::new(),
         }
     }
+}
+
+/// `[attachments]`: how attached files reach the agent (docs/DESIGN.md, "Attachment arms").
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AttachmentsConfig {
+    pub mode: crate::attachments::Mode,
 }
 
 /// `[packs]`: optional bundles of prompts, off by default.
@@ -992,6 +1001,7 @@ impl Default for Config {
             plan: PlanConfig::default(),
             review: ReviewConfig::default(),
             packs: PacksConfig::default(),
+            attachments: AttachmentsConfig::default(),
             fallback: Default::default(),
         }
     }

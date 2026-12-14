@@ -1,0 +1,525 @@
+//! A chat's document library (`.prism/chats/<chat>/library.docs`, docmill's single-file format):
+//! the originals and their converted Markdown, index and search terms. A draft converts into a
+//! library of its own while the person types; the first library a chat gets is that file, later
+//! attachments are added to it. Agents read it with `prism docs`.
+use super::{message, words, Mode, MAX, MAX_PAGES};
+use crate::workspace::Workspace;
+use anyhow::{anyhow, Context, Result};
+use docmill_library::{AddOptions, DocumentInfo, Kind, Library, Read, SearchOptions};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, LazyLock, Mutex,
+    },
+};
+
+pub const FILE: &str = "library.docs";
+/// Environment variable naming a folder of conversions made elsewhere (the benchmark's Docling
+/// output): `<dir>/<original name>.md` is used instead of converting.
+pub const PRECONVERTED_ENV: &str = "PRISM_ATTACH_PRECONVERTED";
+/// docmill reads the OCR models from `$DOCMILL_MODELS/ppocr/`.
+const MODELS_ENV: &str = "DOCMILL_MODELS";
+const OCR_FILES: [&str; 2] = ["PP-OCRv6_det_small.onnx", "PP-OCRv6_rec_small.onnx"];
+
+/// The formats docmill converts.
+pub fn supported(kind: &str) -> bool {
+    matches!(
+        kind,
+        "pdf" | "docx" | "pptx" | "xlsx" | "csv" | "tsv" | "html" | "htm" | "md" | "markdown"
+    )
+}
+
+/// Point docmill at the OCR models shipped beside the executable (`ppocr/`, or
+/// `../share/prism/ppocr/` for a system package) unless `$DOCMILL_MODELS` is set. Call it first
+/// thing in `main`, before any thread starts.
+pub fn init_ocr() {
+    if std::env::var_os(MODELS_ENV).is_some() {
+        return;
+    }
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    else {
+        return;
+    };
+    for root in [dir.clone(), dir.join("../share/prism")] {
+        if has_models(&root) {
+            std::env::set_var(MODELS_ENV, root);
+            return;
+        }
+    }
+}
+
+fn has_models(root: &Path) -> bool {
+    OCR_FILES
+        .iter()
+        .all(|f| root.join("ppocr").join(f).is_file())
+}
+
+fn ocr_available() -> bool {
+    std::env::var_os(MODELS_ENV).is_some_and(|d| has_models(Path::new(&d)))
+}
+
+/// The plain-words reason a conversion failed.
+pub fn reason(e: &docmill_library::Error) -> String {
+    use docmill::{Error as D, Limit};
+    use docmill_library::Error as L;
+    match e {
+        L::Cancelled | L::Conversion(D::Cancelled) => words("attach_cancelled"),
+        L::Conversion(D::UnsupportedFormat(_)) => words("attach_type"),
+        L::Conversion(D::EncryptedPdf) => words("attach_password"),
+        L::Conversion(D::TooLarge {
+            limit: Limit::Bytes,
+            ..
+        }) => words("attach_large"),
+        L::Conversion(D::TooLarge {
+            limit: Limit::Pages,
+            maximum,
+            ..
+        }) => message(None, "attach_pages", &[("max", &maximum.to_string())]),
+        L::Conversion(D::TooLarge { .. }) => words("attach_complex"),
+        L::Conversion(D::Parse(_) | D::UndecodablePage { .. }) => words("attach_invalid"),
+        _ => words("attach_unconverted"),
+    }
+}
+
+fn options(cancel: Option<Arc<AtomicBool>>, progress: Option<docmill::Progress>) -> AddOptions {
+    AddOptions {
+        max_bytes: Some(MAX),
+        max_pages: Some(MAX_PAGES),
+        cancel,
+        progress,
+        ..Default::default()
+    }
+}
+
+/// What goes into the library for an original: its bytes under its name, or the benchmark's
+/// conversion of it (`<name>.md`) when `$PRISM_ATTACH_PRECONVERTED` has one.
+fn source(file: &Path) -> Result<(Vec<u8>, String)> {
+    let name = file
+        .file_name()
+        .context("missing file name")?
+        .to_string_lossy()
+        .into_owned();
+    if let Some(dir) = std::env::var_os(PRECONVERTED_ENV) {
+        let md = format!("{name}.md");
+        if let Ok(bytes) = fs::read(Path::new(&dir).join(&md)) {
+            return Ok((bytes, md));
+        }
+    }
+    Ok((fs::read(file)?, name))
+}
+
+fn find(lib: &Path, name: &str, sha: &str) -> Option<DocumentInfo> {
+    if !lib.is_file() {
+        return None;
+    }
+    Library::open(lib)
+        .and_then(|l| l.list())
+        .ok()?
+        .into_iter()
+        .find(|d| d.name == name && d.sha256 == sha)
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    crate::trust::sha256(bytes)
+}
+
+fn open_or_create(path: &Path) -> docmill_library::Result<Library> {
+    match Library::create(path) {
+        Err(docmill_library::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Library::open(path)
+        }
+        other => other,
+    }
+}
+
+/// The library of the chat an upload path (`.prism/chats/<chat>/uploads/<n>/<name>`) belongs to.
+pub fn of_upload(ws: &Workspace, rel: &str) -> Option<PathBuf> {
+    let parts: Vec<_> = rel.split('/').collect();
+    match parts.as_slice() {
+        [".prism", "chats", chat, "uploads", _, _] => {
+            Some(crate::topics::chats_dir(ws).join(chat).join(FILE))
+        }
+        _ => None,
+    }
+}
+
+/// The library document of a saved upload, adding it the first time it is needed: the draft's
+/// own library becomes the chat's when the chat has none, otherwise the file is converted into
+/// the chat's library (older chats, and a draft whose conversion was cut off).
+pub fn ensure(ws: &Workspace, rel: &str) -> Result<DocumentInfo> {
+    let lib = of_upload(ws, rel).context("not a saved upload")?;
+    let file = crate::viewer::confined(&ws.root, rel).context("missing upload")?;
+    let (bytes, name) = source(&file)?;
+    let sha = sha256(&bytes);
+    if let Some(d) = find(&lib, &name, &sha) {
+        return Ok(d);
+    }
+    let own = file.with_file_name(FILE);
+    if let Some(d) = find(&own, &name, &sha) {
+        if !lib.exists() && fs::rename(&own, &lib).is_ok() {
+            return Ok(d);
+        }
+    }
+    let doc = open_or_create(&lib)
+        .and_then(|l| l.add_bytes(&bytes, &name, &options(None, None)))
+        .map_err(|e| anyhow!(reason(&e)))?;
+    let _ = fs::remove_file(own);
+    Ok(doc)
+}
+
+/// The Markdown copy beside an original for the `markdown` and `lopdf` arms; returns the pages.
+pub(super) fn markdown(
+    file: &Path,
+    mode: Mode,
+    cancel: Option<Arc<AtomicBool>>,
+    progress: Option<docmill::Progress>,
+) -> Result<usize> {
+    let dir = file.parent().context("no folder")?;
+    let name = file
+        .file_name()
+        .context("missing file name")?
+        .to_string_lossy()
+        .into_owned();
+    let copy = dir.join(format!("{name}.md"));
+    let count = dir.join(".pages");
+    if copy.is_file() {
+        if let Some(n) = fs::read_to_string(&count)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            return Ok(n);
+        }
+    }
+    let (bytes, source_name) = source(file)?;
+    if source_name != name {
+        fs::write(&copy, &bytes)?;
+        fs::write(&count, "0")?;
+        return Ok(0);
+    }
+    if mode == Mode::Lopdf && super::ext(&name) == "pdf" {
+        return super::convert::write(dir, &name, &bytes)
+            .map_err(|_| anyhow!(words("attach_invalid")));
+    }
+    let opts = docmill::Options {
+        page_markers: true,
+        compact_tables: true,
+        max_pages: Some(MAX_PAGES),
+        max_bytes: Some(MAX),
+        cancel,
+        progress,
+        ..Default::default()
+    };
+    let doc = docmill::convert_bytes(&bytes, Path::new(&name), &opts)
+        .map_err(|e| anyhow!(reason(&e.into())))?;
+    let (md, index) = doc.markdown_with_index();
+    fs::write(&copy, md)?;
+    fs::write(&count, index.counts.pages.to_string())?;
+    Ok(index.counts.pages)
+}
+
+/// A conversion's state, as the attachment chip shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Status {
+    Converting {
+        done: usize,
+        total: usize,
+    },
+    /// Converted; `note` says what could not be read (empty: nothing).
+    Ready {
+        note: String,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+struct Job {
+    cancel: Arc<AtomicBool>,
+    status: Mutex<Status>,
+    changed: Condvar,
+}
+
+static JOBS: LazyLock<Mutex<HashMap<PathBuf, Arc<Job>>>> = LazyLock::new(Default::default);
+
+fn job(dir: &Path) -> Option<Arc<Job>> {
+    JOBS.lock().ok()?.get(dir).cloned()
+}
+
+/// Convert a draft's file on a worker thread; `stage` has already returned.
+pub(super) fn start(file: PathBuf, mode: Mode) {
+    let Some(dir) = file.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    let job = Arc::new(Job {
+        cancel: Arc::new(AtomicBool::new(false)),
+        status: Mutex::new(Status::Converting { done: 0, total: 0 }),
+        changed: Condvar::new(),
+    });
+    if let Ok(mut jobs) = JOBS.lock() {
+        jobs.insert(dir.clone(), job.clone());
+    }
+    std::thread::spawn(move || {
+        let progress: docmill::Progress = {
+            let job = job.clone();
+            Arc::new(move |done, total| {
+                if let Ok(mut s) = job.status.lock() {
+                    *s = Status::Converting { done, total };
+                }
+                job.changed.notify_all();
+            })
+        };
+        let cancel = Some(job.cancel.clone());
+        let result = match mode {
+            Mode::Library | Mode::LibraryCode => convert_draft(&file, &dir, cancel, progress),
+            _ => markdown(&file, mode, cancel, Some(progress)).map(|_| String::new()),
+        };
+        if let Ok(mut s) = job.status.lock() {
+            *s = match result {
+                Ok(note) => Status::Ready { note },
+                Err(e) => Status::Failed {
+                    reason: e.to_string(),
+                },
+            };
+        }
+        job.changed.notify_all();
+    });
+}
+
+fn convert_draft(
+    file: &Path,
+    dir: &Path,
+    cancel: Option<Arc<AtomicBool>>,
+    progress: docmill::Progress,
+) -> Result<String> {
+    let (bytes, name) = source(file)?;
+    let path = dir.join(FILE);
+    let lib = open_or_create(&path).map_err(|e| anyhow!(reason(&e)))?;
+    let doc = lib
+        .add_bytes(&bytes, &name, &options(cancel, Some(progress)))
+        .map_err(|e| anyhow!(reason(&e)))?;
+    // Without the models docmill leaves a marker item on each page it found no text on.
+    let unread = !ocr_available()
+        && lib
+            .markdown(doc.id)
+            .is_ok_and(|md| md.contains("has no text layer]"));
+    Ok(if unread {
+        words("attach_ocr_missing")
+    } else {
+        String::new()
+    })
+}
+
+/// The state of the draft folder's conversion in this process, if one was started here.
+pub(super) fn status(dir: &Path) -> Option<Status> {
+    job(dir).and_then(|j| j.status.lock().ok().map(|s| s.clone()))
+}
+
+/// Stop the draft folder's conversion, if one runs.
+pub(super) fn cancel(dir: &Path) {
+    if let Some(j) = job(dir) {
+        j.cancel.store(true, Ordering::Release);
+    }
+}
+
+/// Wait for the draft folder's conversion to end, then forget it.
+pub(super) fn finish(dir: &Path) {
+    let Some(j) = job(dir) else { return };
+    if let Ok(mut s) = j.status.lock() {
+        while matches!(*s, Status::Converting { .. }) {
+            s = match j.changed.wait(s) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+        }
+    }
+    if let Ok(mut jobs) = JOBS.lock() {
+        jobs.remove(dir);
+    }
+}
+
+// ---- `prism docs`: what an agent (or a person) reads from a library ----
+
+/// Output of one `prism docs` command is at most this long.
+pub const OUTPUT_CAP: usize = 4096;
+
+fn fail(key: &str, vars: &[(&str, &str)]) -> anyhow::Error {
+    anyhow!(message(None, key, vars))
+}
+
+pub(super) fn lib_error(e: docmill_library::Error) -> anyhow::Error {
+    match e {
+        docmill_library::Error::NotFound(id) => fail("docs_no_doc", &[("doc", &id.to_string())]),
+        docmill_library::Error::Range => fail("docs_range", &[]),
+        e => anyhow!(e),
+    }
+}
+
+/// The library for `prism docs`: `--library`, else the `library.docs` of the chat folder the
+/// command runs in.
+pub fn locate(given: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = given {
+        anyhow::ensure!(p.is_file(), fail("docs_no_library", &[]));
+        return Ok(p.to_path_buf());
+    }
+    let cwd = std::env::current_dir()?;
+    cwd.ancestors()
+        .take_while(|d| d.file_name().is_some_and(|n| n != ".prism"))
+        .map(|d| d.join(FILE))
+        .find(|p| p.is_file())
+        .ok_or_else(|| fail("docs_no_library", &[]))
+}
+
+pub(super) fn open(path: &Path) -> Result<Library> {
+    Library::open(path).map_err(lib_error)
+}
+
+/// A document by its number or its name.
+pub(super) fn resolve(lib: &Library, doc: &str) -> Result<DocumentInfo> {
+    if let Ok(id) = doc.parse::<u32>() {
+        return lib.info(id).map_err(lib_error);
+    }
+    lib.list()
+        .map_err(lib_error)?
+        .into_iter()
+        .rev()
+        .find(|d| d.name == doc)
+        .ok_or_else(|| fail("docs_no_doc", &[("doc", doc)]))
+}
+
+fn cap(mut s: String, limit: usize) -> String {
+    if s.len() > limit {
+        let mut end = limit;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push('\n');
+        s.push_str(&message(None, "docs_cut", &[]));
+    }
+    s
+}
+
+pub fn list(path: &Path) -> Result<String> {
+    let lib = open(path)?;
+    let mut out = String::new();
+    for d in lib.list().map_err(lib_error)? {
+        out.push_str(&format!(
+            "{}  {}  {} pages  {} bytes\n",
+            d.id, d.name, d.pages, d.size
+        ));
+    }
+    Ok(cap(out, OUTPUT_CAP))
+}
+
+/// Search options from the command line's words.
+pub struct Find<'a> {
+    pub doc: Option<&'a str>,
+    pub pages: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    pub limit: usize,
+}
+
+pub(super) fn search_options(lib: &Library, f: &Find) -> Result<SearchOptions> {
+    let doc = f.doc.map(|d| resolve(lib, d)).transpose()?.map(|d| d.id);
+    let pages = match f.pages {
+        None => None,
+        Some(p) => {
+            let (a, b) = p.split_once('-').unwrap_or((p, p));
+            let (a, b) = (a.trim().parse(), b.trim().parse());
+            match (a, b) {
+                (Ok(a), Ok(b)) if a >= 1 && a <= b => Some(a..=b),
+                _ => return Err(fail("docs_range", &[])),
+            }
+        }
+    };
+    let kind = match f.kind {
+        None => None,
+        Some("text") => Some(Kind::Text),
+        Some("table") => Some(Kind::Table),
+        Some("figure") => Some(Kind::Figure),
+        Some(_) => return Err(fail("docs_kind", &[])),
+    };
+    Ok(SearchOptions {
+        doc,
+        pages,
+        kind,
+        limit: f.limit.clamp(1, 50),
+    })
+}
+
+pub fn search(path: &Path, query: &str, f: &Find) -> Result<String> {
+    let lib = open(path)?;
+    let hits = lib
+        .search(query, &search_options(&lib, f)?)
+        .map_err(lib_error)?;
+    if hits.is_empty() {
+        return Ok(message(None, "docs_no_hits", &[]));
+    }
+    let mut out = String::new();
+    for h in hits {
+        let item = h.item_id.map(|i| format!("  {i}")).unwrap_or_default();
+        let heading = if h.heading_path.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", h.heading_path.join(" > "))
+        };
+        let snippet: String = h.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+        out.push_str(&format!(
+            "p{}  doc {} {}  lines {}-{}{item}{heading}\n  {snippet}\n",
+            h.page, h.doc_id, h.name, h.first_line, h.last_line
+        ));
+    }
+    Ok(cap(out, OUTPUT_CAP))
+}
+
+/// What `read` selects.
+pub enum Part<'a> {
+    Page(usize),
+    Lines(usize, usize),
+    Table(&'a str),
+    Figure(&'a str),
+}
+
+pub fn read(path: &Path, doc: &str, part: Part, max_bytes: usize) -> Result<String> {
+    let lib = open(path)?;
+    let d = resolve(&lib, doc)?;
+    let selector = match part {
+        Part::Page(p) => Read::Page(p),
+        Part::Lines(a, b) => Read::Lines(a, b),
+        Part::Table(t) => Read::Table(t),
+        Part::Figure(f) => Read::Figure(f),
+    };
+    let p = lib
+        .read(d.id, selector, max_bytes.clamp(256, 64 * 1024))
+        .map_err(lib_error)?;
+    let more = if p.truncated {
+        format!("  {}", message(None, "docs_more", &[]))
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "p{}  doc {}  lines {}-{}{more}\n{}\n",
+        p.page, p.doc_id, p.first_line, p.last_line, p.text
+    ))
+}
+
+/// Write the original to a new read-only file in the temp folder and return its path.
+pub fn raw(path: &Path, doc: &str) -> Result<PathBuf> {
+    let lib = open(path)?;
+    let d = resolve(&lib, doc)?;
+    let dir = tempfile::Builder::new()
+        .prefix("prism-raw-")
+        .tempdir()?
+        .keep();
+    let out = dir.join(super::safe_name(&d.name));
+    lib.materialize(d.id, &out).map_err(lib_error)?;
+    let mut perm = fs::metadata(&out)?.permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(&out, perm)?;
+    Ok(out)
+}

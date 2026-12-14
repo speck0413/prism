@@ -188,15 +188,14 @@ attached_file: The user attached the file {{path}}. Read it with your Read tool 
 attached_info: The user attached the file {{path}} ({{size}} bytes). {{how}}
 attached_read: Read {{file}} in slices with offset and limit, at most 100 lines at a time.
 attached_pdf_text: {{pages}} pages. {{how}}
-attached_pdf_single: 1 page. {{how}}
-attached_pdf_visual: For text, read {{file}}. Use the PDF only for figures or pages marked “no extractable text”. Use short page ranges, at most 10 pages at a time.
 attached_image: Use Read to see the image.
 attached_blind: This model cannot see images. Tell the user and ask for a description.
 attached_missing: This model cannot read this file. Tell the user and ask for a text copy.
+attached_doc: It is document {{doc}} ({{pages}} pages) in this chat's document library.
+attached_unconverted: It could not be converted: {{reason}} {{how}}
+attached_pdf_source: Read the PDF itself with your Read tool, at most 10 pages at a time.
 attached_scanned: This page has no extractable text. It may be scanned.
 attached_page: Page {{n}}
-attached_notes: Speaker notes
-attached_rows: Preview only. Read the full table in small slices from {{file}}.
 attach_large: Choose a file up to 20 MB.
 attach_empty: This file is empty.
 attach_type: Choose a PDF, Word document (.docx), spreadsheet (.xlsx or .csv), slide deck (.pptx), PNG, JPEG, GIF, WebP or text file.
@@ -214,6 +213,22 @@ attach_wait: Wait for the files to finish saving.
 attach_saving: Saving…
 attach_limits: PDF, Office, pictures or text, up to 20 MB each.
 attach_fix: Retry or remove the failed file before sending.
+attach_converting: Converting…
+attach_converting_page: Converting… page {{done}} of {{total}}
+attach_cancelled: Conversion stopped.
+attach_password: This PDF needs a password. Save a copy without one and attach that.
+attach_pages: This file has more than {{max}} pages, the most one attachment takes.
+attach_complex: This file is too complex to convert. The original is kept.
+attach_unconverted: The file could not be converted. The original is kept.
+attach_ocr_missing: scanned pages could not be read: OCR models missing
+docs_no_library: No document library here. Pass --library with a chat's library.docs file.
+docs_no_doc: There is no document {{doc}} in this library. `prism docs list` shows them.
+docs_range: That page, line range, table or figure is not in the document.
+docs_kind: --kind takes text, table or figure.
+docs_no_hits: No matches. Try other words, or fewer of them.
+docs_cut: [… cut at 4 KB: narrow the search or read a smaller part …]
+docs_more: (cut: read fewer lines for the rest)
+docs_query_failed: The query failed: {{reason}}
 attach_invalid: This file could not be read. Check that it opens and has no password.
 attached_only: The user sent the attached files without a message. Read them and say briefly what they are; ask what to do with them if it is not clear.
 auto_switch: It appears needs have changed and {{to}} is the ideal model. Loading this conversation costs about ${{extra}} extra now (the cache is warm on {{from}}); later turns about {{ratio}}x.

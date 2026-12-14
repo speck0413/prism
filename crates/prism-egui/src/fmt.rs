@@ -2,15 +2,7 @@
 
 /// `6000` -> `6,000`.
 pub fn thousands(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+    prism_core::text::thousands(n)
 }
 
 /// A cost: the one formatter every window uses (sub-cent costs stay visible).

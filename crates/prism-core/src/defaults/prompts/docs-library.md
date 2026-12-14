@@ -1,0 +1,1 @@
+Attached documents: search with `prism docs search "<words>" -l {{library}}` (each hit starts with its page), then read only what you need with `prism docs read <doc> -l {{library}} --page N` (or `--lines A-B`, `--table T`, `--figure F`). `prism docs raw <doc> -l {{library}}` saves the original file and prints its path.

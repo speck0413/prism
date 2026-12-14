@@ -54,6 +54,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         include_str!("defaults/prompts/mcp-continue.md"),
     ),
     (
+        "docs-library",
+        include_str!("defaults/prompts/docs-library.md"),
+    ),
+    ("docs-query", include_str!("defaults/prompts/docs-query.md")),
+    (
         "topic-access",
         include_str!("defaults/prompts/topic-access.md"),
     ),

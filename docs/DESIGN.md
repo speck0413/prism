@@ -1198,6 +1198,51 @@ the agent searched, and how often it searched when it should not. Expect the cos
 clear and the pass rate difference to need more runs. The blind rule applies: the agent is never
 told which checks exist.
 
+## Attachments: a document library per chat (docmill)
+
+An attached file is stored at once and converted in the background by docmill (the owner's
+pure-Rust Docling port, linked as a library; default build, no model weights). Each chat has one
+library file, `.prism/chats/<chat>/library.docs` (docmill-library's single-file format: originals,
+Markdown with page markers, the page/table/figure index and search terms).
+
+- **Draft.** `attachments::stage` writes the original to `.prism/uploads/draft-*/` and returns; a
+  worker converts it into a library of the draft's own, reporting pages done (the chip shows
+  "Converting… page 140 of 1,371" in yellow, a failure in red with the plain reason; the original
+  stays usable). Removing the chip, or Stop while a message waits, cancels the conversion. A
+  message sent during a conversion waits for it (the chip says so); it never sends a half-converted
+  file. `claim` waits for the worker before it moves the draft into the chat.
+- **Into the chat's library.** When the agent first needs the file (`for_backend`), the draft's
+  library becomes the chat's if the chat has none; otherwise the file is converted into the chat's
+  library. Older chats' `uploads/` files are added the same way the first time they are needed.
+- **Agents read it on every route** with `prism docs search "<words>"`, `prism docs read <doc>
+  --page N | --lines A-B | --table T | --figure F`, `prism docs list` and `prism docs raw <doc>`
+  (`-l <library>`; without it, the `library.docs` of the chat folder the command runs in). Output
+  is short, the page first, capped at 4 KB. `raw` writes the original to a new read-only file in
+  the temp folder and prints its path. Claude may run these without asking (`profile::COMMON`).
+  The prompt text is `prompts/docs-library.md`; each file gets one line (`attached_doc`).
+- **OCR.** Scanned pages are read with the PP-OCR models when they ship beside the executable
+  (`ppocr/`, or `../share/prism/ppocr/` for the .deb; `$DOCMILL_MODELS` overrides). Without them
+  the chip says "scanned pages could not be read: OCR models missing". The packaging scripts fetch
+  them with `packaging/ocr-models.sh` (checked against their SHA-256); they are never in git.
+
+### Attachment arms (benchmark, dev only)
+
+`[attachments] mode` in prism.toml chooses how attachments reach the agent. It is a benchmark
+switch, not a setting: it is not in the settings screens or the template.
+
+| mode | what the agent gets |
+|---|---|
+| `library` (default) | the chat's library and `prism docs search/read/list/raw` |
+| `library-code` | the same library and `prism docs query '<async JS function>'` (Code Mode, `attachments/query.rs`, prompt `docs-query.md`) |
+| `markdown` | docmill's Markdown as `<file>.md` beside the original; its own file tools |
+| `source` | the original only (Claude reads PDFs itself; other routes get the "cannot read" note) |
+| `lopdf` | the page text Prism used before docmill (PDF only); deleted after the benchmark |
+
+`PRISM_ATTACH_PRECONVERTED=<dir>`: when `<dir>/<original name>.md` exists it is used instead of
+converting, in every mode (in the library as `<name>.md`): this feeds another converter's output
+(Docling's) through the same path. Each turn's tokens (input, cached, output) and cost are in
+`runs/dispatches.jsonl`; `prism stats --chat <id> --json` prints one chat's turns.
+
 ## Out of scope (fork or later)
 Other backends (the `Backend` trait leaves room; `jsonl-adapter` is reserved), worktrees and parallel tickets,
 project import, packs, pricing tables (cost comes from Claude's `total_cost_usd`), and Prism's own TLS

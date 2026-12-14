@@ -6,10 +6,10 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1"
+# The `lopdf` attachment benchmark arm only (src/attachments/convert.rs); goes after the benchmark.
 lopdf = { version = "0.47", default-features = false }
-zip = { version = "8.6", default-features = false, features = ["deflate-flate2"] }
-roxmltree = "0.21"
-csv = "1.4"
+docmill = { git = "https://github.com/speck0413/docmill", tag = "v0.3.0" }
+docmill-library = { git = "https://github.com/speck0413/docmill", tag = "v0.3.0" }
 ignore = "0.4"
 regex-automata = "0.4"
 regex-syntax = "0.8"
@@ -47,4 +47,5 @@ features = [
 web = ["dep:rustls", "dep:ring", "dep:webpki-roots"]
 
 [dev-dependencies]
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2"] }
 syn = { version = "2", features = ["full"] }

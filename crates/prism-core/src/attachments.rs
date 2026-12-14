@@ -1,8 +1,11 @@
 //! A draft owns a private, randomly named directory until session.send moves it
 //! into a chat. The saved conversation only names originals, even across model changes.
 mod convert;
+pub mod library;
+pub mod query;
 use crate::{templates::message, workspace::Workspace};
 use anyhow::{ensure, Result};
+pub use library::Status;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -74,14 +77,44 @@ fn directory(ws: &Workspace, parts: &[&str]) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// How attachments reach the agent (`[attachments] mode` in prism.toml, a benchmark switch kept
+/// out of the settings screens; see docs/DESIGN.md, "Attachment arms").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    /// The chat's document library, read with `prism docs search/read/list/raw`.
+    #[default]
+    Library,
+    /// The same library, read with `prism docs query` (Code Mode).
+    LibraryCode,
+    /// docmill's Markdown as a plain file beside the original.
+    Markdown,
+    /// The original only.
+    Source,
+    /// The page text Prism used before docmill (PDF only; see convert.rs).
+    Lopdf,
+}
+
+impl Mode {
+    pub fn of(ws: &Workspace) -> Mode {
+        crate::config::Config::load(ws)
+            .map(|c| c.attachments.mode)
+            .unwrap_or_default()
+    }
+}
+
+/// The most pages one attachment may have.
+pub const MAX_PAGES: usize = 3000;
+
+/// Store the original in a new draft folder and return its path at once; a file docmill reads is
+/// converted on a worker thread (see [`status`]).
 pub fn stage(ws: &Workspace, raw: &str, data: &[u8]) -> Result<String> {
     ensure!(data.len() <= MAX, words("attach_large"));
     ensure!(!data.is_empty(), words("attach_empty"));
     let name = safe_name(raw);
     let kind = ext(&name);
-    let convert = matches!(kind.as_str(), "pptx" | "docx" | "xlsx" | "pdf" | "csv");
     ensure!(
-        convert
+        matches!(kind.as_str(), "pptx" | "docx" | "xlsx" | "pdf")
             || matches!(kind.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
             || (!matches!(
                 kind.as_str(),
@@ -96,17 +129,59 @@ pub fn stage(ws: &Workspace, raw: &str, data: &[u8]) -> Result<String> {
         .prefix("draft-")
         .rand_bytes(20)
         .tempdir_in(dir)?;
-    fs::write(tmp.path().join(&name), data)?;
-    if convert {
-        convert::write(tmp.path(), &name, &kind, data)
-            .map_err(|_| anyhow::anyhow!(words("attach_invalid")))?;
-    }
+    let file = tmp.path().join(&name);
+    fs::write(&file, data)?;
     let token = tmp.keep();
+    let mode = Mode::of(ws);
+    if library::supported(&kind) && mode != Mode::Source {
+        library::start(file, mode);
+    }
     Ok(format!(
         ".prism/uploads/{}/{}",
         token.file_name().unwrap().to_string_lossy(),
         name
     ))
+}
+
+fn draft_dir(ws: &Workspace, path: &str) -> Option<PathBuf> {
+    let parts: Vec<_> = path.split('/').collect();
+    let [".prism", "uploads", id, name] = parts.as_slice() else {
+        return None;
+    };
+    (token(id) && safe_name(name) == *name)
+        .then(|| directory(ws, &[".prism", "uploads"]).ok())
+        .flatten()
+        .map(|d| d.join(id))
+}
+
+/// The conversion state of a staged draft, when this process converts it (none: nothing to wait
+/// for).
+pub fn status(ws: &Workspace, path: &str) -> Option<Status> {
+    library::status(&draft_dir(ws, path)?)
+}
+
+/// Stop a staged draft's conversion (the chat's Stop while a message waits for it).
+pub fn cancel(ws: &Workspace, path: &str) {
+    if let Some(dir) = draft_dir(ws, path) {
+        library::cancel(&dir);
+    }
+}
+
+/// The chip's words for a conversion state.
+pub fn status_words(status: &Status) -> String {
+    match status {
+        Status::Converting { done, total } if *total > 0 => message(
+            None,
+            "attach_converting_page",
+            &[
+                ("done", &crate::text::thousands(*done as u64)),
+                ("total", &crate::text::thousands(*total as u64)),
+            ],
+        ),
+        Status::Converting { .. } => words("attach_converting"),
+        Status::Ready { note } => note.clone(),
+        Status::Failed { reason } => reason.clone(),
+    }
 }
 
 fn token(id: &str) -> bool {
@@ -136,6 +211,8 @@ pub fn discard(ws: &Workspace, path: &str) -> Result<()> {
         dir.canonicalize()? == dir && dir.join(name).is_file(),
         "invalid draft"
     );
+    library::cancel(&dir);
+    library::finish(&dir);
     fs::remove_dir_all(dir)?;
     Ok(())
 }
@@ -191,6 +268,8 @@ pub fn claim(ws: &Workspace, chat: &str, path: &str) -> Result<String> {
     // Older chats kept the draft name. A saved path can only reopen an existing file.
     let id = if draft && !uploads.join(id).exists() {
         let from = directory(ws, &[".prism", "uploads"])?.join(id);
+        // Never move a folder a conversion is still writing to.
+        library::finish(&from);
         save(&from, &uploads, id, name)?
     } else {
         id.to_string()
@@ -212,7 +291,9 @@ pub fn for_backend(ws: &Workspace, prompt: &str, claude: bool) -> String {
     let Some((pre, post)) = template.split_once('\x01') else {
         return prompt.into();
     };
-    prompt
+    let mode = Mode::of(ws);
+    let mut library = None;
+    let mut out: Vec<String> = prompt
         .split('\n')
         .map(|line| {
             let Some(path) = line.strip_prefix(pre).and_then(|l| l.strip_suffix(post)) else {
@@ -225,59 +306,96 @@ pub fn for_backend(ws: &Workspace, prompt: &str, claude: bool) -> String {
                 return words("attached_missing");
             };
             let size = file.metadata().map_or(0, |m| m.len()).to_string();
-            let copy = format!("{path}.md");
-            let msg = |key, vars: &[(&str, &str)]| message(Some(ws), key, vars);
-            let read = |p: &str| msg("attached_read", &[("file", p)]);
-            let kind = ext(path);
-            let pages = if kind == "pdf" && stored(path) {
-                let count = file.with_file_name(".pages");
-                fs::symlink_metadata(&count)
-                    .ok()
-                    .filter(|m| m.is_file() && m.len() <= 8)
-                    .and_then(|_| fs::read_to_string(count).ok())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or_default()
-            } else {
-                0
-            };
-            let how = match kind.as_str() {
-                "png" | "jpg" | "jpeg" | "webp" | "gif" => msg(
-                    if claude {
-                        "attached_image"
-                    } else {
-                        "attached_blind"
-                    },
-                    &[],
-                ),
-                "csv" if claude => read(path),
-                "pdf" | "docx" | "pptx" | "xlsx" | "csv" => {
-                    if !stored(path) || crate::viewer::confined(&ws.root, &copy).is_none() {
-                        msg("attached_missing", &[])
-                    } else {
-                        let visual = claude && kind == "pdf";
-                        let how = if visual {
-                            msg("attached_pdf_visual", &[("file", &copy)])
-                        } else {
-                            read(&copy)
-                        };
-                        match pages {
-                            1 if visual => msg("attached_pdf_single", &[("how", &how)]),
-                            0 | 1 => how,
-                            _ => msg(
-                                "attached_pdf_text",
-                                &[("pages", &pages.to_string()), ("how", &how)],
-                            ),
-                        }
-                    }
-                }
-                "doc" | "xls" | "ppt" | "zip" | "heic" => msg("attached_missing", &[]),
-                _ => read(path),
-            };
-            msg(
+            let how = describe(ws, path, &file, mode, claude, &mut library);
+            message(
+                Some(ws),
                 "attached_info",
                 &[("path", path), ("size", &size), ("how", &how)],
             )
         })
-        .collect::<Vec<String>>()
-        .join("\n")
+        .collect();
+    if let Some(lib) = library {
+        let name = if mode == Mode::LibraryCode {
+            "docs-query"
+        } else {
+            "docs-library"
+        };
+        out.push(crate::templates::text(Some(ws), name, &[("library", &lib)]));
+    }
+    out.join("\n")
+}
+
+/// How the agent reads one attached file, for the chosen mode. A library line sets `library`, so
+/// the commands are explained once after all the files.
+fn describe(
+    ws: &Workspace,
+    path: &str,
+    file: &Path,
+    mode: Mode,
+    claude: bool,
+    library: &mut Option<String>,
+) -> String {
+    let msg = |key, vars: &[(&str, &str)]| message(Some(ws), key, vars);
+    let read = |p: &str| msg("attached_read", &[("file", p)]);
+    let kind = ext(path);
+    let original = |reason: Option<String>| {
+        let how = match kind.as_str() {
+            "pdf" if claude => msg("attached_pdf_source", &[]),
+            "csv" | "tsv" | "html" | "htm" | "md" | "markdown" => read(path),
+            _ => msg("attached_missing", &[]),
+        };
+        match reason {
+            Some(r) => msg("attached_unconverted", &[("reason", &r), ("how", &how)]),
+            None => how,
+        }
+    };
+    match kind.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => msg(
+            if claude {
+                "attached_image"
+            } else {
+                "attached_blind"
+            },
+            &[],
+        ),
+        "doc" | "xls" | "ppt" | "zip" | "heic" => msg("attached_missing", &[]),
+        k if !library::supported(k) => read(path),
+        _ if !stored(path) => msg("attached_missing", &[]),
+        _ if mode == Mode::Source => original(None),
+        _ if matches!(mode, Mode::Library | Mode::LibraryCode) => match library::ensure(ws, path) {
+            Ok(doc) => {
+                let lib = library::of_upload(ws, path)
+                    .and_then(|l| {
+                        l.strip_prefix(&ws.root)
+                            .ok()
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    })
+                    .unwrap_or_default();
+                let how = msg(
+                    "attached_doc",
+                    &[
+                        ("doc", &doc.id.to_string()),
+                        ("pages", &doc.pages.to_string()),
+                    ],
+                );
+                library.get_or_insert(lib);
+                how
+            }
+            Err(e) => original(Some(e.to_string())),
+        },
+        _ => match library::markdown(file, mode, None, None) {
+            Ok(pages) => {
+                let how = read(&format!("{path}.md"));
+                if pages > 1 {
+                    msg(
+                        "attached_pdf_text",
+                        &[("pages", &pages.to_string()), ("how", &how)],
+                    )
+                } else {
+                    how
+                }
+            }
+            Err(e) => original(Some(e.to_string())),
+        },
+    }
 }

@@ -1,14 +1,24 @@
 use prism_core::{
-    attachments::{claim, for_backend, stage},
+    attachments::{self, claim, for_backend, library, stage, Status},
     modes,
     workspace::Workspace,
 };
 use std::io::Write;
+use std::time::{Duration, Instant};
 
 fn workspace() -> (tempfile::TempDir, Workspace) {
     let t = tempfile::tempdir().unwrap();
     let ws = Workspace::at(t.path());
     std::fs::create_dir(ws.dir()).unwrap();
+    (t, ws)
+}
+fn with_mode(mode: &str) -> (tempfile::TempDir, Workspace) {
+    let (t, ws) = workspace();
+    std::fs::write(
+        ws.dir().join("prism.toml"),
+        format!("[attachments]\nmode = \"{mode}\"\n"),
+    )
+    .unwrap();
     (t, ws)
 }
 fn archive(parts: &[(&str, &str)]) -> Vec<u8> {
@@ -20,6 +30,53 @@ fn archive(parts: &[(&str, &str)]) -> Vec<u8> {
     }
     z.finish().unwrap().into_inner()
 }
+/// A text PDF of `pages` pages; `special` puts its words on one page.
+fn pdf(pages: usize, special: (usize, &str)) -> Vec<u8> {
+    use lopdf::{dictionary, Document, Object, Stream};
+    let mut d = Document::with_version("1.5");
+    let tree = d.new_object_id();
+    let font = d.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let resources = d.add_object(dictionary! {"Font" => dictionary! {"F1" => font}});
+    let kids: Vec<Object> = (1..=pages)
+        .map(|n| {
+            let words = if n == special.0 {
+                special.1.to_string()
+            } else {
+                format!("Section {n} describes the board.")
+            };
+            let content = format!("BT /F1 12 Tf 72 720 Td (Page {n} {words}) Tj ET");
+            let c = d.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+            d.add_object(dictionary! {
+                "Type" => "Page", "Parent" => tree, "Contents" => c,
+                "Resources" => resources, "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            })
+            .into()
+        })
+        .collect();
+    d.objects.insert(
+        tree,
+        dictionary! {"Type" => "Pages", "Kids" => kids, "Count" => pages as i64}.into(),
+    );
+    let root = d.add_object(dictionary! {"Type" => "Catalog", "Pages" => tree});
+    d.trailer.set("Root", root);
+    let mut bytes = vec![];
+    d.save_to(&mut bytes).unwrap();
+    bytes
+}
+fn wait_ready(ws: &Workspace, draft: &str) -> Status {
+    let end = Instant::now() + Duration::from_secs(300);
+    loop {
+        match attachments::status(ws, draft) {
+            Some(Status::Converting { .. }) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Some(s) => return s,
+            None => panic!("no conversion for {draft}"),
+        }
+    }
+}
 fn send(ws: &Workspace, name: &str, data: &[u8]) -> (String, String) {
     let f = stage(ws, name, data).unwrap();
     let p = claim(ws, "chat1", &f).unwrap();
@@ -30,105 +87,305 @@ fn send(ws: &Workspace, name: &str, data: &[u8]) -> (String, String) {
     let m = modes::with_attachments(Some(ws), std::slice::from_ref(&p), "ask");
     (p, m)
 }
+fn chat_library(ws: &Workspace) -> std::path::PathBuf {
+    ws.dir().join("chats/chat1/library.docs")
+}
+fn all() -> library::Find<'static> {
+    library::Find {
+        doc: None,
+        pages: None,
+        kind: None,
+        limit: 1,
+    }
+}
+
 #[test]
-fn office_files_keep_original_and_have_a_readable_copy() {
+fn a_large_pdf_uploads_at_once_converts_in_the_background_and_is_found_by_page() {
+    let (_t, ws) = workspace();
+    let bytes = pdf(300, (140, "Quiescent current 35 uA typical."));
+    let started = Instant::now();
+    let draft = stage(&ws, "big.pdf", &bytes).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let mut seen = vec![];
+    let end = Instant::now() + Duration::from_secs(300);
+    while let Some(Status::Converting { done, total }) = attachments::status(&ws, &draft) {
+        seen.push((done, total));
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        seen.iter().any(|&(d, t)| t == 300 && d > 0 && d < 300),
+        "progress never advanced: {:?}",
+        seen.last()
+    );
+    let words = attachments::status_words(&Status::Converting {
+        done: 140,
+        total: 1371,
+    });
+    assert_eq!(words, "Converting… page 140 of 1,371");
+    assert_eq!(
+        attachments::status(&ws, &draft),
+        Some(Status::Ready {
+            note: String::new()
+        })
+    );
+    let p = claim(&ws, "chat1", &draft).unwrap();
+    let m = modes::with_attachments(Some(&ws), std::slice::from_ref(&p), "ask");
+    let lib = chat_library(&ws);
+    for claude in [true, false] {
+        let a = for_backend(&ws, &m, claude);
+        assert!(
+            a.contains("document 1 (300 pages)")
+                && a.contains("prism docs search")
+                && a.contains("-l .prism/chats/chat1/library.docs")
+                && a.len() < 900,
+            "{a}"
+        );
+    }
+    // The draft's own library became the chat's: nothing converted twice, nothing left behind.
+    assert!(lib.is_file() && !ws.root.join(&p).with_file_name("library.docs").exists());
+    let hits = library::search(&lib, "quiescent current 35 uA", &all()).unwrap();
+    assert!(hits.starts_with("p140  doc 1 big.pdf"), "{hits}");
+    let page = library::read(&lib, "big.pdf", library::Part::Page(140), 4096).unwrap();
+    assert!(
+        page.starts_with("p140  doc 1") && page.contains("35 uA"),
+        "{page}"
+    );
+    let raw = library::raw(&lib, "1").unwrap();
+    assert_eq!(std::fs::read(&raw).unwrap(), bytes);
+    assert!(std::fs::metadata(&raw).unwrap().permissions().readonly());
+    std::fs::remove_dir_all(raw.parent().unwrap()).ok();
+}
+
+#[test]
+fn removing_a_converting_attachment_cancels_it() {
+    let (_t, ws) = workspace();
+    let draft = stage(&ws, "big.pdf", &pdf(400, (1, "x"))).unwrap();
+    assert!(matches!(
+        attachments::status(&ws, &draft),
+        Some(Status::Converting { .. })
+    ));
+    let started = Instant::now();
+    attachments::discard(&ws, &draft).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(!ws.root.join(&draft).exists());
+    assert_eq!(attachments::status(&ws, &draft), None);
+
+    // Stop: the chip turns red with the plain reason, the original stays.
+    let draft = stage(&ws, "big.pdf", &pdf(400, (1, "x"))).unwrap();
+    attachments::cancel(&ws, &draft);
+    assert_eq!(
+        wait_ready(&ws, &draft),
+        Status::Failed {
+            reason: "Conversion stopped.".into()
+        }
+    );
+    assert!(ws.root.join(&draft).is_file());
+}
+
+#[test]
+fn office_files_tables_and_web_pages_share_the_chat_library() {
     let (_t, ws) = workspace();
     let doc = archive(&[(
         "word/document.xml",
-        r#"<doc><p><pStyle val="Heading2"/><t>Spec</t></p><p><numPr/><t>First</t><blip embed="rId2"/></p><tbl><tr><tc><p><t>Cell</t></p></tc></tr></tbl></doc>"#,
+        "<document><body><p><pStyle val='Heading1'/><r><t>Supply</t></r></p><tbl><tr><tc><p><r><t>Rail</t></r></p></tc><tc><p><r><t>Volts</t></r></p></tc></tr><tr><tc><p><r><t>VDDIO</t></r></p></tc><tc><p><r><t>1.8 V</t></r></p></tc></tr></tbl></body></document>",
     )]);
-    let (p, m) = send(&ws, "a.docx", &doc);
-    let copy = format!("{p}.md");
-    for claude in [true, false] {
-        let a = for_backend(&ws, &m, claude);
-        assert!(a.contains(&copy) && !a.contains("First"), "{a}");
+    let deck = archive(&[
+        (
+            "ppt/presentation.xml",
+            "<presentation xmlns:r='rel'><sldId id='5' r:id='x'/><sldId id='6' r:id='y'/></presentation>",
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            "<R><Relationship Id='x' Target='slides/slide1.xml'/><Relationship Id='y' Target='slides/slide2.xml'/></R>",
+        ),
+        ("ppt/slides/slide1.xml", "<sld><sp><p><r><t>Intro</t></r></p></sp></sld>"),
+        ("ppt/slides/slide2.xml", "<sld><sp><p><r><t>Roadmap milestone</t></r></p></sp></sld>"),
+    ]);
+    let book = archive(&[
+        ("xl/workbook.xml", "<workbook><sheet name='Parts' id='x'/></workbook>"),
+        (
+            "xl/_rels/workbook.xml.rels",
+            "<R><Relationship Id='x' Target='/xl/worksheets/s.xml'/></R>",
+        ),
+        (
+            "xl/worksheets/s.xml",
+            "<worksheet><row><c r='A1' t='inlineStr'><is><t>Part</t></is></c><c r='B1' t='inlineStr'><is><t>Stock</t></is></c></row><row><c r='A2' t='inlineStr'><is><t>Resistor</t></is></c><c r='B2'><v>42</v></c></row></worksheet>",
+        ),
+    ]);
+    let files: [(&str, &[u8]); 5] = [
+        ("spec.docx", &doc),
+        ("deck.pptx", &deck),
+        ("parts.xlsx", &book),
+        (
+            "pins.csv",
+            "Signal,Standby current\nSENSE_EN,35µA\n".as_bytes(),
+        ),
+        (
+            "page.html",
+            b"<h1>Ports</h1><p>Port A0 reads analog input.</p>",
+        ),
+    ];
+    for (name, data) in files {
+        let (_, m) = send(&ws, name, data);
+        let a = for_backend(&ws, &m, false);
+        assert!(a.contains("in this chat's document library"), "{a}");
     }
-    let file = ws.root.join(copy);
-    let md = std::fs::read_to_string(&file).unwrap();
-    for s in ["## Spec", "- First", "rId2", "| Cell |", "| --- |"] {
-        assert!(md.contains(s), "{md}");
+    let lib = chat_library(&ws);
+    let list = library::list(&lib).unwrap();
+    for name in [
+        "1  spec.docx",
+        "2  deck.pptx  2 pages",
+        "3  parts.xlsx",
+        "4  pins.csv",
+        "5  page.html",
+    ] {
+        assert!(list.contains(name), "{list}");
     }
-    std::fs::remove_file(file).unwrap();
-    assert!(for_backend(&ws, &m, false).contains("cannot read"));
-    let (p, _) = send(
-        &ws,
-        "deck.pptx",
-        &archive(&[
-            ("ppt/slides/slide1.xml", "<sp><p><t>Intro</t></p></sp>"),
-            ("ppt/notesSlides/notesSlide1.xml", "<p><t>Speaker</t></p>"),
-        ]),
+    let find = |q: &str| library::search(&lib, q, &all()).unwrap();
+    assert!(find("VDDIO volts").contains("doc 1 spec.docx"));
+    assert!(
+        find("roadmap milestone").starts_with("p2  doc 2"),
+        "{}",
+        find("roadmap")
     );
-    let md = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
-    assert!(md.contains("Intro") && md.contains("Speaker"));
+    assert!(find("resistor stock").contains("doc 3 parts.xlsx"));
+    assert!(find("35 uA").contains("doc 4 pins.csv"));
+    assert!(find("analog input").contains("doc 5 page.html"));
+    let table = library::read(&lib, "1", library::Part::Table("0"), 4096).unwrap();
+    assert!(table.contains("| VDDIO | 1.8 V |"), "{table}");
 }
+
 #[test]
-fn large_sheets_have_short_previews_and_complete_rows() {
+fn a_file_docmill_cannot_read_fails_in_plain_words_and_the_original_stays() {
     let (_t, ws) = workspace();
-    let (p, m) = send(
-        &ws,
-        "a.csv",
-        format!("a,b\n{}last,\"a,b\"\n", "1,2\n".repeat(500)).as_bytes(),
+    let draft = stage(&ws, "broken.pdf", b"%PDF-1.4 not really").unwrap();
+    let Status::Failed { reason } = wait_ready(&ws, &draft) else {
+        panic!("converted a broken file")
+    };
+    assert_eq!(reason, attachments::words("attach_invalid"));
+    let p = claim(&ws, "chat1", &draft).unwrap();
+    assert!(ws.root.join(&p).is_file());
+    let m = modes::with_attachments(Some(&ws), std::slice::from_ref(&p), "ask");
+    let a = for_backend(&ws, &m, true);
+    assert!(
+        a.contains("could not be converted") && a.contains("Read the PDF itself"),
+        "{a}"
     );
-    let read =
-        |suffix: &str| std::fs::read_to_string(ws.root.join(format!("{p}{suffix}"))).unwrap();
-    assert!(!read(".md").contains("last") && read(".md").contains("rows.md"));
-    assert!(read(".rows.md").contains("| last | a,b |"));
-    assert!(for_backend(&ws, &m, false).contains(".md"));
-    let (p, _) = send(
+    assert!(for_backend(&ws, &m, false).contains("cannot read"));
+}
+
+#[test]
+fn older_chats_add_their_uploads_to_the_library_when_needed() {
+    let (_t, ws) = workspace();
+    let path = ".prism/chats/chat1/uploads/1/limits.csv";
+    let file = ws.root.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "Signal,Current\nADC_EN,120µA\n").unwrap();
+    let m = modes::with_attachments(Some(&ws), &[path.into()], "summarise");
+    assert!(!chat_library(&ws).exists());
+    assert!(for_backend(&ws, &m, false).contains("document 1 (1 pages)"));
+    assert!(for_backend(&ws, &m, false).contains("document 1 (1 pages)"));
+    assert_eq!(
+        library::list(&chat_library(&ws)).unwrap().lines().count(),
+        1
+    );
+}
+
+#[test]
+fn a_library_cut_off_mid_write_still_opens_and_takes_the_file() {
+    let (_t, ws) = workspace();
+    let (_, m) = send(&ws, "a.csv", b"Part,Count\nCap,3\n");
+    for_backend(&ws, &m, false);
+    let lib = chat_library(&ws);
+    // A conversion killed while it appended: half a transaction at the end of the file.
+    let mut f = std::fs::OpenOptions::new().append(true).open(&lib).unwrap();
+    f.write_all(&[7u8; 300]).unwrap();
+    drop(f);
+    let (_, m) = send(&ws, "b.csv", b"Part,Count\nCoil,9\n");
+    assert!(for_backend(&ws, &m, false).contains("document 2"));
+    let list = library::list(&lib).unwrap();
+    assert!(
+        list.contains("1  a.csv") && list.contains("2  b.csv"),
+        "{list}"
+    );
+    // A draft library cut off the same way is converted again into the chat's.
+    let draft = stage(&ws, "c.csv", b"Part,Count\nDiode,1\n").unwrap();
+    wait_ready(&ws, &draft);
+    let own = ws.root.join(&draft).with_file_name("library.docs");
+    std::fs::write(&own, b"DOCMILL-LIB\0garbage").unwrap();
+    let p = claim(&ws, "chat1", &draft).unwrap();
+    let m = modes::with_attachments(Some(&ws), std::slice::from_ref(&p), "ask");
+    assert!(for_backend(&ws, &m, false).contains("document 3"));
+}
+
+#[test]
+fn code_mode_returns_only_the_program_result() {
+    let (_t, ws) = with_mode("library-code");
+    let (_, m) = send(
         &ws,
-        "book.xlsx",
-        &archive(&[
-            ("xl/workbook.xml", r#"<book><sheet name="Parts"/></book>"#),
-            ("xl/sharedStrings.xml", "<sst><si><t>Switch</t></si></sst>"),
-            (
-                "xl/worksheets/sheet1.xml",
-                r#"<data><row><c t="s"><v>0</v></c><c r="C1"><v>3</v></c></row></data>"#,
-            ),
-        ]),
+        "limits.csv",
+        "Parameter,Min,Typ,Max,Unit\nQuiescent current,,35,50,µA\nSupply voltage,1.8,3.3,3.6,V\n"
+            .as_bytes(),
+    );
+    let a = for_backend(&ws, &m, false);
+    assert!(
+        a.contains("prism docs query") && !a.contains("prism docs search"),
+        "{a}"
+    );
+    let lib = chat_library(&ws);
+    let out = attachments::query::run(
+        &lib,
+        "async (lib) => { const out = []; for (const d of lib.list()) for (const t of lib.index(d.id).tables) for (const r of lib.table(d.id, t.id).rows) if (/quiescent/i.test(r.cells[0])) out.push({typ: r.cells[2], max: r.cells[3], unit: r.cells[4], page: r.page}); return out; }",
+    )
+    .unwrap();
+    assert_eq!(out, r#"[{"typ":"35","max":"50","unit":"µA","page":1}]"#);
+    assert!(attachments::query::run(&lib, "async (lib) => { while (true) {} }").is_err());
+    let err = attachments::query::run(&lib, "async (lib) => lib.read(9, {page: 1})")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no document 9"), "{err}");
+}
+
+#[test]
+fn benchmark_arms_markdown_source_and_lopdf() {
+    let bytes = pdf(3, (2, "Reset pin RST active low."));
+    let (_t, ws) = with_mode("markdown");
+    let draft = stage(&ws, "a.pdf", &bytes).unwrap();
+    wait_ready(&ws, &draft);
+    let p = claim(&ws, "chat1", &draft).unwrap();
+    let m = modes::with_attachments(Some(&ws), std::slice::from_ref(&p), "ask");
+    let a = for_backend(&ws, &m, false);
+    assert!(
+        a.contains(&format!("{p}.md")) && a.contains("3 pages") && !a.contains("prism docs"),
+        "{a}"
     );
     let md = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
     assert!(
-        md.contains("Parts") && md.contains("| Switch |  | 3 |"),
+        md.contains("<!-- page: 2 -->") && md.contains("RST active low"),
+        "{md}"
+    );
+    assert!(!chat_library(&ws).exists());
+
+    let (_t, ws) = with_mode("source");
+    let draft = stage(&ws, "a.pdf", &bytes).unwrap();
+    assert!(attachments::status(&ws, &draft).is_none());
+    let p = claim(&ws, "chat1", &draft).unwrap();
+    let m = modes::with_attachments(Some(&ws), std::slice::from_ref(&p), "ask");
+    assert!(for_backend(&ws, &m, true).contains("Read the PDF itself"));
+    assert!(for_backend(&ws, &m, false).contains("cannot read"));
+    assert!(!ws.root.join(format!("{p}.md")).exists() && !chat_library(&ws).exists());
+
+    let (_t, ws) = with_mode("lopdf");
+    let (p, m) = send(&ws, "a.pdf", &bytes);
+    assert!(for_backend(&ws, &m, false).contains("3 pages"));
+    let md = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
+    assert!(
+        md.contains("## Page 2") && !md.contains("<!-- page:"),
         "{md}"
     );
 }
-#[test]
-fn pdf_ranges_and_page_markers() {
-    use lopdf::{dictionary, Document, Object};
-    let (_t, ws) = workspace();
-    let mut d = Document::with_version("1.5");
-    let pages = d.new_object_id();
-    let kids: Vec<Object> = (0..300)
-        .map(|_| {
-            d.add_object(dictionary! {"Type"=>"Page","Parent"=>pages})
-                .into()
-        })
-        .collect();
-    d.objects.insert(
-        pages,
-        dictionary! {"Type"=>"Pages","Kids"=>kids,"Count"=>300}.into(),
-    );
-    let root = d.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
-    d.trailer.set("Root", root);
-    let mut bytes = vec![];
-    d.save_to(&mut bytes).unwrap();
-    let (p, m) = send(&ws, "large.pdf", &bytes);
-    let a = for_backend(&ws, &m, true);
-    assert!(
-        a.contains("300 pages")
-            && a.contains("short page ranges")
-            && a.contains(&format!("{p}.md"))
-            && a.contains("only for figures")
-            && a.contains("no extractable text")
-            && a.contains("at most 10 pages")
-            && a.len() < 500,
-        "{a}"
-    );
-    assert!(for_backend(&ws, &m, false).contains(".pdf.md"));
-    assert!(for_backend(&ws, &m, false).contains("300 pages"));
-    let md = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
-    assert!(md.contains("Page 300") && md.contains("no extractable text"));
-}
+
 #[test]
 fn pictures_and_source() {
     let (_t, ws) = workspace();
@@ -146,69 +403,27 @@ fn pictures_and_source() {
     assert!(stage(&ws, "bad.exe", b"\0").is_err());
     assert!(stage(&ws, "big.txt", &vec![1; 21 * 1024 * 1024]).is_err());
 }
-#[test]
-fn a_text_page_is_available_without_vision() {
-    let (_t, ws) = workspace();
-    let (p, m) = send(
-        &ws,
-        "sheet.pdf",
-        include_bytes!("fixtures/attachments/sheet.pdf"),
-    );
-    let text = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
-    assert!(text.contains("Datasheet"), "{text}");
-    assert!(for_backend(&ws, &m, true).contains("1 page."));
-    assert!(for_backend(&ws, &m, true).contains("sheet.pdf.md"));
-    std::fs::remove_file(ws.root.join(format!("{p}.md"))).unwrap();
-    assert!(for_backend(&ws, &m, true).contains("cannot read"));
-    assert!(!for_backend(&ws, &m, true).contains("Datasheet"));
-}
 
 #[test]
-fn only_the_people_words_name_the_chat_and_deleting_it_removes_the_original_and_copy() {
+fn only_the_people_words_name_the_chat_and_deleting_it_removes_the_original_and_library() {
     use prism_core::{config::TopicsConfig, topic_edit::Editor, topics::Topics};
     let (_t, ws) = workspace();
     let cfg = TopicsConfig::default();
     let mut t = Topics::open(&ws, &cfg, "claude", None).unwrap();
     let f = stage(&ws, "notes.csv", b"a,b").unwrap();
     let p = claim(&ws, &t.index.chat, &f).unwrap();
-    t.message_here(&modes::with_attachments(
-        Some(&ws),
-        std::slice::from_ref(&p),
-        "Compare parts",
-    ));
+    let m = modes::with_attachments(Some(&ws), std::slice::from_ref(&p), "Compare parts");
+    t.message_here(&m);
+    for_backend(&ws, &m, false);
+    let lib = ws
+        .dir()
+        .join("chats")
+        .join(&t.index.chat)
+        .join("library.docs");
+    assert!(lib.is_file());
     assert_eq!(t.index.name, "Compare parts");
     Editor::new(&ws, &cfg).delete_chat(&t.index.chat).unwrap();
-    assert!(!ws.root.join(&p).exists() && !ws.root.join(format!("{p}.md")).exists());
-}
-
-#[test]
-fn slide_order_and_image_references_follow_office_relationships() {
-    let (_t, ws) = workspace();
-    let deck = archive(&[
-        (
-            "ppt/presentation.xml",
-            r#"<presentation xmlns:r="r"><sldId id="2" r:id="b"/><sldId id="1" r:id="a"/></presentation>"#,
-        ),
-        (
-            "ppt/_rels/presentation.xml.rels",
-            r#"<rels><Relationship Id="a" Target="slides/slide1.xml"/><Relationship Id="b" Target="slides/slide2.xml"/></rels>"#,
-        ),
-        ("ppt/slides/slide1.xml", "<p><t>Last</t></p>"),
-        (
-            "ppt/slides/slide2.xml",
-            r#"<sp><p><t>Intro</t></p><blip embed="pic"/></sp>"#,
-        ),
-        (
-            "ppt/slides/_rels/slide2.xml.rels",
-            r#"<rels><Relationship Id="pic" Target="../media/diagram.png"/></rels>"#,
-        ),
-    ]);
-    let (p, _) = send(&ws, "ordered.pptx", &deck);
-    let text = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
-    assert!(
-        text.starts_with("# Intro") && text.contains("diagram.png"),
-        "{text}"
-    );
+    assert!(!ws.root.join(&p).exists() && !lib.exists());
 }
 
 #[test]

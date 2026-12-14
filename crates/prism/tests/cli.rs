@@ -5403,7 +5403,7 @@ fn pi_searches_an_attachment_without_system_ripgrep() {
             r#"tools = ["Read", "Edit", "Write", "Bash"]"#,
             r#"tools = ["Read", "Grep"]"#,
             1,
-        ),
+        ) + "\n[attachments]\nmode = \"markdown\"\n",
     );
     pi_model(&env);
     let ws = prism_core::workspace::Workspace::at(env.workspace());

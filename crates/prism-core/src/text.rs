@@ -49,6 +49,19 @@ pub fn local_clock_now() -> String {
 }
 
 /// A count with its noun: "1 message", "3 messages" (never "message(s)").
+/// Thousands separators: `194000` is `194,000`.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
