@@ -1113,6 +1113,9 @@ fn card_t() -> T {
     send(&mut t, "let us research TVs");
     t.wait_frame("echo let us research TVs");
     t.wait("the first turn's end", |a| !a.chat_busy());
+    // The session is idle as soon as its reader sees the result; the window keeps the turn's
+    // tokens (which decide the card) only when it handles that result, shown by its cost line.
+    t.wait_frame("— Cost");
     send(&mut t, "which audio mixer works with surround sound");
     t.wait_frame("This looks like a different subject from \"let us research TVs\"");
     t

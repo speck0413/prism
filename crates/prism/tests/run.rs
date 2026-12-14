@@ -1141,7 +1141,13 @@ fn mode_run_argv(mode: &str) -> (Vec<String>, String, String) {
     env.ok(&["run", "change the page title"]);
     (
         env.call(1),
-        env.workspace().display().to_string(),
+        // The folder the call runs in, as the system names it (on macOS the temp folder is
+        // under /private/var, which /var links to).
+        env.workspace()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string(),
         env.stdin(1),
     )
 }

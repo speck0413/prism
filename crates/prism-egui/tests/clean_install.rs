@@ -211,7 +211,7 @@ fn a_broken_program_does_not_turn_a_refusal_into_a_silent_failure() {
     let env = Env::new();
     env.init_workspace();
     hide_harnesses(&env);
-    std::env::set_var("PRISM_CLAUDE_BIN", "/bin/false");
+    std::env::set_var("PRISM_CLAUDE_BIN", "/usr/bin/false");
     let mut h = env.prism(env.config(true));
     wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
     type_into(&mut h, "Message", "a draft");
@@ -238,7 +238,7 @@ fn a_broken_program_does_not_turn_a_refusal_into_a_silent_failure() {
 fn an_unreadable_sign_in_check_is_not_a_signed_out_account() {
     let env = Env::new();
     env.init_workspace();
-    std::env::set_var("PRISM_CLAUDE_BIN", "/bin/true");
+    std::env::set_var("PRISM_CLAUDE_BIN", "/usr/bin/true");
     let mut h = env.prism(env.config(true));
     wait_until(&mut h, "checked", |h| h.state().stage_name() != "checking");
     assert_eq!(h.state().stage_name(), "main");

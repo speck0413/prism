@@ -2773,7 +2773,7 @@ fn open_with_local_model() -> (Env, egui_kittest::Harness<'static, prism_egui::A
     let env = Env::new();
     env.init_workspace();
     user_settings(&env, LOCAL);
-    std::env::set_var("PRISM_PI_BIN", "/bin/true");
+    std::env::set_var("PRISM_PI_BIN", "/usr/bin/true");
     env.sign_in();
     let mut h = env.prism(env.config(true));
     wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
