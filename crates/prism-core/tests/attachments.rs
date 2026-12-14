@@ -46,7 +46,12 @@ fn pdf(pages: usize, special: (usize, &str)) -> Vec<u8> {
             } else {
                 format!("Section {n} describes the board.")
             };
-            let content = format!("BT /F1 12 Tf 72 720 Td (Page {n} {words}) Tj ET");
+            // "<scan>" stands for a page with no text layer, as a scan has without OCR.
+            let content = if words == "<scan>" {
+                String::new()
+            } else {
+                format!("BT /F1 12 Tf 72 720 Td (Page {n} {words}) Tj ET")
+            };
             let c = d.add_object(Stream::new(dictionary! {}, content.into_bytes()));
             d.add_object(dictionary! {
                 "Type" => "Page", "Parent" => tree, "Contents" => c,
@@ -155,6 +160,23 @@ fn a_large_pdf_uploads_at_once_converts_in_the_background_and_is_found_by_page()
     assert_eq!(std::fs::read(&raw).unwrap(), bytes);
     assert!(std::fs::metadata(&raw).unwrap().permissions().readonly());
     std::fs::remove_dir_all(raw.parent().unwrap()).ok();
+}
+
+#[test]
+fn scanned_pages_say_when_the_ocr_models_are_missing() {
+    if std::env::var_os("DOCMILL_MODELS").is_some() {
+        return; // the models are present; nothing is missing
+    }
+    let (_t, ws) = workspace();
+    let f = stage(&ws, "scan.pdf", &pdf(2, (2, "<scan>"))).unwrap();
+    assert_eq!(
+        wait_ready(&ws, &f),
+        Status::Ready {
+            note: "scanned pages could not be read: OCR models missing".into()
+        }
+    );
+    let f = stage(&ws, "text.pdf", &pdf(2, (0, ""))).unwrap();
+    assert_eq!(wait_ready(&ws, &f), Status::Ready { note: String::new() });
 }
 
 #[test]

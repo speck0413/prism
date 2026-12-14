@@ -1221,9 +1221,11 @@ Markdown with page markers, the page/table/figure index and search terms).
   the temp folder and prints its path. Claude may run these without asking (`profile::COMMON`).
   The prompt text is `prompts/docs-library.md`; each file gets one line (`attached_doc`).
 - **OCR.** Scanned pages are read with the PP-OCR models when they ship beside the executable
-  (`ppocr/`, or `../share/prism/ppocr/` for the .deb; `$DOCMILL_MODELS` overrides). Without them
-  the chip says "scanned pages could not be read: OCR models missing". The packaging scripts fetch
-  them with `packaging/ocr-models.sh` (checked against their SHA-256); they are never in git.
+  (`ppocr/`, or `../share/prism/ppocr/` for the .deb and the per-user install; `$DOCMILL_MODELS`
+  overrides). Without them the chip says "scanned pages could not be read: OCR models missing". The
+  packaging scripts (portable archives, .deb, .app, Windows zip and installers) get them with
+  `packaging/ocr-models.sh`: downloaded from RapidOCR's release, or copied from
+  `$PRISM_OCR_MODELS`, and checked against their SHA-256 either way. They are never in git.
 
 ### Attachment arms (benchmark, dev only)
 

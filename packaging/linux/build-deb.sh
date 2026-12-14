@@ -11,6 +11,7 @@ pkg=$(mktemp -d); trap 'rm -rf "$pkg"' EXIT
 
 install -Dm0755 "$bin/prism" "$pkg/usr/bin/prism"
 install -Dm0755 "$bin/prism-gui" "$pkg/usr/bin/prism-gui"
+"$root/packaging/ocr-models.sh" "$pkg/usr/share/prism"
 install -d "$pkg/usr/share/doc/prism"
 if [ -f "$root/LICENSE" ]; then lic=$root/LICENSE; else lic=$root/packaging/LICENSE; fi
 install -Dm0644 "$lic" "$pkg/usr/share/doc/prism/copyright"

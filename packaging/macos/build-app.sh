@@ -15,6 +15,7 @@ app=$tmp/dmg/Prism.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 0755 "$bin/prism-gui" "$app/Contents/MacOS/prism-gui"
 install -m 0755 "$bin/prism" "$app/Contents/MacOS/prism"
+"$here/../ocr-models.sh" "$app/Contents/MacOS"
 
 icon_key=""
 if [ -f "$here/Prism.icns" ]; then

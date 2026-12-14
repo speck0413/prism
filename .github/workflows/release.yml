@@ -82,6 +82,7 @@ jobs:
           mkdir stage
           cp bin/prism.exe bin/prism-gui.exe packaging/windows/path.ps1 stage/
           if [ -f LICENSE ]; then cp LICENSE stage/LICENSE; else cp packaging/LICENSE stage/LICENSE; fi
+          packaging/ocr-models.sh stage
       - name: Portable zip
         if: runner.os == 'Windows'
         shell: pwsh
@@ -89,6 +90,7 @@ jobs:
           $name = "prism-$env:VERSION-windows-x86_64"
           New-Item -ItemType Directory -Force -Path "zip/$name" | Out-Null
           Copy-Item stage/prism.exe, stage/prism-gui.exe, stage/LICENSE "zip/$name/"
+          Copy-Item -Recurse stage/ppocr "zip/$name/"
           Compress-Archive -Path "zip/$name" -DestinationPath "dist/$name.zip"
       - name: Ensure makensis
         if: runner.os == 'Windows'
