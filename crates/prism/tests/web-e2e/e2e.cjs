@@ -871,6 +871,37 @@ let page;
     await shot(page, 'chat-thinking-done');
     check(await log.locator('details.app-thinking').count() === thinkingBefore + 1, 'a turn without thinking shows none');
 
+    // A usage limit: the chat is held, in the kit's purple (never the red of an error), with its
+    // reset words, in the header, the menu and the dashboard; the next message ends the hold.
+    const resetsAt = Math.floor(Date.now() / 1000) + 3 * 3600;
+    fs.writeFileSync(`${D}/tools.limit`, lines([{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt } }]));
+    await box.fill('limit');
+    await box.press('Enter');
+    await log.getByText('done limit').waitFor({ timeout: 20000 });
+    const held = page.locator('#chat-status .ui-status[data-status=usage]');
+    await held.waitFor({ timeout: 10000 });
+    const heldWords = (await held.innerText()).trim();
+    check(/^Held by a usage limit, until \d{1,2}:\d\d$/.test(heldWords), `the header says it is held, with the reset (${heldWords})`);
+    const heldInk = await held.evaluate((el) => getComputedStyle(el).color);
+    const redInk = await page.evaluate(() => { const p = document.createElement('span'); p.dataset.status = 'error'; p.className = 'ui-status'; document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; });
+    check(heldInk !== redInk, `held is not drawn in the error colour (${heldInk} vs ${redInk})`);
+    check(await log.locator('.app-note.error, .app-note[data-status=error]').filter({ hasText: 'usage limit' }).count() === 0, 'the limit is not shown as a red error');
+    await shot(page, 'chat-held');
+    await openMenu();
+    await menu.locator('.app-navchat[data-status=usage]').first().waitFor({ timeout: 10000 });
+    check(true, 'the chat list marks the held chat purple');
+    await menu.locator('.app-navtop', { hasText: 'Home' }).click();
+    const heldCard = page.locator('.app-card[data-state=held][data-status=usage]', { hasText: 'demo' });
+    await heldCard.waitFor({ timeout: 10000 });
+    check((await heldCard.innerText()).includes('Held by a usage limit'), 'the dashboard card says held by a usage limit');
+    await shot(page, 'home-held');
+    await openProject('demo');
+    await box.fill('limit over');
+    await box.press('Enter');
+    await log.getByText('echo limit over').waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor();
+    check(await page.locator('#chat-status .ui-status[data-status=usage]').count() === 0, 'the next message ends the hold');
+
     // Modes: Ask by default, Code and Plan beside the model; /ask, /code and /plan do the same.
     const modeChip = page.locator('#mode-chip');
     check((await modeChip.innerText()).trim().startsWith('Ask'), 'a chat is in Ask mode');

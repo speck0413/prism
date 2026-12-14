@@ -292,8 +292,8 @@ async function navLoad() {
   }));
   if (mine === navSeq && !$('#nav').hidden) renderNav();
 }
-// Running yellow, needs you red, failed red, the rest grey.
-const NAV_STATE = { running: 'running', needs_you: 'needsYou', failed: 'error' };
+// Running yellow, needs you red, failed red, held by a usage limit purple, the rest grey.
+const NAV_STATE = { running: 'running', needs_you: 'needsYou', failed: 'error', held: 'usage' };
 function renderNav() {
   const el = $('#nav');
   const here = chat.topics && chat.topics.chat;
@@ -324,7 +324,7 @@ function renderNav() {
         const many = (c.threads || []).length > 1 || (cur0 && topicCount() > 1);
         const copen = many && nav.open.has(key);
         const cur = p.path === chat.path && (c.id === here || (c.session && c.session === chat.id));
-        const st = c.state === 'running' ? 'running' : 'waiting';
+        const st = c.state === 'running' ? 'running' : c.state === 'held' || (cur && chat.limit != null) ? 'usage' : 'waiting';
         return h('div', { class: 'app-navgroup' },
           h('div', { class: 'app-navrow' }, many ? fold(key, c.title) : h('span', { class: 'app-fold-gap' }),
             item(c.title, 'app-navchat', cur && app.tab === 'chat', st, () => navChat(p.path, c))),
@@ -570,15 +570,16 @@ const STATE = {
   needs_you: { word: 'Needs you', icon: 'person', status: 'needsYou', rank: 0 },
   failed: { word: 'Failed', icon: 'error', status: 'error', rank: 1 },
   running: { word: 'Running', icon: 'running', status: 'running', rank: 2 },
-  idle: { word: 'Idle', icon: 'idle', status: 'waiting', rank: 3 },
-  unknown: { word: 'Unknown', icon: 'info', status: 'waiting', rank: 4 },
-  missing: { word: 'Folder not found', icon: 'warning', status: 'waiting', rank: 5 },
+  held: { word: 'Held by a usage limit', icon: 'idle', status: 'usage', rank: 3 },
+  idle: { word: 'Idle', icon: 'idle', status: 'waiting', rank: 4 },
+  unknown: { word: 'Unknown', icon: 'info', status: 'waiting', rank: 5 },
+  missing: { word: 'Folder not found', icon: 'warning', status: 'waiting', rank: 6 },
 };
 const REASON = {
   sign_in: ['Signed out', 'lock'], connection_lost: ['Connection lost', 'link'], choose: ['Run stopped', 'person'],
 };
 const FILTERS = [
-  ['all', 'All'], ['needs_you', 'Needs you'], ['failed', 'Failed'], ['running', 'Running'], ['idle', 'Idle'], ['missing', 'Not found'],
+  ['all', 'All'], ['needs_you', 'Needs you'], ['failed', 'Failed'], ['running', 'Running'], ['held', 'Held'], ['idle', 'Idle'], ['missing', 'Not found'],
 ];
 
 async function loadProjects() {
@@ -609,7 +610,7 @@ async function loadProjects() {
 
 function activity(s) {
   if (s.state === 'needs_you' && s.needs_you_reason === 'sign_in') return 'Claude needs you to sign in';
-  if (s.detail && ['unknown', 'needs_you', 'running'].includes(s.state)) return s.detail.replace(/`/g, '');
+  if (s.detail && ['unknown', 'needs_you', 'running', 'held'].includes(s.state)) return s.detail.replace(/`/g, '');
   if (s.state === 'running') return 'Claude is working';
   if (s.state === 'idle') return 'Nothing running';
   return '';
@@ -651,7 +652,7 @@ function renderHome() {
   const count = (f) => (f === 'all' ? all.length : all.filter((s) => s.state === f).length);
   const q = app.search.trim().toLowerCase();
   const shown = all.filter((s) => (app.filter === 'all' || s.state === app.filter) && (!q || s.name.toLowerCase().includes(q)));
-  const chips = FILTERS.filter(([f]) => f !== 'missing' || count(f) > 0 || app.filter === f).map(([f, label]) =>
+  const chips = FILTERS.filter(([f]) => (f !== 'missing' && f !== 'held') || count(f) > 0 || app.filter === f).map(([f, label]) =>
     h('button', {
       class: 'ui-btn app-chip', type: 'button', 'aria-pressed': String(app.filter === f),
       onclick: () => { app.filter = f; renderHome(); },
@@ -1544,6 +1545,8 @@ function status() {
   // A local server with one slot is serving another chat: this one waits its turn.
   else if (chat.status && chat.status.startsWith('busy:')) { word = `${chat.status.slice(5)} busy, waiting for its turn`; st = 'running'; }
   else if (chat.busy) { word = 'Working'; st = 'running'; }
+  // Held by a usage limit (purple), with its reset words when the harness gave them.
+  else if (chat.limit != null) { word = chat.limit ? `Held by a usage limit, ${chat.limit}` : 'Held by a usage limit'; st = 'usage'; }
   // The setup card asks for a harness: the header says so too (never "Not started" or "Ready").
   else if (chat.el?.querySelector('.app-install')) { word = chatWords.install.need; st = 'needsYou'; }
   else if (chat.id) { word = 'Ready'; st = 'waiting'; }
@@ -1577,7 +1580,7 @@ function resetChat(path, want) {
     path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], waiting: false, attached: false,
     starting: false, progress: null, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], drafts: [], restored: false, pick: null, modelError: null, reopened: false,
     want: want || 'auto', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
-    changed: new Set(), shared: new Set(), mode: 'ask', modeWant: null,
+    changed: new Set(), shared: new Set(), mode: 'ask', modeWant: null, limit: null,
     turn: null, turnTexts: [], lastGroup: null, checkpoints: new Map(),
     curTurn: null, editing: null, follow: false, quietDone: false, window: null,
   });
@@ -2570,9 +2573,23 @@ function dropPartial() {
   cancelAnimationFrame(chat.frame); chat.frame = 0;
 }
 
+// The reset of a usage limit in words, as the core says it: "until 6:50" (local time; with the
+// date when it is a day away), the harness's own "Resets ..." words, or nothing.
+function limitWords(e) {
+  if (e.resets_at) {
+    const d = new Date(e.resets_at * 1000);
+    const clock = `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+    if (d.getTime() - Date.now() <= 20 * 3600 * 1000) return `until ${clock}`;
+    const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    return `until ${day} ${clock}`;
+  }
+  return (e.resets || '').replace(/\.$/, '');
+}
+
 function onEvent(e) {
   switch (e.type) {
     case 'user': {
+      if (chat.limit != null) { chat.limit = null; status(); }
       const mine = e.cid && chat.own.has(e.cid);
       const files = e.files || [];
       for (const f of files) { const r = relPath(f); if (r) chat.shared.add(r); }
@@ -2783,7 +2800,12 @@ function onEvent(e) {
       else if (e.is_error) note("That didn't work. Try sending it again.", true, e.result || null);
       break;
     case 'rate_limit':
-      if (e.status !== 'allowed' && e.status !== 'allowed_warning') note("You've reached a usage limit for now. Try again a little later.", true);
+      // Said in words only; the header and the lists show the held state (purple, not an error).
+      if (e.status !== 'allowed' && e.status !== 'allowed_warning') note("You've reached a usage limit for now. Try again a little later.", false);
+      break;
+    case 'unavailable':
+      // Only a usage limit holds the chat; an unreachable server is the fallback card's business.
+      if (e.reason === 'usage_limit') { chat.limit = limitWords(e); status(); navLoad(); }
       break;
     case 'compacted':
       note('The conversation was shortened to keep going.');
