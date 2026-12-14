@@ -22,8 +22,12 @@ impl Workspace {
 
     /// Find the workspace by walking up from `start`.
     pub fn find(start: &Path) -> Result<Self> {
-        for p in start.ancestors() {
-            // A folder from before the rename: move it (and its config file) once.
+        // The nearest folder with `.prism/`, or with a folder from before the rename. Only that
+        // root is migrated (its folder and config file move once), never a parent's.
+        let root = start
+            .ancestors()
+            .find(|p| p.join(DIR).is_dir() || p.join(LEGACY_DIR).is_dir());
+        if let Some(p) = root {
             if crate::compat::adopt_dir(&p.join(LEGACY_DIR), &p.join(DIR)) {
                 let _ = std::fs::rename(
                     p.join(DIR).join("harness.toml"),
@@ -31,7 +35,7 @@ impl Workspace {
                 );
             }
         }
-        match start.ancestors().find(|p| p.join(DIR).is_dir()) {
+        match root.filter(|p| p.join(DIR).is_dir()) {
             Some(root) => Ok(Self::at(root)),
             None => bail!(
                 "no {DIR}/ found in {} or any parent; run `prism init`",
@@ -137,6 +141,19 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join(DIR)).unwrap();
         Workspace::find(tmp.path()).unwrap();
         assert!(tmp.path().join(".harness").is_dir());
+    }
+
+    #[test]
+    fn find_migrates_only_the_chosen_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".harness")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("a").join(DIR)).unwrap();
+        let ws = Workspace::find(&nested).unwrap();
+        assert_eq!(ws.root, tmp.path().join("a"));
+        assert!(tmp.path().join(".harness").is_dir(), "a parent is left alone");
+        assert!(!tmp.path().join(DIR).exists());
     }
 
     #[test]
