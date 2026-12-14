@@ -18,7 +18,7 @@ pub fn probe_pid(pid: u32) -> std::io::Result<bool> {
     {
         windows_probe(pid)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     unix_probe(pid)
 }
 
@@ -53,7 +53,7 @@ fn windows_probe(pid: u32) -> std::io::Result<bool> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn unix_probe(pid: u32) -> std::io::Result<bool> {
     if std::path::Path::new("/proc/self").exists() {
         let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
@@ -67,18 +67,42 @@ fn unix_probe(pid: u32) -> std::io::Result<bool> {
             .map_or("", |(_, rest)| rest.trim_start());
         return Ok(!(state.starts_with('Z') || state.starts_with('X')));
     }
-    let out = std::process::Command::new("kill")
-        .env("LC_ALL", "C")
-        .args(["-0", &pid.to_string()])
-        .output()?;
-    if out.status.success() {
-        return Ok(true);
-    }
-    let reason = String::from_utf8_lossy(&out.stderr);
-    if reason.contains("No such process") {
+    // No /proc (macOS, the BSDs): ask the kernel. The `kill -0` command this replaces did not
+    // report an id that no process has as gone, and took an ended, unreaped process for running.
+    let Ok(id) = libc::pid_t::try_from(pid) else {
+        return Ok(false);
+    };
+    if id <= 0 {
+        // 0 and negative ids name process groups, never one process.
         return Ok(false);
     }
-    Err(std::io::Error::other(reason.into_owned()))
+    if unsafe { libc::kill(id, 0) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::ESRCH) => Ok(false),
+            // It exists, but belongs to someone this process may not signal.
+            Some(libc::EPERM) => Ok(true),
+            _ => Err(e),
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                id,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if got == size && info.pbi_status == libc::SZOMB {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn lock_path(ws: &Workspace) -> PathBuf {
