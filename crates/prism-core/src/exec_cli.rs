@@ -313,6 +313,7 @@ fn parse(line: &str) -> Vec<Event> {
                     .or_else(|| e["message"].as_str())
                     .or_else(|| v["message"].as_str())
                     .unwrap_or_default();
+                events.extend(usage_limit(e, message));
                 if kind == "error" && e.is_null() {
                     events.push(Event::Error {
                         message: message.into(),
@@ -332,6 +333,34 @@ fn parse(line: &str) -> Vec<Event> {
         events
     })
 }
+/// A usage limit, read from what each CLI really reports (see docs/BACKENDS.md). OpenCode: its
+/// structured `APIError` with `data.statusCode` 429. Codex reports no error code in `exec --json`,
+/// only the message of its usage-limit error ("You've hit your usage limit. ... or try again at
+/// <time>."), whose opening words are matched; the reset is kept as the words given.
+fn usage_limit(error: &Value, message: &str) -> Option<Event> {
+    let coded = error["name"] == "APIError" && error["data"]["statusCode"].as_u64() == Some(429);
+    let codex = message
+        .to_ascii_lowercase()
+        .replace('\u{2019}', "'")
+        .starts_with("you've hit your usage limit");
+    if !coded && !codex {
+        return None;
+    }
+    let resets = message
+        .split_once("try again at ")
+        .map(|(_, t)| t.trim().trim_end_matches('.').to_string())
+        .unwrap_or_default();
+    Some(Event::Unavailable {
+        reason: crate::fallback::USAGE_LIMIT.into(),
+        resets_at: None,
+        resets,
+        detail: if error.is_null() {
+            message.into()
+        } else {
+            error.to_string()
+        },
+    })
+}
 fn result(id: String, output: &Value, is_error: bool) -> Event {
     let text = word(output);
     Event::ToolResult {
@@ -339,5 +368,47 @@ fn result(id: String, output: &Value, is_error: bool) -> Event {
         is_error,
         chars: text.chars().count(),
         preview: text.chars().take(300).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unavailable(line: &str) -> Option<(String, String)> {
+        parse(line).into_iter().find_map(|e| match e {
+            Event::Unavailable { reason, resets, .. } => Some((reason, resets)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn codexs_usage_limit_is_unavailable_with_its_reset_words() {
+        let failed = r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at Dec 20th, 2026 3:42 PM."}}"#;
+        assert_eq!(
+            unavailable(failed),
+            Some(("usage_limit".into(), "Dec 20th, 2026 3:42 PM".into()))
+        );
+        let plain = r#"{"type":"error","message":"You've hit your usage limit."}"#;
+        assert_eq!(
+            unavailable(plain),
+            Some(("usage_limit".into(), String::new()))
+        );
+        // Another failure is not a usage limit.
+        assert_eq!(
+            unavailable(r#"{"type":"turn.failed","error":{"message":"stream disconnected"}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn opencodes_429_api_error_is_unavailable() {
+        let limited = r#"{"type":"error","error":{"name":"APIError","data":{"message":"Rate limit reached","statusCode":429,"isRetryable":true}}}"#;
+        assert_eq!(
+            unavailable(limited),
+            Some(("usage_limit".into(), String::new()))
+        );
+        let other = r#"{"type":"error","error":{"name":"APIError","data":{"message":"boom","statusCode":500}}}"#;
+        assert_eq!(unavailable(other), None);
     }
 }

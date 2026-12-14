@@ -98,6 +98,11 @@ it. What each backend relies on, as recorded:
   502, 503, 504 `unreachable`) and a server it cannot reach as `Connection error.` (its OpenAI
   client's fixed message; `unreachable`). Recorded against a closed port and a server answering
   429.
+- **codex, opencode** (`exec_cli.rs`): OpenCode's `error` event carries its `APIError`
+  (`error.data.statusCode`; 429 is `usage_limit`). Codex's `exec --json` gives only a message, so
+  a failure whose message opens with `You've hit your usage limit` (the text in the codex binary;
+  its `or try again at <time>.` tail is kept as the reset words) is `usage_limit`. Not confirmed
+  against a real limit hit: a Codex machine-readable reset, OpenCode's retry-after header.
 
 ## agy wire format (agy 1.5.28)
 `agy --output-format stream-json --input-format stream-json --disable-slash-commands
