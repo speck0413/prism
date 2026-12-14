@@ -3151,7 +3151,7 @@ async function loadSettings() {
   const path = app.project;
   if (settings.path !== path) Object.assign(settings, { path, data: null, checkup: null, selftest: null, draft: {}, errors: {}, failed: false });
   try {
-    const [d, c, m] = await Promise.all([rpc.call('settings.get', { path }), rpc.call('checkup', { path }), rpc.call('chat.choices', { path })]);
+    const [d, c, m] = await Promise.all([rpc.call('settings.get', { path }), rpc.call('checkup', { path, model: (path === chat.path ? pick() : pick(path)).model }), rpc.call('chat.choices', { path })]);
     if (path !== app.project) return;
     for (const line of c.lines) {
       const tool = chatWords.install.tools.find(t => line.fix?.id === 'install_' + t.key);

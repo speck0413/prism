@@ -118,7 +118,7 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 | `git.diff` | `path`, `file`?, `full`? | `{diff, cut}`: unified diff of the working tree against the last commit (HEAD) of one file or of everything, untracked files included (a new file reads as added lines); `full` gives the whole file as context |
 | `git.log` | `path` | `{commits:[{hash,short,author,time,subject}]}`: the last 30 |
 | `git.show` | `path`, `commit` | `{hash,author,time,subject,body,diff,cut}` |
-| `checkup` | `path` | `{lines:[{level: ok/warn/problem, text, fix: {id, label}\|null}]}`: Check setup in plain words with the one action per problem |
+| `checkup` | `path`, `model`? (the chat's pick: the lines name its harness) | `{lines:[{level: ok/warn/problem, text, fix: {id, label}\|null}]}`: Check setup in plain words with the one action per problem |
 | `checkup.selftest` | `path` | the same lines for the sandbox self test (the first time takes up to a minute) |
 | `settings.get` | `path` | prism.toml as data (`config`), `show_models`, `model`, and the lists `mcp`, `agents`, `skills`, `extensions` (with each code's sha-256 and `trusted`/`untrusted`/`failed`), `workflows`, `memory`, `models`; `host_signed_in` is the host's claude sign-in |
 | `settings.set` | `path`, `key` (`show_models`, `model`, `plan.model`, `plan.effort`, ...), `value` | `{message}` |

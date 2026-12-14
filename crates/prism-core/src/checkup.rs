@@ -156,6 +156,17 @@ pub static INSTALL_GUIDE: std::sync::LazyLock<InstallGuide> = std::sync::LazyLoc
 /// The lines for `ws`. `installed` and `signed_in` come from the caller (the window already asks
 /// `claude auth status`; `None` = not known yet).
 pub fn run(ws: &Workspace, installed: bool, signed_in: Option<bool>) -> Vec<Line> {
+    run_for(ws, None, installed, signed_in)
+}
+
+/// [`run`] for the harness of `model` (a chat's own pick; `None` or Auto: the project's), so
+/// Check setup names the program that chat needs. `installed` and `signed_in` are Claude Code's.
+pub fn run_for(
+    ws: &Workspace,
+    model: Option<&str>,
+    installed: bool,
+    signed_in: Option<bool>,
+) -> Vec<Line> {
     let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
     let line = |level, text: String, fix: Option<(Fix, &str)>| Line {
         level,
@@ -164,12 +175,12 @@ pub fn run(ws: &Workspace, installed: bool, signed_in: Option<bool>) -> Vec<Line
     };
     let mut out = Vec::new();
     let cfg = Config::load(ws).unwrap_or_default();
-    let tool = chat_tool(&cfg, None);
+    let tool = chat_tool(&cfg, model);
     if let Some(tool) = tool {
         let found = if tool.key == "claude" {
             installed
         } else {
-            crate::discovery::installed(tool.key)
+            crate::discovery::installed_for(&cfg, tool.key)
         };
         if found {
             out.push(line(
@@ -408,5 +419,28 @@ mod tests {
             .unwrap();
         assert_eq!(check.level, Level::Ok);
         assert!(lines.iter().any(|l| l.text.contains("sandbox")));
+    }
+
+    #[test]
+    fn a_chat_on_another_harness_is_checked_for_that_harness() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::init::init(tmp.path()).unwrap();
+        let ws = Workspace::at(tmp.path());
+        // Claude Code is fine; the chat runs on OpenCode, so that is what the first line names.
+        let lines = run_for(&ws, Some("opencode:opencode/free"), true, Some(true));
+        assert!(lines[0].text.contains("OpenCode"), "{lines:?}");
+        assert!(
+            !lines.iter().any(|l| l.text.contains("Claude")),
+            "{lines:?}"
+        );
+        if lines[0].level == Level::Problem {
+            assert_eq!(
+                lines[0].fix.as_ref().map(|f| f.0),
+                Some(Fix::Install(installer("opencode").unwrap()))
+            );
+        }
+        // Auto is the project's own harness.
+        let auto = run_for(&ws, Some("auto"), true, Some(true));
+        assert_eq!(auto, run(&ws, true, Some(true)));
     }
 }

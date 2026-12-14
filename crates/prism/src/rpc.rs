@@ -1672,11 +1672,13 @@ fn checkup_lines(lines: Vec<prism_core::checkup::Line>) -> Value {
     json!({ "lines": lines })
 }
 
+/// `model`: the chat's own pick, so the lines name the harness that chat runs on.
 fn checkup(c: &Call) -> Res {
     let ws = c.ws()?;
+    let model = c.opt_str("model")?;
     let claude = Config::load(&ws)
         .ok()
-        .and_then(|cfg| prism_core::checkup::chat_tool(&cfg, None))
+        .and_then(|cfg| prism_core::checkup::chat_tool(&cfg, model))
         .filter(|tool| tool.key == "claude")
         .map(|_| claude_info(Some(&ws)));
     let installed = claude.as_ref().is_none_or(|i| i.version.is_some());
@@ -1684,8 +1686,8 @@ fn checkup(c: &Call) -> Res {
         .as_ref()
         .filter(|i| i.version.is_some())
         .and_then(|i| c.shared.signed_in(i));
-    Ok(checkup_lines(prism_core::checkup::run(
-        &ws, installed, signed_in,
+    Ok(checkup_lines(prism_core::checkup::run_for(
+        &ws, model, installed, signed_in,
     )))
 }
 
