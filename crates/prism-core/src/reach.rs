@@ -199,7 +199,39 @@ mod tests {
         assert!(a.is_some());
         assert!(take_at(&path, "chat b").unwrap().is_none());
         drop(a);
-        assert!(take_at(&path, "chat b").unwrap().is_some());
+        assert!(free_soon(&path));
+    }
+
+    /// The lock file is opened close-on-exec, so a long-lived child (an agent, a model server)
+    /// started while a slot is held does not keep the slot busy after it is dropped.
+    #[test]
+    fn a_child_started_while_a_slot_is_held_does_not_keep_it_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slots").join("y.lock");
+        let a = take_at(&path, "chat a").unwrap();
+        assert!(a.is_some());
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        drop(a);
+        let free = free_soon(&path);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(free, "a running child kept the slot busy");
+    }
+
+    /// A slot counts as free once it can be taken. The lock is released when the last copy of
+    /// the descriptor closes, and another test thread forking at this very moment can hold a copy
+    /// for the instant between fork and exec, so look again for a moment before giving up.
+    fn free_soon(path: &std::path::Path) -> bool {
+        for _ in 0..200 {
+            if take_at(path, "chat b").unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
     }
 
     #[test]
