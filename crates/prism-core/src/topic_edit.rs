@@ -328,6 +328,7 @@ impl<'a> Editor<'a> {
     }
 
     pub fn rename_topic(&self, chat: &str, topic: &str, label: &str) -> Result<()> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let label = label.trim();
         if label.is_empty() {
             bail!("a topic needs a name");
@@ -354,6 +355,7 @@ impl<'a> Editor<'a> {
     }
 
     pub fn rename_chat(&self, chat: &str, name: &str) -> Result<()> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let name = name.trim();
         if name.is_empty() {
             bail!("a chat needs a name");
@@ -365,6 +367,7 @@ impl<'a> Editor<'a> {
 
     /// The chat's folder goes, and any other chat's import of its topics.
     pub fn delete_chat(&self, chat: &str) -> Result<()> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let dir = chats_dir(self.ws).join(chat);
         if !dir.join("index.json").exists() {
             bail!("no such chat");
@@ -386,6 +389,7 @@ impl<'a> Editor<'a> {
 
     /// A new, empty topic in `chat` (the chat's current topic stays). Its id.
     pub fn new_topic(&self, chat: &str, label: &str) -> Result<String> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
         let backend = backend_of(&idx);
         let id = add_thread(&mut idx, label.trim(), &backend);
@@ -397,6 +401,7 @@ impl<'a> Editor<'a> {
 
     /// Let `into` search the topic `topic` of `from` (access only, as `/topic:import`).
     pub fn import_topic(&self, into: &str, from: &str, topic: &str) -> Result<()> {
+        let _held = crate::topics::lock_chats(self.ws, &[into])?;
         if into == from {
             bail!("that topic is in this chat already");
         }
@@ -417,6 +422,11 @@ impl<'a> Editor<'a> {
         picked: &[usize],
         to: Target,
     ) -> Result<Done> {
+        let target = match &to {
+            Target::Topic { chat, .. } | Target::NewTopic { chat, .. } => Some(chat.as_str()),
+            _ => None,
+        };
+        let _held = crate::topics::lock_chats(self.ws, &[chat, target.unwrap_or(chat)])?;
         let mut open = Open { list: Vec::new() };
         let src = open.get(self.ws, chat)?.clone();
         if src.thread(topic).is_none() {
@@ -506,6 +516,7 @@ impl<'a> Editor<'a> {
     /// Every message of `from` goes to `into` (same chat), `into`'s brief is written again, and
     /// `from` is gone (links and `/topic:back` follow to `into`).
     pub fn merge_topic(&self, chat: &str, from: &str, into: &str) -> Result<Done> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         if from == into {
             bail!("that is the same topic");
         }
@@ -547,6 +558,7 @@ impl<'a> Editor<'a> {
     /// The whole topic goes to chat `to` as a new topic there (same name and brief, a fresh
     /// session: the moved messages reach the agent by search).
     pub fn move_topic(&self, chat: &str, topic: &str, to: &str) -> Result<Done> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat, to])?;
         if chat == to {
             bail!("that topic is in this chat already");
         }
@@ -566,6 +578,7 @@ impl<'a> Editor<'a> {
     /// The topic becomes a chat of its own (walled off like any chat: it sees only what was in
     /// the topic). Where it went.
     pub fn extract_topic(&self, chat: &str, topic: &str) -> Result<Done> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let label = Index::load(self.ws, chat)
             .and_then(|i| i.thread(topic).map(|t| t.label.clone()))
             .context("no such topic")?;
@@ -573,6 +586,7 @@ impl<'a> Editor<'a> {
     }
 
     fn take_topic(&self, chat: &str, topic: &str, to: Target) -> Result<Done> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let all: Vec<usize> = (0..turns(&self.blocks(chat, topic)).count()).collect();
         let files = Index::load(self.ws, chat)
             .and_then(|i| i.thread(topic).map(|t| t.files.clone()))
@@ -631,6 +645,7 @@ impl<'a> Editor<'a> {
     /// one up to the turn before (`fork_from`) when that turn's message id is known, else it
     /// starts fresh. What was cut: the turns, oldest first.
     pub fn rewind(&self, chat: &str, topic: &str, n: usize) -> Result<Cut> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
         let backend = idx.thread(topic).context("no such topic")?.backend.clone();
         let blocks = self.blocks(chat, topic);
@@ -682,6 +697,7 @@ impl<'a> Editor<'a> {
     /// original stays as it is. Its session forks the original's at that turn's message when
     /// the id is known; otherwise it is pointed at its own copy of the messages.
     pub fn branch_chat(&self, chat: &str, topic: &str, n: usize) -> Result<Done> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let src = Index::load(self.ws, chat).context("no such chat")?;
         let thread = src.thread(topic).context("no such topic")?.clone();
         let blocks = self.blocks(chat, topic);
@@ -738,6 +754,7 @@ impl<'a> Editor<'a> {
     /// Hand the topic off in place: a note in its file, and its next session starts fresh from
     /// the note (`seed`); what was said stays in the file.
     pub fn hand_off_here(&self, chat: &str, topic: &str, note: &str) -> Result<()> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
         idx.thread(topic).context("no such topic")?;
         let note = &safe_note(note);
@@ -766,6 +783,7 @@ impl<'a> Editor<'a> {
     /// A new chat that starts from the topic's handoff note: the note rides with its first
     /// message, and the old topic is imported (readable, never pasted). The original is kept.
     pub fn hand_off_new(&self, chat: &str, topic: &str, note: &str) -> Result<Done> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let src = Index::load(self.ws, chat).context("no such chat")?;
         let thread = src.thread(topic).context("no such topic")?.clone();
         let note = &safe_note(note);
@@ -799,6 +817,7 @@ impl<'a> Editor<'a> {
     }
 
     pub fn delete_topic(&self, chat: &str, topic: &str) -> Result<()> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
         idx.thread(topic).context("no such topic")?;
         remove_thread(&mut idx, topic, None);
@@ -1293,5 +1312,29 @@ mod tests {
         // The chat's only topic left: the chat is on a fresh, empty topic now.
         assert!(matches!(r.switch, Some(crate::topics::Switch::Fresh)));
         assert!(t.command("/msg:move 9 to 1").unwrap().say[0].contains("No such message"));
+    }
+
+    #[test]
+    fn two_writers_editing_one_chat_lose_no_update() {
+        let (_d, ws, cfg) = setup();
+        let c = chat(&ws, &cfg, &[("alpha", &[("one", "1")])]);
+        let ws = std::sync::Arc::new(ws);
+        let cfg = std::sync::Arc::new(cfg);
+        let writers: Vec<_> = (0..2)
+            .map(|w| {
+                let (ws, cfg, c) = (ws.clone(), cfg.clone(), c.clone());
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        Editor::new(&ws, &cfg)
+                            .new_topic(&c, &format!("w{w}-{i}"))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert_eq!(Index::load(&ws, &c).unwrap().threads.len(), 1 + 50);
     }
 }

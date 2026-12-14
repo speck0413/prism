@@ -179,6 +179,7 @@ impl Index {
     pub fn save(&self, ws: &Workspace) -> Result<()> {
         let path = Self::path(ws, &self.chat);
         std::fs::create_dir_all(path.parent().context("no folder")?)?;
+        let _held = lock_chats(ws, &[&self.chat])?;
         write_whole(&path, serde_json::to_string_pretty(self)?.as_bytes())?;
         Ok(())
     }
@@ -696,6 +697,53 @@ fn held_session(ws: &Workspace, index: &Index) -> Option<String> {
 
 pub fn topic_file_rel(chat: &str, thread: &str) -> String {
     format!(".prism/chats/{chat}/topics/{thread}.md")
+}
+
+thread_local! {
+    static HELD: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The per-chat locks of a read-modify-write of chat indexes, released when dropped.
+pub(crate) struct ChatLocks(Vec<(PathBuf, std::fs::File)>);
+
+impl Drop for ChatLocks {
+    fn drop(&mut self) {
+        for (path, file) in self.0.drain(..) {
+            let _ = file.unlock();
+            HELD.with_borrow_mut(|h| h.retain(|p| *p != path));
+        }
+    }
+}
+
+/// Take the exclusive lock of each of `chats` (an OS file lock beside the chat's index, released
+/// when its process dies), so that a window's topic edit and a running holder's save never
+/// interleave their read-modify-write of one index, in this process or across processes. Chats
+/// are taken in name order, so two callers cannot wait on each other; one this thread already
+/// holds is skipped, so an edit may call another. A chat with no folder yet has nothing to lock.
+pub(crate) fn lock_chats(ws: &Workspace, chats: &[&str]) -> Result<ChatLocks> {
+    let mut names: Vec<&str> = chats.to_vec();
+    names.sort_unstable();
+    names.dedup();
+    let mut held = ChatLocks(Vec::new());
+    for chat in names {
+        let dir = chats_dir(ws).join(chat);
+        let path = dir.join("index.json.lock");
+        if !dir.is_dir() || HELD.with_borrow(|h| h.contains(&path)) {
+            continue;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("locking chat {chat}"))?;
+        file.lock()
+            .with_context(|| format!("locking chat {chat}"))?;
+        HELD.with_borrow_mut(|h| h.push(path.clone()));
+        held.0.push((path, file));
+    }
+    Ok(held)
 }
 
 pub(crate) fn topic_file(ws: &Workspace, chat: &str, thread: &str) -> PathBuf {
