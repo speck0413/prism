@@ -1377,9 +1377,9 @@ function chatView() {
         box,
         h('div', { class: 'app-composer-row' },
           h('input', { type: 'file', id: 'file-input', multiple: true, accept: 'image/*,*/*', hidden: true, 'aria-hidden': 'true', tabindex: '-1',
-            onchange: (e) => { attachFiles([...e.target.files]); e.target.value = ''; } }),
+            onchange: (e) => { messageFocus(); attachFiles([...e.target.files]); e.target.value = ''; } }),
           h('input', { type: 'file', id: 'shot-input', accept: 'image/*', hidden: true, 'aria-hidden': 'true', tabindex: '-1',
-            onchange: (e) => { attachFiles([...e.target.files]); e.target.value = ''; } }),
+            onchange: (e) => { messageFocus(); attachFiles([...e.target.files]); e.target.value = ''; } }),
           h('button', { class: 'ui-btn ui-btn-quiet app-attach', type: 'button', id: 'attach-btn', 'aria-label': 'Attach or point', onclick: attachSheet }, icon('plus')),
           h('button', { class: 'ui-btn ui-btn-quiet app-modelchip', type: 'button', id: 'model-chip', onclick: modelSheet },
             h('span', { class: 'lbl' }, ''), h('span', { 'aria-hidden': 'true' }, '▾')),
@@ -1777,14 +1777,17 @@ function describeEl(el) {
 }
 // The + of the message box: what can go with the message.
 function attachSheet() {
+  // Closing the sheet puts the focus back on +; it goes to the message box, so Enter sends. On a
+  // touch screen only once a file is picked, so the keyboard does not cover the file picker.
   const row = (id, words, about, go) => h('button', { class: 'ui-menu-item app-choice', type: 'button', role: 'menuitem', id,
-    onclick: () => { $('#attach-sheet').close(); go(); } },
+    onclick: () => { $('#attach-sheet').close(); if (!matchMedia('(pointer: coarse)').matches) messageFocus(); go(); } },
     h('span', { class: 'app-choice-main' }, h('span', {}, words), h('span', { class: 'app-choice-cap' }, about)));
   sheet('attach-sheet', 'Add to your message', h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Add to your message' },
     row('attach-files', 'Attach photos or files', chatWords.limits, () => $('#file-input').click()),
     row('attach-shot', 'Attach a screenshot', 'A picture of what you see.', () => $('#shot-input').click()),
     row('attach-point', 'Point at something', 'Tap the part of the screen you mean.', pickElement)));
 }
+function messageFocus() { $('#message')?.focus({ preventScroll: true }); }
 // The next tap on the page chooses the element (and does nothing else).
 function pickElement() {
   toast('Tap the part of the screen you mean.');

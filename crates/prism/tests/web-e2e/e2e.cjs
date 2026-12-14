@@ -692,6 +692,21 @@ let page;
     git('check-ignore', '-q', saved[0]);
     check(true, 'the uploads are ignored by git');
 
+    // Attached through + and the file dialog: the focus goes back to the message box, so Enter
+    // sends (it never presses + again).
+    await box.fill('one more file');
+    await page.locator('#attach-btn').click();
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('menuitem', { name: /Attach photos or files/ }).click()]);
+    await chooser.setFiles({ name: 'enter.txt', mimeType: 'text/plain', buffer: Buffer.from('enter sends') });
+    await page.locator('#attached .app-chip[title="enter.txt"]').waitFor();
+    await page.waitForFunction(() => !document.querySelector('#attached .up'));
+    check(await page.evaluate(() => document.activeElement && document.activeElement.id) === 'message', 'after attaching, the message box has the focus');
+    await page.keyboard.press('Enter');
+    await log.locator('.app-msg.user', { hasText: 'one more file' }).waitFor({ timeout: 10000 });
+    check(await page.locator('#attach-sheet').count() === 0, 'Enter after attaching sends and does not open + again');
+    await log.getByText(/The user attached the file \.prism\/chats\/[^/]+\/uploads\/.*enter\.txt/).first().waitFor({ timeout: 20000 });
+    await shot(page, 'attach-enter-sends');
+
     // What the person sees travels with the message: a screenshot action, the device block, and an
     // element they pointed at.
     await page.locator('#attach-btn').click();
