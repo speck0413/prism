@@ -149,6 +149,13 @@ pub struct ChatState {
     slash_sel: usize,
     /// The text the command popup was closed on with Esc; it stays closed until the text changes.
     slash_closed: Option<String>,
+    /// Topics pointed to with `@` for the next message: (`<chat>/<thread>`, label).
+    refs: Vec<(String, String)>,
+    /// The `@` picker: the word it lists for with what it found, the chosen line, and the word
+    /// Esc closed it on.
+    ref_cache: Option<(String, Vec<prism_core::topics::TopicChoice>)>,
+    ref_sel: usize,
+    ref_closed: Option<String>,
     /// The topic the conversation shows now (a divider marks a change).
     shown_topic: Option<String>,
     /// Message selection (the Select toggle, or "Select from here"): checkboxes on the topic's
@@ -962,7 +969,10 @@ impl App {
             profile,
             web,
             mcp: Vec::new(),
-            refs: Vec::new(),
+            refs: std::mem::take(&mut self.chat.refs)
+                .into_iter()
+                .map(|r| r.0)
+                .collect(),
             files: Vec::new(),
             device: None,
         }
@@ -1034,7 +1044,7 @@ impl App {
         let Conn::Ready(c) = &self.chat.conn else {
             return;
         };
-        let sent = if opts.routed() {
+        let sent = if opts.routed() || !opts.refs.is_empty() {
             c.send_routed(prompt, opts.clone())
         } else {
             c.send(prompt)
@@ -2413,6 +2423,7 @@ impl App {
         }
         self.topic_bar(ui);
         self.edit_bar(ui);
+        self.ref_bar(ui);
         let id = ui.id().with("chat_input_field");
         let ctx = ui.ctx().clone();
         let focused = ctx.memory(|m| m.has_focus(id));
@@ -2420,6 +2431,7 @@ impl App {
         self.send_when_converted();
         let mut send = false;
         let popup = self.slash_popup(ui, id, focused);
+        let popup = self.ref_popup(ui, id, focused) || popup;
         if focused {
             // Enter sends; Shift+Enter (the field's own return key) and Ctrl+J add a line.
             let plain_enter = ctx.input(|i| {
@@ -2618,6 +2630,130 @@ impl App {
             self.chat.focus_input = true;
         }
         true
+    }
+
+    /// The topic picker over the box while the message ends in an `@` word: this project's
+    /// topics filtered by what follows it. Up and Down choose, Tab or Enter takes one (it
+    /// becomes a chip above the box), a click takes it. True when it shows.
+    fn ref_popup(&mut self, ui: &mut Ui, id: egui::Id, focused: bool) -> bool {
+        let typed = self.chat.input.clone();
+        let Some((at, word)) = prism_core::topics::at_query(&typed) else {
+            self.chat.ref_closed = None;
+            self.chat.ref_cache = None;
+            self.chat.ref_sel = 0;
+            return false;
+        };
+        let (at, word) = (at, word.to_string());
+        if self.chat.ref_closed.as_ref() == Some(&typed) {
+            return false;
+        }
+        self.chat.ref_closed = None;
+        if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.chat.ref_closed = Some(typed);
+            return false;
+        }
+        if self.chat.ref_cache.as_ref().map(|c| &c.0) != Some(&word) {
+            let here = self.current_chat_id().unwrap_or_default();
+            let list = self
+                .ws()
+                .map(|ws| prism_core::topics::Topics::pickable(ws, &here, &word))
+                .unwrap_or_default();
+            self.chat.ref_cache = Some((word.clone(), list));
+            self.chat.ref_sel = 0;
+        }
+        let list = self.chat.ref_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+        let n = list.len();
+        let mut pick: Option<usize> = None;
+        if n > 0 {
+            self.chat.ref_sel = self.chat.ref_sel.min(n - 1);
+            if focused {
+                ui.input_mut(|i| {
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                        self.chat.ref_sel = (self.chat.ref_sel + 1).min(n - 1);
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                        self.chat.ref_sel = self.chat.ref_sel.saturating_sub(1);
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    {
+                        pick = Some(self.chat.ref_sel);
+                    }
+                });
+            }
+        }
+        let t = *theme::current(ui.ctx());
+        egui::Frame::new()
+            .fill(t.surface_raised)
+            .stroke(egui::Stroke::new(1.0, t.border_strong))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if list.is_empty() {
+                    help(ui, "No topic matches");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for (i, c) in list.iter().enumerate() {
+                            let on = i == self.chat.ref_sel;
+                            let r = ui.selectable_label(on, format!("@{}  ·  {}", c.label, c.chat));
+                            if on {
+                                r.scroll_to_me(None);
+                            }
+                            if r.clicked() {
+                                pick = Some(i);
+                            }
+                        }
+                    });
+                if !list.is_empty() {
+                    ui.label(
+                        RichText::new("Point to a topic · Up and Down choose · Tab or Enter takes it")
+                            .size(12.0)
+                            .color(t.text_secondary),
+                    );
+                }
+            });
+        if let Some(i) = pick {
+            let c = list[i].clone();
+            self.chat.input.truncate(at);
+            self.chat.refs.retain(|r| r.0 != c.reference);
+            self.chat.refs.push((c.reference, c.label));
+            self.chat.ref_cache = None;
+            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            let end = egui::text::CCursor::new(self.chat.input.chars().count());
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(ui.ctx(), id);
+            self.chat.focus_input = true;
+        }
+        true
+    }
+
+    /// The topics pointed to for the next message, as chips above the box; × takes one off.
+    fn ref_bar(&mut self, ui: &mut Ui) {
+        if self.chat.refs.is_empty() {
+            return;
+        }
+        let mut drop = None;
+        ui.horizontal_wrapped(|ui| {
+            for (n, (_, label)) in self.chat.refs.iter().enumerate() {
+                ui.label(RichText::new(format!("@{label}")).size(12.0));
+                let x = crate::widgets::named(
+                    crate::widgets::quiet_button(ui, "×"),
+                    &format!("Remove reference {label}"),
+                );
+                if x.clicked() {
+                    drop = Some(n);
+                }
+            }
+        });
+        if let Some(n) = drop {
+            self.chat.refs.remove(n);
+        }
     }
 
     pub(crate) fn chat_dialogs(&mut self, ctx: &egui::Context) {

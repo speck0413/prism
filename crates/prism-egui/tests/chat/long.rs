@@ -566,3 +566,61 @@ fn tool_input_text_reads_like_the_web_app() {
     assert_eq!(tool_input_text("Write", r#"{"file_path":"a","content":"hi"}"#), "hi");
     assert_eq!(tool_input_text("Read", "not json"), "not json");
 }
+
+#[test]
+fn typing_at_offers_topics_and_the_chosen_one_travels_with_the_next_message() {
+    use prism_core::topics::{Index, Thread};
+    let (_dir, mut h) = chat(2);
+    let ws = h.state().ws().unwrap().clone();
+    Index {
+        chat: "older".into(),
+        threads: vec![Thread {
+            id: "t1".into(),
+            label: "garden plan".into(),
+            messages: vec!["what to plant".into()],
+            ..Thread::default()
+        }],
+        ..Index::default()
+    }
+    .save(&ws)
+    .unwrap();
+    h.state_mut().chat.input = "see @gar".into();
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(!has(&h, "No topic matches"));
+    h.get_by_label_contains("@garden plan").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().chat.input, "see ");
+    assert_eq!(
+        h.state().chat.refs,
+        vec![("older/t1".to_string(), "garden plan".to_string())]
+    );
+    // The chip stays above the box until the message goes.
+    assert!(has(&h, "@garden plan"));
+    // A message on this computer carries it as `refs`; a slash command leaves it alone.
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.state_mut().chat.conn = Conn::Local(tx);
+    h.state_mut().local_line("/help");
+    assert_eq!(h.state().chat.refs.len(), 1);
+    assert!(rx.try_recv().unwrap().1.get("refs").is_none());
+    h.state_mut().local_line("what did we plant?");
+    let sent = rx.try_recv().unwrap();
+    assert_eq!(sent.1["refs"], serde_json::json!(["older/t1"]));
+    assert!(h.state().chat.refs.is_empty());
+    // And a message on a host carries it in its send options.
+    h.state_mut().chat.refs = vec![("older/t1".into(), "garden plan".into())];
+    assert_eq!(h.state_mut().send_opts(false, None).refs, ["older/t1"]);
+}
+
+#[test]
+fn an_at_word_with_no_match_says_so() {
+    let (_dir, mut h) = chat(2);
+    h.state_mut().chat.input = "@zzzz".into();
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(has(&h, "No topic matches"));
+}

@@ -188,6 +188,12 @@ impl App {
                 .filter_map(files::Draft::into_path)
                 .collect::<Vec<_>>());
         }
+        if !text.starts_with('/') && !self.chat.refs.is_empty() {
+            params["refs"] = json!(std::mem::take(&mut self.chat.refs)
+                .into_iter()
+                .map(|r| r.0)
+                .collect::<Vec<_>>());
+        }
         if let Some(model) = &self.chat.model_override {
             params["model"] = json!(model);
         }
