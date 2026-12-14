@@ -617,6 +617,9 @@ pub struct Serve {
     pub generation: Option<u64>,
     /// A line the new holder says at once (what a recovery had to decide for the person).
     pub note: Option<String>,
+    /// A rule card the old holder left open (`id` and the rule): the new holder takes the
+    /// person's answer to that same card.
+    pub rule_asked: Option<(String, String)>,
 }
 
 /// The arguments of a holder that takes a session over: the same session files, the chat's
@@ -631,6 +634,8 @@ struct HandOver<'a> {
     pin: Option<&'a str>,
     effort: Option<&'a str>,
     note: Option<&'a str>,
+    /// An open rule card (`id`, rule) the new holder answers.
+    rule_asked: Option<(&'a str, &'a str)>,
 }
 
 impl HandOver<'_> {
@@ -659,8 +664,18 @@ impl HandOver<'_> {
                 args.push(v.into());
             }
         }
+        if let Some((id, rule)) = self.rule_asked {
+            args.push("--rule-asked".into());
+            args.push(format!("{id} {rule}").into());
+        }
         args
     }
+}
+
+/// The open rule card of a handover's `--rule-asked ID RULE`: its id and the rule.
+pub fn rule_asked_arg(arg: &str) -> Option<(String, String)> {
+    let (id, rule) = arg.split_once(' ')?;
+    (!id.is_empty() && !rule.is_empty()).then(|| (id.to_string(), rule.to_string()))
 }
 
 /// The model choice an old holder's state stands for, and a line to say when it had to be
@@ -1116,6 +1131,7 @@ impl Routed {
         };
         if let Some(chat) = o.chat {
             worker.open_chat(&chat, o.resume.as_deref(), o.takeover.is_some())?;
+            worker.carry_rule_card(o.rule_asked);
             if let Some(n) = o.note.as_deref().filter(|n| !n.is_empty()) {
                 worker.note(n);
             }
@@ -1474,9 +1490,10 @@ impl Worker {
         }
     }
 
-    /// Nothing is going on and nothing waits for an answer: a good moment to change programs.
+    /// Nothing is going on and nothing waits for an answer (an open rule card goes along with
+    /// the session): a good moment to change programs.
     fn at_rest(&self) -> bool {
-        self.quiet() && self.cx.state.lock().is_ok_and(|s| s.status == Status::Idle)
+        self.quiet_but_rule() && self.cx.state.lock().is_ok_and(|s| s.status == Status::Idle)
     }
 
     /// A finished turn of a harness whose process ends a moment after its last event (pi) can
@@ -1496,12 +1513,17 @@ impl Worker {
 
     /// Nothing is running, asked or waiting (whatever the status says).
     fn quiet(&self) -> bool {
+        self.rule_asked.is_none() && self.quiet_but_rule()
+    }
+
+    /// Like `quiet`, but an open rule card does not count: it is only an offer, and a newer
+    /// program's holder takes its answer (see `hand_over`).
+    fn quiet_but_rule(&self) -> bool {
         !self.busy()
             && !self.compacting
             && self.pending.is_none()
             && self.fallback.is_none()
             && self.gates_asked.is_none()
-            && self.rule_asked.is_none()
             && self.replay_asked.is_none()
             && self.replay.is_empty()
             && self.rewind_asked.is_none()
@@ -1560,6 +1582,10 @@ impl Worker {
             pin: model.as_deref(),
             effort: effort.as_deref(),
             note: None,
+            rule_asked: self
+                .rule_asked
+                .as_ref()
+                .map(|(id, rule)| (id.as_str(), rule.as_str())),
         }
         .args();
         // The old conversation's process is closed; the new holder resumes it at the next message.
@@ -2350,6 +2376,18 @@ impl Worker {
                 true
             }
         }
+    }
+
+    /// The rule card an older holder left open (handed over with the session): its answer is
+    /// taken here, and later cards are numbered past it so no id is reused.
+    fn carry_rule_card(&mut self, open: Option<(String, String)>) {
+        let Some((id, rule)) = open.filter(|(id, rule)| !id.is_empty() && !rule.is_empty()) else {
+            return;
+        };
+        if let Some(n) = id.rsplit('-').next().and_then(|n| n.parse::<u64>().ok()) {
+            self.asked = self.asked.max(n);
+        }
+        self.rule_asked = Some((id, rule));
     }
 
     /// A rule the agent proposed (`SIGNAL: rule <text>` ends its reply) becomes a one-tap card;
@@ -4621,6 +4659,7 @@ mod tests {
             pin,
             effort: None,
             note: None,
+            rule_asked: None,
         };
         let pi = h(Some("qwen4")).args();
         assert!(has(&pi, "--model", "qwen4"), "{pi:?}");
@@ -4630,6 +4669,53 @@ mod tests {
         assert!(!auto.iter().any(|a| a == "--model"), "{auto:?}");
         let said_auto = h(Some("auto")).args();
         assert!(!said_auto.iter().any(|a| a == "--model"), "{said_auto:?}");
+    }
+
+    #[test]
+    fn a_handover_carries_an_open_rule_card() {
+        let args = HandOver {
+            id: "s1",
+            chat: Some("c1"),
+            offsets: (3, 4),
+            resume_sid: None,
+            pin: None,
+            effort: None,
+            note: None,
+            rule_asked: Some(("rule-2", "Answer in two decimals.")),
+        }
+        .args();
+        assert!(
+            has(&args, "--rule-asked", "rule-2 Answer in two decimals."),
+            "{args:?}"
+        );
+        assert_eq!(
+            rule_asked_arg("rule-2 Answer in two decimals."),
+            Some(("rule-2".into(), "Answer in two decimals.".into()))
+        );
+        assert_eq!(rule_asked_arg("rule-2"), None);
+    }
+
+    /// An unanswered "Keep this as a rule?" card must not keep a holder on a replaced program:
+    /// it is at rest for a handover (still not quiet for anything else), and the new holder takes
+    /// the answer to the same card.
+    #[test]
+    fn an_open_rule_card_does_not_hold_back_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_driver, mut w, _rx) = paused_chat(&dir.path().join("p"));
+        w.rule_card("noted\n\nSIGNAL: rule Answer in two decimals.");
+        let (id, rule) = w.rule_asked.clone().expect("a rule card");
+        assert!(!w.quiet());
+        assert!(w.at_rest(), "an open rule card blocked the handover");
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let (_driver2, mut next, _rx2) = paused_chat(&dir2.path().join("p"));
+        next.carry_rule_card(rule_asked_arg(&format!("{id} {rule}")));
+        assert_eq!(next.rule_asked, Some((id.clone(), rule.clone())));
+        assert!(next.ask_card("rule", String::new(), &[], None) != id);
+        next.choose(&id, "keep");
+        assert!(next.rule_asked.is_none());
+        let kept = prism_core::memory::read(&next.ws).unwrap();
+        assert!(kept.contains("Answer in two decimals."), "{kept}");
     }
 
     #[test]
@@ -4692,6 +4778,7 @@ mod tests {
             pin: pin.as_deref(),
             effort: None,
             note: note.as_deref(),
+            rule_asked: None,
         }
         .args();
         assert!(has(&args, "--model", "qwen4"), "{args:?}");
@@ -4800,6 +4887,7 @@ pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
             pin: pin.as_deref(),
             effort: None,
             note: note.as_deref(),
+            rule_asked: None,
         }
         .args();
         if let Err(error) = spawn_detached(&path, &args, &ws.root, &paths.log(), None) {

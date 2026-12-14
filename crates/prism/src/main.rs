@@ -444,6 +444,9 @@ enum SessionCommand {
         /// A line to say at once (what a recovery decided for the person)
         #[arg(long)]
         note: Option<String>,
+        /// A rule card the old holder left open: `ID RULE` (a handover)
+        #[arg(long)]
+        rule_asked: Option<String>,
     },
     /// List sessions (id, status, live or stale, heartbeat age, start time)
     List,
@@ -856,6 +859,7 @@ fn main() -> Result<()> {
                 takeover,
                 generation,
                 note,
+                rule_asked,
             } => sessions::serve(
                 &id,
                 sessions::Serve {
@@ -870,6 +874,7 @@ fn main() -> Result<()> {
                         Some((a.parse().ok()?, b.parse().ok()?))
                     }),
                     note,
+                    rule_asked: rule_asked.as_deref().and_then(sessions::rule_asked_arg),
                 },
             ),
             SessionCommand::List => sessions::list(),
