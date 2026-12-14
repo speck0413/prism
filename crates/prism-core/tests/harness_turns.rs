@@ -9,8 +9,35 @@ use prism_core::{
 };
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
+/// The fake's OpenCode server: notes its pid and password, says where it listens (unless
+/// `stall-serve` exists) and waits to be stopped. `run` notes the password it presents.
+const SERVE: &str = r#"if [ "$1" = serve ]; then echo $$ >> serves; printf %s "$OPENCODE_SERVER_PASSWORD" > serve-pw; [ -f stall-serve ] && exec sleep 30; echo "server listening on http://127.0.0.1:4096"; exec sleep 60; fi
+[ "$1" = run ] && printf %s "$OPENCODE_SERVER_PASSWORD" > run-pw
+"#;
+
+/// The pids of the servers the fake started, oldest first.
+fn serves(dir: &std::path::Path) -> Vec<String> {
+    fs::read_to_string(dir.join("serves"))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Both tests set the process's environment (HOME, the fake binaries): one at a time.
+static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn chat_and_run_through_discovered_routes() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
     for (h, key, start, finish) in [
         (
             "codex",
@@ -53,7 +80,7 @@ fn chat_and_run_through_discovered_routes() {
         let ws = Workspace::at(tmp.path());
         prism_core::init::init(tmp.path()).unwrap();
         let bin = tmp.path().join(h);
-        fs::write(&bin,format!("#!/bin/sh\necho \"$* $CODEX_HOME\" >> args\nmsg=$(cat)\necho '{start}'\ncase $msg in *wait*) exec sleep 15;; esac\necho '{finish}'\n")).unwrap();
+        fs::write(&bin,format!("#!/bin/sh\n{SERVE}echo \"$* $CODEX_HOME\" >> args\nmsg=$(cat)\necho '{start}'\ncase $msg in *wait*) exec sleep 15;; esac\necho '{finish}'\n")).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         std::env::set_var(format!("PRISM_{}_BIN", h.to_uppercase()), &bin);
         let mut cfg = Config::default();
@@ -110,13 +137,21 @@ fn chat_and_run_through_discovered_routes() {
                         "workspace-write"
                     }));
                 }
-                "opencode" => assert!(
-                    a.contains("run")
-                        && a.contains("cloud/claude-sonnet")
-                        && a.contains("--format json")
-                        && a.contains("--standalone"),
-                    "{a}"
-                ),
+                "opencode" => {
+                    assert!(
+                        a.contains("run --server http://127.0.0.1:4096")
+                            && a.contains("cloud/claude-sonnet")
+                            && a.contains("--format json")
+                            && !a.contains("--standalone"),
+                        "{a}"
+                    );
+                    // One server for both turns, and the turn presents its password.
+                    assert_eq!(serves(tmp.path()).len(), 1);
+                    assert_eq!(
+                        fs::read_to_string(tmp.path().join("run-pw")).unwrap(),
+                        fs::read_to_string(tmp.path().join("serve-pw")).unwrap()
+                    );
+                }
                 _ => assert!(
                     a.contains("--provider openai-codex --model swift --thinking high"),
                     "{a}"
@@ -170,6 +205,127 @@ fn chat_and_run_through_discovered_routes() {
         assert!(matches!(next(), Event::Init { .. }));
         s.interrupt();
         assert!(matches!(next(), Event::Interrupted { .. }));
+        if h == "opencode" {
+            // Stop ends the chat's server too: no work goes on behind it.
+            let pid = serves(tmp.path()).last().cloned().unwrap();
+            wait_until(|| !alive(&pid), "the server stopped on Stop");
+        }
         s.close();
+    }
+}
+
+fn wait_until(ok: impl Fn() -> bool, what: &str) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while !ok() {
+        assert!(std::time::Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// OpenCode's own server: started once for a chat, stopped with it; a server that never says
+/// where it listens and a turn that never answers each end in one plain sentence.
+#[test]
+fn opencode_runs_on_a_private_server_that_ends_with_the_chat() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", tmp.path());
+    for key in [
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+    ] {
+        std::env::remove_var(key)
+    }
+    let ws = Workspace::at(tmp.path());
+    prism_core::init::init(tmp.path()).unwrap();
+    let bin = tmp.path().join("opencode-fake");
+    fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\n{SERVE}msg=$(cat)\ncase $msg in *silent*) exec sleep 30;; esac\necho '{{\"type\":\"step_start\",\"sessionID\":\"s1\"}}'\necho '{{\"type\":\"text\",\"part\":{{\"text\":\"ok\"}}}}'\necho '{{\"type\":\"step_finish\",\"part\":{{\"reason\":\"stop\",\"tokens\":{{\"input\":1}}}}}}'\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("PRISM_OPENCODE_BIN", &bin);
+    std::env::set_var("PRISM_OPENCODE_START_SECS", "2");
+    std::env::set_var("PRISM_OPENCODE_FIRST_EVENT_SECS", "2");
+    let mut cfg = Config::default();
+    cfg.sandbox.enabled = false;
+    cfg.sandbox.fail_if_unavailable = false;
+    let setup = Setup::from_config(cfg);
+    let spec = setup.spec(
+        &ws,
+        Overrides {
+            model: Some("opencode:cloud/swift"),
+            tools: Some(&["Read".into()]),
+            ..Default::default()
+        },
+    );
+    let turn = |b: &std::sync::Arc<dyn prism_core::backend::Backend>, prompt: &str| {
+        b.start_turn(&TurnRequest {
+            spec: spec.clone(),
+            prompt: prompt.into(),
+        })
+        .map(|t| t.events.into_iter().collect::<Vec<_>>())
+    };
+    // A chat: two turns, one server, gone when the chat ends.
+    let backend = setup.backend(Some(&spec.backend)).unwrap();
+    for _ in 0..2 {
+        let events = turn(&backend, "hi").unwrap();
+        assert!(
+            matches!(events.last(), Some(Event::Done(d)) if !d.is_error),
+            "{events:?}"
+        );
+    }
+    let first = serves(tmp.path());
+    assert_eq!(first.len(), 1);
+    assert!(alive(&first[0]));
+    drop(backend);
+    wait_until(|| !alive(&first[0]), "the server stopped with the chat");
+
+    // A turn that never answers: stopped with one plain sentence, its server with it.
+    let backend = setup.backend(Some(&spec.backend)).unwrap();
+    let events = turn(&backend, "silent").unwrap();
+    let said: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Error { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said.len(), 1, "{events:?}");
+    assert!(
+        said[0].starts_with("OpenCode gave no answer within 2 seconds"),
+        "{said:?}"
+    );
+    let pid = serves(tmp.path()).last().cloned().unwrap();
+    wait_until(|| !alive(&pid), "a stuck turn's server stopped");
+    // The next turn starts a new one.
+    let events = turn(&backend, "hi").unwrap();
+    assert!(
+        matches!(events.last(), Some(Event::Done(d)) if !d.is_error),
+        "{events:?}"
+    );
+    assert_eq!(serves(tmp.path()).len(), 3);
+    drop(backend);
+
+    // A server that never says where it listens: not waited on for ever, and not left running.
+    fs::write(tmp.path().join("stall-serve"), "").unwrap();
+    let backend = setup.backend(Some(&spec.backend)).unwrap();
+    let err = turn(&backend, "hi").err().unwrap().to_string();
+    assert!(
+        err.starts_with("OpenCode did not start within 2 seconds"),
+        "{err}"
+    );
+    let pid = serves(tmp.path()).last().cloned().unwrap();
+    wait_until(|| !alive(&pid), "a stalled server stopped");
+    for key in [
+        "PRISM_OPENCODE_BIN",
+        "PRISM_OPENCODE_START_SECS",
+        "PRISM_OPENCODE_FIRST_EVENT_SECS",
+    ] {
+        std::env::remove_var(key)
     }
 }

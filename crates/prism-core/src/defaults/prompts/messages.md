@@ -439,6 +439,8 @@ probe_stopped: Not sent. Send the message again when {{model}} is back.
 room_retry: {{model}} used all its room thinking and gave no answer. Trying once more with thinking off.
 anthropic_route: Choose Claude or OpenCode to use an Anthropic model.
 backend_probe: Reply with just OK. Do not use tools.
+opencode_no_start: OpenCode did not start within {{secs}} seconds, so nothing was sent. Try again.
+opencode_no_answer: OpenCode gave no answer within {{secs}} seconds, so this turn was stopped. Try again.
 idle_compacted: This conversation was idle, so it was shortened while its cache was still warm: the next message reads less.
 ---
 One short line per message the prism puts in front of a model or into a task's thread. The

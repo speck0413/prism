@@ -266,6 +266,7 @@ fn resolve_model(
             name: name.into(),
             entry: model.clone(),
             sandbox: config.sandbox.clone(),
+            served: Default::default(),
         }));
     }
     if model.is_agy() {

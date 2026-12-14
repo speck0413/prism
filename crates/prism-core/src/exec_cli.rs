@@ -1,4 +1,8 @@
 //! One process per turn. Both CLIs read stdin and report a resumable session in JSONL.
+//!
+//! OpenCode runs its turns through a server of its own (`opencode serve`) that Prism starts in
+//! the sandbox for the chat and stops with it (see [`opencode`]): never `--standalone`, never the
+//! person's background service, which runs outside the sandbox.
 use crate::{
     backend::{Backend, Capabilities, TurnHandle, TurnRequest},
     config::{ModelEntry, SandboxConfig},
@@ -8,12 +12,20 @@ use crate::{
 };
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::{cell::RefCell, path::PathBuf, sync::Arc};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+pub(crate) mod opencode;
 
 pub(crate) struct Cli {
     pub name: String,
     pub entry: ModelEntry,
     pub sandbox: SandboxConfig,
+    /// OpenCode: the chat's own server, kept between its turns.
+    pub served: Arc<Mutex<opencode::Served>>,
 }
 
 impl Backend for Cli {
@@ -41,7 +53,12 @@ impl Backend for Cli {
                     "Edit" | "MultiEdit" | "Write" | "Bash" | "NotebookEdit"
                 )
             });
-        let tmp = Arc::new(crate::tmp::CallTmp::new(&s.ws));
+        // OpenCode's server outlives a turn: it keeps one scratch folder for the chat.
+        let tmp = if h == "opencode" {
+            opencode::scratch(&self.served, &s.ws)
+        } else {
+            Arc::new(crate::tmp::CallTmp::new(&s.ws))
+        };
         let mut writable = vec![tmp.dir().to_owned()];
         let mut env = vec![("TMPDIR".into(), tmp.env_path().display().to_string())];
         if let Some(dir) = crate::shim::install(&s.ws, &s.deny) {
@@ -113,7 +130,6 @@ impl Backend for Cli {
             }
             args = vec![
                 "run".into(),
-                "--standalone".into(),
                 "--format".into(),
                 "json".into(),
                 "-m".into(),
@@ -134,12 +150,20 @@ impl Backend for Cli {
         if ask {
             sandbox.rules.read_only.push(sandbox.rules.root.clone());
         }
+        let server = if h == "opencode" {
+            let server = opencode::server(&self.served, &s.ws, &sandbox, &env)?;
+            args.splice(1..1, ["--server".to_string(), server.url.clone()]);
+            env.push((opencode::PASSWORD_ENV.into(), server.password.clone()));
+            Some(server)
+        } else {
+            None
+        };
         let (binary, argv) = sandbox.wrap(&discovery::binary(h), &args);
         let mut input = crate::attachments::for_backend(&s.ws, &req.prompt, false);
         if s.resume.is_none() && !s.system_prompt.is_empty() {
             input = format!("{}\n\n{input}", s.system_prompt)
         }
-        engine::spawn_turn(ProcessSpec {
+        let turn = engine::spawn_turn(ProcessSpec {
             ws: s.ws.clone(),
             backend: self.name.clone(),
             binary,
@@ -158,6 +182,10 @@ impl Backend for Cli {
                 input: self.entry.price_in,
                 output: self.entry.price_out,
             }),
+        })?;
+        Ok(match server {
+            Some(server) => opencode::watch(turn, server, &self.served, &s.ws),
+            None => turn,
         })
     }
 }
