@@ -99,7 +99,6 @@ impl App {
             );
             pages
                 .push(spec(Cmd::ShowBoard, "Board", Icon::Board).pressed(self.main == Main::Board));
-            pages.push(spec(Cmd::ShowFiles, "Files", Icon::File).pressed(self.main == Main::Files));
             pages.push(
                 spec(Cmd::ShowRuns, "Runs", Icon::Runs)
                     .pressed(self.main == Main::Runs)
@@ -124,6 +123,8 @@ impl App {
                         spec(Cmd::NewChat, "New chat", Icon::Add),
                         spec(Cmd::Remember, "Remember…", Icon::Lightbulb),
                         spec(Cmd::AddContext, "Add context…", Icon::NoteAdd),
+                        // A ribbon command, not a tab: the tab row is full in a narrow window.
+                        spec(Cmd::ShowFiles, "Files", Icon::File).pressed(self.main == Main::Files),
                     ];
                 } else {
                     first.extend(self.view_tabs());
