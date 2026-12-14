@@ -51,6 +51,16 @@ fn build_chat(count: usize, render: bool) -> (tempfile::TempDir, Harness<'static
         }
         app
     });
+    // App::new starts a real `claude auth status` on a thread. Let its answer land before pinning
+    // the sign-in, or a machine with its own `claude` signed out would overwrite it mid-test.
+    for _ in 0..500 {
+        h.step();
+        if !h.state().auth_inflight {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.state_mut().auth = Some(crate::auth::Status::SignedIn);
     for _ in 0..6 {
         h.step();
     }
