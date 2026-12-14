@@ -1,5 +1,5 @@
 //! The Windows version resource built for prism.exe and prism-gui.exe is well-formed.
-#![allow(dead_code)]
+#![allow(dead_code, clippy::type_complexity)]
 
 #[path = "../../../packaging/windows/versioninfo.rs"]
 mod versioninfo;
