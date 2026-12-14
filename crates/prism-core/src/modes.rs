@@ -376,6 +376,8 @@ pub fn with_attachments(ws: Option<&Workspace>, files: &[String], text: &str) ->
 /// own text, without the lines Prism added for the agent.
 pub fn split_attachments(ws: Option<&Workspace>, message: &str) -> (Vec<String>, String) {
     const MARK: &str = "\u{1}";
+    let (_, message) = split_refs(ws, message);
+    let message = message.as_str();
     let line = crate::templates::message(ws, "attached_file", &[("path", MARK)]);
     let only = crate::templates::message(ws, "attached_only", &[]);
     let Some((pre, post)) = line.split_once(MARK) else {
@@ -402,6 +404,35 @@ pub fn split_attachments(ws: Option<&Workspace>, message: &str) -> (Vec<String>,
         rest.to_string()
     };
     (files, text)
+}
+
+/// The labels of the `@` topic references at the start of a stored message (the lines Prism put
+/// there for the agent, `topic_reference`), and the message without them.
+pub fn split_refs(ws: Option<&Workspace>, message: &str) -> (Vec<String>, String) {
+    const LABEL: &str = "\u{1}";
+    const PATH: &str = "\u{2}";
+    let line = crate::templates::message(ws, "topic_reference", &[("label", LABEL), ("path", PATH)]);
+    let (Some((pre, rest)), true) = (line.split_once(LABEL), line.contains(PATH)) else {
+        return (Vec::new(), message.to_string());
+    };
+    let (mid, post) = rest.split_once(PATH).unwrap_or((rest, ""));
+    let mut labels = Vec::new();
+    let mut rest = message;
+    while let Some((first, more)) = rest.split_once('\n') {
+        let label = first
+            .strip_prefix(pre)
+            .and_then(|r| r.strip_suffix(post))
+            .and_then(|r| r.split_once(mid))
+            .map(|(l, _)| l)
+            .filter(|l| !l.is_empty());
+        let Some(l) = label else { break };
+        labels.push(l.to_string());
+        rest = more;
+    }
+    if labels.is_empty() {
+        return (labels, message.to_string());
+    }
+    (labels, rest.to_string())
 }
 
 /// `/web <question>`: the question, `Some("")` for a bare `/web`, `None` for anything else.
@@ -652,6 +683,25 @@ mod tests {
             split_attachments(None, "hi"),
             (Vec::new(), "hi".to_string())
         );
+    }
+
+    #[test]
+    fn topic_reference_lines_come_off_a_stored_message() {
+        let line = crate::templates::message(
+            None,
+            "topic_reference",
+            &[("label", "Plan B"), ("path", ".prism/chats/c1/topics/t2.md")],
+        );
+        let stored = format!("{line}\n{line}\nwhat did we decide?");
+        let (labels, text) = split_refs(None, &stored);
+        assert_eq!(labels, vec!["Plan B".to_string(), "Plan B".to_string()]);
+        assert_eq!(text, "what did we decide?");
+        // Attachments sit after the references; both come off for people.
+        let files = vec!["a.png".to_string()];
+        let both = format!("{line}\n{}", with_attachments(None, &files, "look"));
+        assert_eq!(split_attachments(None, &both), (files, "look".to_string()));
+        // Words that only look like a reference are kept.
+        assert_eq!(split_refs(None, "plain\ntext").1, "plain\ntext");
     }
 
     #[test]
