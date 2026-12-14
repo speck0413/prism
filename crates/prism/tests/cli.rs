@@ -5457,9 +5457,10 @@ fn list_one_harness_for_the_probe() {
     )
     .unwrap();
     std::fs::write(&bin,r#"#!/bin/sh
-if [ "$1" = --list-models ]; then echo 'openai swift 128K 16K yes yes'; exit 0; fi
+if [ "$1" = --list-models ]; then echo 'openai swift 128K 16K yes yes'; echo 'lab mini-down 32K 4K no no'; exit 0; fi
 echo "$*" >> calls
 cat >/dev/null
+case "$*" in *mini-down*) echo 'connect ECONNREFUSED 127.0.0.1:9' >&2; exit 1;; esac
 echo '{"type":"session","id":"s1"}'
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}'
 echo '{"type":"agent_settled","aborted":false}'
@@ -5469,9 +5470,45 @@ echo '{"type":"agent_settled","aborted":false}'
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("pi:openai/swift"));
     assert!(!env.workspace().join("calls").exists());
+    // The name heuristic picks the "mini" one, whose server is down: one line names it, and
+    // no other model is tried.
     let out = env.prism(&["models", "list", "pi", "--probe"]);
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let said: Vec<&str> = err
+        .lines()
+        .filter(|l| l.contains("did not answer"))
+        .collect();
+    assert_eq!(said.len(), 1, "{err}");
+    assert!(
+        said[0].contains("mini-down · pi did not answer")
+            && said[0].contains("--model pi:lab/mini-down"),
+        "{err}"
+    );
+    let calls = std::fs::read_to_string(env.workspace().join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    // --model probes the model chosen.
+    let out = env.prism(&[
+        "models",
+        "list",
+        "pi",
+        "--probe",
+        "--model",
+        "pi:openai/swift",
+    ]);
     assert!(out.status.success(), "{out:?}");
     let calls = std::fs::read_to_string(env.workspace().join("calls")).unwrap();
-    assert_eq!(calls.lines().count(), 1);
-    assert!(calls.contains("--provider openai --model swift") && calls.contains("--no-tools"));
+    let last = calls.lines().last().unwrap();
+    assert!(last.contains("--provider openai --model swift") && last.contains("--no-tools"));
+    // A model the harness does not offer is refused before any call.
+    let out = env.prism(&["models", "list", "pi", "--probe", "--model", "nonesuch"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nonesuch is not a model pi offers"));
+    assert_eq!(
+        std::fs::read_to_string(env.workspace().join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
 }

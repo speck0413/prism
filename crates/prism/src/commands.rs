@@ -1571,21 +1571,23 @@ fn provider(setup: &Setup) -> Result<&'static str> {
     })
 }
 
-pub fn harness_models(harness: &str, probe: bool) -> Result<()> {
+/// `prism models list <harness> [--probe [--model <id>]]`: the models one installed harness
+/// offers, and one short turn on the model named, else on one picked by its name.
+pub fn harness_models(harness: &str, probe: bool, model: Option<&str>) -> Result<()> {
     let ws = workspace()?;
     let choices = prism_core::settings::choices_for(&ws, Some(harness), false)?;
-    let rows: Vec<_> = choices
+    let all: Vec<_> = choices
         .models
         .into_iter()
-        .filter(|m| {
-            m.harness == harness
-                && m.value != "auto"
-                && (!m.own || prism_core::discovery::entry(&m.value).is_some())
-        })
+        .filter(|m| m.harness == harness && m.value != "auto")
+        .collect();
+    let rows: Vec<_> = all
+        .iter()
+        .filter(|m| !m.own || prism_core::discovery::entry(&m.value).is_some())
         .collect();
     for m in &rows {
         println!(
-            "{}\t{} · {}\t{}",
+            "{}	{} · {}	{}",
             m.value,
             m.name,
             prism_core::discovery::label(harness),
@@ -1593,18 +1595,36 @@ pub fn harness_models(harness: &str, probe: bool) -> Result<()> {
         );
     }
     if !probe {
+        if model.is_some() {
+            bail!("--model goes with --probe");
+        }
         return Ok(());
     }
-    let row = rows
-        .iter()
-        .find(|m| {
-            ["free", "nano", "mini", "flash", "haiku", "small"]
-                .iter()
-                .any(|word| m.id.contains(word))
-        })
-        .or(rows.first())
-        .context("no models listed")?;
-    println!("{} · {}", row.name, prism_core::discovery::label(harness));
+    // The model named (its value as listed, its id, or a model of your own on this harness),
+    // else the first whose name suggests a small, cheap model.
+    let row = match model {
+        Some(want) => all
+            .iter()
+            .find(|m| m.value == want)
+            .or_else(|| all.iter().find(|m| m.id == want))
+            .with_context(|| {
+                format!(
+                    "{want} is not a model {harness} offers; the list above shows the ones it does"
+                )
+            })?,
+        None => rows
+            .iter()
+            .copied()
+            .find(|m| {
+                ["free", "nano", "mini", "flash", "haiku", "small"]
+                    .iter()
+                    .any(|word| m.id.contains(word))
+            })
+            .or(rows.first().copied())
+            .context("no models listed")?,
+    };
+    let named = format!("{} · {}", row.name, prism_core::discovery::label(harness));
+    println!("{named}");
     let setup = Setup::from_config(Config::load(&ws)?);
     let spec = setup.spec(
         &ws,
@@ -1619,15 +1639,37 @@ pub fn harness_models(harness: &str, probe: bool) -> Result<()> {
         spec,
         prompt: prism_core::templates::message(None, "backend_probe", &[]),
     };
-    let result = prism_core::engine::run_turn(backend.as_ref(), &req, print_event)?;
-    if let Some(error) = result.error.or(result.guard_tripped) {
-        bail!("{error}")
-    }
-    let done = result.done.context("no result")?;
-    if done.is_error {
-        bail!("{}", done.result)
-    }
-    Ok(())
+    // Only the answer is printed: a failure is said once, below, naming the model tried.
+    let result = prism_core::engine::run_turn(backend.as_ref(), &req, |e| {
+        if let Event::Text { text } = e {
+            println!("{text}");
+        }
+    });
+    let failed = match result {
+        Err(e) => Some(format!("{e:#}")),
+        Ok(r) => r.error.or(r.guard_tripped).or_else(|| match r.done {
+            None => Some("it ended without an answer".into()),
+            Some(d) if d.is_error => Some(d.result),
+            Some(_) => None,
+        }),
+    };
+    let Some(why) = failed else {
+        return Ok(());
+    };
+    let why = why
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let hint = if model.is_none() {
+        format!(
+            " (picked by its name; choose one with --model {})",
+            row.value
+        )
+    } else {
+        String::new()
+    };
+    bail!("{named} did not answer: {why}{hint}")
 }
 
 pub fn models_list() -> Result<()> {

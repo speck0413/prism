@@ -550,6 +550,9 @@ enum ModelsCommand {
         /// Also run one short turn on a listed model (may cost money)
         #[arg(long)]
         probe: bool,
+        /// With --probe: the model to try (as listed, or its id); else one is picked by name
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Write the currently resolved model of a family into prism.toml (or an agent's file)
     Pin {
@@ -842,7 +845,11 @@ fn main() -> Result<()> {
         },
         Some(Command::Models { command }) => match command {
             None => commands::models_list(),
-            Some(ModelsCommand::List { harness, probe }) => commands::harness_models(&harness, probe),
+            Some(ModelsCommand::List {
+                harness,
+                probe,
+                model,
+            }) => commands::harness_models(&harness, probe, model.as_deref()),
             Some(ModelsCommand::Pin { family, role }) => {
                 commands::models_pin(&family, role.as_deref())
             }
