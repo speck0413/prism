@@ -2183,6 +2183,20 @@ fn a_family_goes_to_the_cli_as_written_and_a_full_id_is_passed_as_is() {
 }
 
 #[test]
+fn models_list_offers_family_words_with_the_levels_the_pickers_show() {
+    let env = Env::full(CATALOGUE);
+    let out = env.ok(&["models", "list", "claude"]);
+    let haiku = out
+        .lines()
+        .find(|l| l.starts_with("haiku\t"))
+        .unwrap_or_else(|| panic!("{out}"));
+    // The family word is what is chosen and passed; the name says which model that is now.
+    assert!(haiku.contains("H1 · Claude"), "{out}");
+    assert!(haiku.ends_with("\tlow,medium,high,xhigh,max"), "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("claude-")), "{out}");
+}
+
+#[test]
 fn pin_writes_the_resolved_id_and_unpin_reverts_it() {
     let env = Env::full(CATALOGUE);
     let out = env.ok(&["models", "pin", "sonnet"]);

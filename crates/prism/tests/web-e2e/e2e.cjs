@@ -343,6 +343,13 @@ let page;
     await msheet.getByText('swift · pi', { exact: true }).waitFor();
     check(!/hidden|Sonnet/.test(await msheet.innerText()), 'only allowed models from pi');
     await msheet.getByLabel('Harness', { exact: true }).selectOption('claude');
+    // Every Claude family offers every level Claude Code takes (`settings::Levels`), Haiku too.
+    await msheet.getByRole('menuitemradio', { name: /Haiku 5\.5/ }).click();
+    const effortsOf = async () => (await msheet.getByRole('menu', { name: 'Effort' }).getByRole('menuitemradio').allInnerTexts())
+      .map((t) => t.replace('✓', '').split('\n').map((l) => l.trim()).filter(Boolean)[0]);
+    const haikuLevels = await effortsOf();
+    check(JSON.stringify(haikuLevels) === JSON.stringify(['Default', 'Low', 'Medium', 'High', 'Extra high', 'Maximum']),
+      `Haiku offers Claude Code's five levels (${haikuLevels})`);
     const sonnet = msheet.getByRole('menuitemradio', { name: /Sonnet 5\.5/ });
     check(await sonnet.count() === 1, 'the families are listed by their real names');
     await sonnet.click();

@@ -376,10 +376,77 @@ pub fn is_level(level: &str) -> bool {
         || matches!(level, "ultra" | "persistent" | "none")
 }
 
+/// The levels a model takes and whether they only switch thinking on or off. Every picker shows
+/// these and every call is held to them ([`Levels::to_send`]): one list per harness and model.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Levels {
+    pub levels: Vec<String>,
+    pub on_off: bool,
+}
+
+impl Levels {
+    fn of(levels: &[&str], on_off: bool) -> Self {
+        Self {
+            levels: levels.iter().map(|l| l.to_string()).collect(),
+            on_off,
+        }
+    }
+
+    /// Claude Code's own levels (`claude --effort`).
+    pub fn claude() -> Self {
+        Self::of(&EFFORTS, false)
+    }
+
+    /// The levels of a model entry of your own on `backend`: Claude Code's for an entry Claude
+    /// Code runs on Anthropic's own service; none for one on another server (it fixes its own
+    /// `effort`); pi's thinking levels, only off and on when its server takes no level
+    /// (`thinking_format = "qwen-chat-template"`: pi sends `enable_thinking` and nothing more).
+    pub fn of_entry(backend: &str, base_url: &str, thinking_format: &str) -> Self {
+        match backend {
+            "pi" if thinking_format == "qwen-chat-template" => Self::of(&ON_OFF_THINKING, true),
+            "pi" => Self::of(&PI_THINKING, false),
+            "" | "claude" if base_url.is_empty() => Self::claude(),
+            _ => Self::default(),
+        }
+    }
+
+    /// The level a call sends for `chosen`: the level itself when the model takes it; for an
+    /// on/off model, off or on; else the nearest level it takes. `None`: nothing chosen, a word
+    /// no model takes, or a model without levels (it keeps its own setting).
+    pub fn to_send(&self, chosen: &str) -> Option<String> {
+        let chosen = chosen.trim();
+        if chosen.is_empty() || self.levels.is_empty() {
+            return None;
+        }
+        if self.levels.iter().any(|l| l == chosen) {
+            return Some(chosen.to_string());
+        }
+        if self.on_off && is_level(chosen) {
+            let off = matches!(chosen, "off" | "none");
+            return self
+                .levels
+                .iter()
+                .find(|l| (l.as_str() == "off") == off)
+                .cloned();
+        }
+        let at = PI_THINKING.iter().position(|l| *l == chosen)?;
+        self.levels
+            .iter()
+            .filter_map(|l| Some((PI_THINKING.iter().position(|x| x == l)?, l)))
+            .min_by_key(|(i, _)| i.abs_diff(at))
+            .map(|(_, l)| l.clone())
+    }
+}
+
 /// Whether a model entry of your own (`[models.<name>]`) only turns thinking on or off.
 pub fn thinking_on_off(entry: &Value) -> bool {
-    entry["backend"].as_str() == Some("pi")
-        && entry["thinking_format"].as_str() == Some("qwen-chat-template")
+    entry_levels(entry).on_off
+}
+
+/// [`Levels::of_entry`] of a model entry given as structured data.
+fn entry_levels(entry: &Value) -> Levels {
+    let word = |k: &str| entry[k].as_str().unwrap_or_default();
+    Levels::of_entry(word("backend"), word("base_url"), word("thinking_format"))
 }
 
 /// The word settings of Models & effort: key to `(table, key, may be empty)`.
@@ -430,13 +497,7 @@ pub fn effort_levels(config: &Value, model: &str) -> Vec<String> {
     }
     let entry = &config["models"][model];
     if entry.is_object() {
-        if thinking_on_off(entry) {
-            return ON_OFF_THINKING.map(String::from).to_vec();
-        }
-        if entry["backend"].as_str() == Some("pi") {
-            return PI_THINKING.map(String::from).to_vec();
-        }
-        return vec![];
+        return entry_levels(entry).levels;
     }
     let backend = config["backend"].as_str().unwrap_or("claude");
     let kind = config["backends"][backend]["kind"].as_str().unwrap_or("");

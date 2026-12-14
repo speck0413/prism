@@ -653,12 +653,14 @@ fn argv_with(spec: &CallSpec, live: bool, endpoint: Option<&Endpoint>) -> Vec<St
     } else if let Some(id) = &spec.session_id {
         a.extend([s("--session-id"), s(id)]);
     }
-    // The routed effort, unless the model's own entry fixes one.
-    let own = endpoint
-        .map(|e| e.effort.as_str())
-        .filter(|e| !e.is_empty());
-    if let Some(e) = own.or(Some(spec.effort.as_str()).filter(|e| !e.is_empty())) {
-        a.extend([s("--effort"), e.to_string()]);
+    // A model on another server fixes its own effort (the pickers offer none for it); on
+    // Anthropic's own service, the routed effort held to Claude Code's levels.
+    let effort = match endpoint {
+        Some(e) => Some(e.effort.clone()).filter(|e| !e.is_empty()),
+        None => crate::settings::Levels::claude().to_send(&spec.effort),
+    };
+    if let Some(e) = effort {
+        a.extend([s("--effort"), e]);
     }
     // A live session's cost accumulates over many turns, so only one-shot calls carry the limit;
     // a server of another maker has no Anthropic prices for the CLI to count against it.
@@ -863,6 +865,18 @@ mod tests {
         sp.effort = "xhigh".into();
         let a = argv(&sp, true);
         assert_eq!(a[pos(&a, "--effort") + 1], "xhigh");
+        // Every level the pickers show for Claude is the level sent; pi's extra words are held
+        // to the nearest Claude takes.
+        for level in crate::settings::Levels::claude().levels {
+            sp.effort = level.clone();
+            let a = argv(&sp, false);
+            assert_eq!(a[pos(&a, "--effort") + 1], level);
+        }
+        sp.effort = "minimal".into();
+        let a = argv(&sp, false);
+        assert_eq!(a[pos(&a, "--effort") + 1], "low");
+        sp.effort = "ultra".into();
+        assert!(!argv(&sp, false).iter().any(|a| a == "--effort"));
     }
 
     #[test]

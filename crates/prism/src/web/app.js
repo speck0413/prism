@@ -1288,8 +1288,8 @@ async function modelSheet() {
       x.value === 'auto' ? 'Auto' : pickWords(x),
       x.value.startsWith('pi:') ? x.value.slice(3).split('/')[0] : null,
       () => {
-        const fit = nearestEffort(p.effort, x.efforts);
-        if (p.effort && fit !== p.effort) toast(fit ? `${x.name || x.label} doesn't take ${EFFORT[p.effort] || p.effort}; effort is now ${EFFORT[fit]}.` : `${x.name || x.label} sets its own thinking.`);
+        const fit = nearestEffort(p.effort, x.efforts, x.on_off);
+        if (p.effort && fit !== p.effort) toast(fit ? `${x.name || x.label} doesn't take ${EFFORT[p.effort] || p.effort}; effort is now ${effortWord(x, fit)}.` : `${x.name || x.label} sets its own thinking.`);
         harness = activeHarness(c, x.value);
         setPick({ model: x.value, effort: fit }); draw();
       });
@@ -3250,9 +3250,11 @@ function checkupSection() {
 }
 
 // The effort a model takes nearest to `effort` (the same, or the closest level), or null when it
-// is unset or the model takes none.
-function nearestEffort(effort, levels) {
+// is unset or the model takes none. A model whose thinking is only on or off takes any level
+// but Off as On, as the call sends it (`settings::Levels::to_send`).
+function nearestEffort(effort, levels, onOff) {
   if (!effort || !levels.length || levels.includes(effort)) return levels.length ? effort || null : null;
+  if (onOff) return levels.find((l) => (l === 'off') === (effort === 'off' || effort === 'none')) || null;
   const order = Object.keys(EFFORT).filter((k) => k);
   const at = order.indexOf(effort);
   return levels.slice().sort((a, b) => Math.abs(order.indexOf(a) - at) - Math.abs(order.indexOf(b) - at))[0];
@@ -3280,7 +3282,7 @@ function sizesSection() {
         if (!(await set(`route.${size}`, e.target.value, `${word}: ${next ? next.name || next.label : 'nothing more'}`))) return;
         // Keep the effort to what the new model takes.
         const lv = next ? next.efforts : [];
-        const fit = nearestEffort(effort, lv);
+        const fit = nearestEffort(effort, lv, next && next.on_off);
         if (effort && fit !== effort) {
           await set(`route.effort_${size}`, fit || '', fit ? `${next.name || next.label} doesn't take ${EFFORT[effort] || effort}; effort is now ${EFFORT[fit]}.` : `${next ? next.name || next.label : 'It'} sets its own thinking, so effort is left to it.`);
         }
@@ -4614,7 +4616,7 @@ function interviewerSheet() {
     const pickModel = async (v) => {
       const next = v ? list.find((x) => x.value === v) : c.models.find((x) => x.value === c.model) || c.models[0];
       await set('plan.model', v);
-      const fit = l.effort ? nearestEffort(l.effort, next ? next.efforts : []) : null;
+      const fit = l.effort ? nearestEffort(l.effort, next ? next.efforts : [], next && next.on_off) : null;
       if (l.effort && fit !== l.effort) {
         await set('plan.effort', fit || '');
         toast(fit ? `${next.name || next.label} doesn't take ${EFFORT[l.effort]}; effort is now ${EFFORT[fit]}.` : `${next ? next.name || next.label : 'It'} sets its own thinking.`);

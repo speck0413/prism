@@ -69,10 +69,20 @@ impl Backend for Cli {
             Ok(())
         };
         let mut args: Vec<String>;
-        let effort = if s.effort.is_empty() {
-            &self.entry.effort
+        // Held to the levels the picker shows for the model (its own list), when known.
+        let chosen = if s.effort.is_empty() {
+            self.entry.effort.clone()
         } else {
-            &s.effort
+            s.effort.clone()
+        };
+        let effort = &match discovery::cached(&format!("{h}:{}", s.model)) {
+            Some(m) => crate::settings::Levels {
+                levels: m.efforts,
+                on_off: false,
+            }
+            .to_send(&chosen)
+            .unwrap_or_default(),
+            None => chosen,
         };
         if h == "codex" {
             profile("CODEX_HOME", ".codex", "")?;

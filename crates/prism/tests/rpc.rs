@@ -2212,8 +2212,8 @@ fn chat_choices_offer_auto_the_families_and_your_own_models_with_their_efforts()
     assert_eq!(own["own"], true);
     assert_eq!(
         own["efforts"],
-        json!([]),
-        "a Claude Code entry of your own fixes its own effort"
+        json!(["low", "medium", "high", "xhigh", "max"]),
+        "a Claude Code entry of your own on Anthropic's service takes the effort sent to it"
     );
     // A model pi runs: named by the model id it runs, with pi's thinking levels.
     let local = models.iter().find(|m| m["value"] == "local").unwrap();

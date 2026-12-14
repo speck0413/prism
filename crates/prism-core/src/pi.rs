@@ -79,12 +79,25 @@ impl PiCli {
     /// effort a picker offers for a pi model is pi's thinking level), else the entry's own
     /// `thinking`. Only ever passed as `--thinking`.
     fn thinking(&self, spec: &crate::backend::CallSpec) -> String {
-        let chosen = spec.effort.trim();
-        if crate::settings::PI_THINKING.contains(&chosen) {
-            chosen.to_string()
-        } else {
-            self.entry.thinking.clone()
+        self.levels()
+            .to_send(&spec.effort)
+            .unwrap_or_else(|| self.entry.thinking.clone())
+    }
+
+    /// The levels the pickers show for this model, the ones a call is held to: a model pi lists
+    /// itself has the levels of that list; an entry of your own those of its server.
+    pub(crate) fn levels(&self) -> crate::settings::Levels {
+        let e = &self.entry;
+        if e.base_url.is_empty() && !e.provider.is_empty() {
+            let key = format!("pi:{}/{}", e.provider, e.model);
+            if let Some(m) = crate::discovery::cached(&key) {
+                return crate::settings::Levels {
+                    levels: m.efforts,
+                    on_off: false,
+                };
+            }
         }
+        crate::settings::Levels::of_entry("pi", &e.base_url, &e.thinking_format)
     }
 
     /// The arguments of `pi` (the prompt is sent on stdin).
@@ -716,6 +729,26 @@ mod tests {
         let a = pi.args(&chosen);
         assert_eq!(a[at(&a, "--thinking") + 1], "high");
         assert!(!a.iter().any(|x| x == "--effort"), "{a:?}");
+        // A server that only switches thinking on or off: the two levels the pickers show are
+        // the two sent, and any other level is on.
+        entry.thinking_format = "qwen-chat-template".into();
+        let onoff = PiCli::new("qwen4", &entry, &Default::default());
+        let shown = crate::settings::effort_levels(
+            &serde_json::json!({"models": {"qwen4": {"backend": "pi", "base_url": "http://127.0.0.1:1/v1", "thinking_format": "qwen-chat-template"}}}),
+            "qwen4",
+        );
+        assert_eq!(shown, ["off", "high"]);
+        assert_eq!(onoff.levels().levels, shown);
+        for (level, sent) in [
+            ("off", "off"),
+            ("high", "high"),
+            ("low", "high"),
+            ("max", "high"),
+        ] {
+            chosen.effort = level.into();
+            let a = onoff.args(&chosen);
+            assert_eq!(a[at(&a, "--thinking") + 1], sent, "{level}");
+        }
     }
 
     fn run(lines: &[&str]) -> Vec<Event> {
