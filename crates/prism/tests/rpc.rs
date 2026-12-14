@@ -3452,7 +3452,10 @@ fn legacy_holder(t: &T, stays: bool) -> (String, Reap) {
     // descriptor for a moment, so exec answers "text file busy". That is transient: retry.
     let mut tries = 0;
     let child = loop {
-        match std::process::Command::new(&exe).args(["-c", script]).spawn() {
+        match std::process::Command::new(&exe)
+            .args(["-c", script])
+            .spawn()
+        {
             Ok(c) => break c,
             Err(e) if e.raw_os_error() == Some(26) && tries < 200 => {
                 tries += 1;
