@@ -530,3 +530,39 @@ fn effort_click_survives_the_topic_bar_appearing() {
         );
     }
 }
+
+#[test]
+fn an_open_tool_row_copies_its_input_and_output_in_full() {
+    let (_dir, mut h) = chat(2);
+    let long = "x".repeat(900);
+    h.state_mut().chat.items.push(Item::Tool {
+        id: "t1".into(),
+        name: "Bash".into(),
+        input: r#"{"command":"ls -la\necho done"}"#.into(),
+        result: Some((false, long.clone(), 5000)),
+    });
+    h.state_mut().chat.open_tools.insert("t1".into());
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label("Copy the Bash input").click();
+    h.step();
+    assert_eq!(copied(&h), Some("ls -la\necho done"));
+    h.get_by_label("Copy the Bash output").click();
+    h.step();
+    assert_eq!(copied(&h), Some(long.as_str()));
+    h.get_by_label("Copy the Bash input and output").click();
+    h.step();
+    assert_eq!(copied(&h), Some(format!("ls -la\necho done\n\n{long}").as_str()));
+}
+
+#[test]
+fn tool_input_text_reads_like_the_web_app() {
+    assert_eq!(tool_input_text("Bash", r#"{"command":"ls"}"#), "ls");
+    assert_eq!(
+        tool_input_text("Edit", r#"{"file_path":"a","old_string":"x\ny","new_string":"z"}"#),
+        "- x\n- y\n+ z"
+    );
+    assert_eq!(tool_input_text("Write", r#"{"file_path":"a","content":"hi"}"#), "hi");
+    assert_eq!(tool_input_text("Read", "not json"), "not json");
+}

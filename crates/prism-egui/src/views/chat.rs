@@ -3165,6 +3165,11 @@ fn chat_item(
                                     )
                                     .wrap(),
                                 );
+                                let full = tool_input_text(name, input);
+                                if copy_button(ui, "Copy input", &format!("Copy the {name} input"))
+                                {
+                                    ui.ctx().copy_text(full.clone());
+                                }
                                 match result {
                                     Some((err, preview, chars)) => {
                                         ui.add_space(4.0);
@@ -3194,6 +3199,22 @@ fn chat_item(
                                                 ),
                                             );
                                         }
+                                        ui.horizontal(|ui| {
+                                            if copy_button(
+                                                ui,
+                                                "Copy output",
+                                                &format!("Copy the {name} output"),
+                                            ) {
+                                                ui.ctx().copy_text(preview.clone());
+                                            }
+                                            if copy_button(
+                                                ui,
+                                                "Copy both",
+                                                &format!("Copy the {name} input and output"),
+                                            ) {
+                                                ui.ctx().copy_text(format!("{full}\n\n{preview}"));
+                                            }
+                                        });
                                     }
                                     None => help(ui, "Still running…"),
                                 }
@@ -3376,6 +3397,45 @@ fn tool_icon(name: &str) -> Icon {
 }
 
 /// One line about what a tool call does: the command, or the file.
+/// A small quiet button named for screen readers; true when clicked.
+fn copy_button(ui: &mut Ui, text: &str, name: &str) -> bool {
+    crate::widgets::named(crate::widgets::quiet_button(ui, text), name).clicked()
+}
+
+/// What a tool was asked, in full (what the web app copies): the command, an edit as its removed
+/// and added lines, a written file's contents, or the input as it came.
+pub(crate) fn tool_input_text(name: &str, input: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(input).unwrap_or(serde_json::Value::Null);
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str());
+    if let Some(c) = text("command") {
+        return c.to_string();
+    }
+    let lines = |s: &str, mark: &str| {
+        s.split('\n')
+            .map(|l| format!("{mark}{l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if text("file_path").is_some() {
+        if name == "Edit" {
+            return format!(
+                "{}\n{}",
+                lines(text("old_string").unwrap_or_default(), "- "),
+                lines(text("new_string").unwrap_or_default(), "+ ")
+            );
+        }
+        if name == "Write" {
+            return text("content").unwrap_or_default().to_string();
+        }
+    }
+    match serde_json::from_str::<serde_json::Value>(input) {
+        Ok(v @ serde_json::Value::Object(_)) => {
+            serde_json::to_string_pretty(&v).unwrap_or_else(|_| input.to_string())
+        }
+        _ => input.to_string(),
+    }
+}
+
 pub(crate) fn tool_summary(name: &str, input: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(input).unwrap_or(serde_json::Value::Null);
     let pick = |keys: &[&str]| {
