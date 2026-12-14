@@ -391,19 +391,21 @@ mod tests {
 
     #[test]
     fn a_dead_port_is_reported_and_nothing_is_sent() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        drop(l);
+        // The port is held by this test for the whole check, so no other test can take it, and
+        // nothing listens on it at 127.0.0.2 (only 127.0.0.1 is served), so the connect is refused.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
         let mut c = Config::default();
         c.models.entries.insert(
             "dead".into(),
             ModelEntry {
                 backend: "pi".into(),
-                base_url: format!("http://127.0.0.1:{port}/v1"),
+                base_url: format!("http://127.0.0.2:{port}/v1"),
                 ..ModelEntry::default()
             },
         );
         let why = check(&c, "dead").unwrap_err();
-        assert_eq!(why, format!("nothing answers at 127.0.0.1:{port}"));
+        assert_eq!(why, format!("nothing answers at 127.0.0.2:{port}"));
+        drop(held);
     }
 }
