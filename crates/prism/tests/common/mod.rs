@@ -206,8 +206,11 @@ impl T {
     }
 
     pub fn spawn(&self, cwd: &Path, args: &[&str]) -> Proc {
-        let mut child = self
-            .cmd(cwd, args)
+        self.spawn_cmd(self.cmd(cwd, args))
+    }
+
+    pub fn spawn_cmd(&self, mut cmd: Command) -> Proc {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -176,6 +176,10 @@ pub fn serve(opts: &Options) -> Result<()> {
     println!("prism web: open http://{local}/");
     let _ = std::io::stdout().flush();
     let stop = Arc::new(AtomicBool::new(false));
+    {
+        let stop = stop.clone();
+        crate::hosting::on_termination(move || stop.store(true, Ordering::SeqCst));
+    }
     if held.is_some() {
         crate::hosting::watch_stop(place, Service::Web, stop.clone());
     }

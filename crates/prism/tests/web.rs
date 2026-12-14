@@ -22,10 +22,16 @@ struct Web {
 
 impl Web {
     fn start(t: &T) -> Web {
+        Self::start_as(t, false)
+    }
+
+    /// `init_process`: run the server as the first process of a new PID namespace, as a
+    /// sandbox does (such a process is never ended by a signal it has no handler for).
+    fn start_as(t: &T, init_process: bool) -> Web {
         let root = t.p("root");
         std::fs::create_dir_all(root.join("app")).unwrap();
         t.ok_in(&root.join("app"), &["init"]);
-        let mut proc = t.spawn(
+        let cmd = t.cmd(
             &root,
             &[
                 "web",
@@ -35,6 +41,33 @@ impl Web {
                 root.to_str().unwrap(),
             ],
         );
+        let cmd = if init_process {
+            let mut b = std::process::Command::new("bwrap");
+            b.args([
+                "--as-pid-1",
+                "--unshare-pid",
+                "--die-with-parent",
+                "--bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+            ])
+            .arg(cmd.get_program())
+            .args(cmd.get_args())
+            .current_dir(&root);
+            for (k, v) in cmd.get_envs() {
+                if let Some(v) = v {
+                    b.env(k, v);
+                }
+            }
+            b
+        } else {
+            cmd
+        };
+        let mut proc = t.spawn_cmd(cmd);
         let line = proc.wait_for("open http://");
         let port = line
             .rsplit(':')
@@ -377,4 +410,81 @@ fn the_file_and_git_methods_stay_inside_the_project() {
     );
     assert_eq!(r["error"]["data"]["type"], "bad_path", "{r}");
     ws.close(None).unwrap();
+}
+
+#[test]
+fn a_termination_signal_ends_the_server_even_with_a_holder_attached() {
+    terminate_with_a_holder(false);
+}
+
+/// The same as the first process of a PID namespace; skipped where bubblewrap cannot run.
+#[test]
+fn a_termination_signal_ends_a_server_that_is_its_own_namespaces_init() {
+    let usable = std::process::Command::new("bwrap")
+        .args(["--unshare-pid", "--bind", "/", "/", "true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if usable {
+        terminate_with_a_holder(true);
+    }
+}
+
+fn terminate_with_a_holder(init_process: bool) {
+    let t = T::new();
+    let mut w = Web::start_as(&t, init_process);
+    let mut ws = w.ws(&format!("http://127.0.0.1:{}", w.port)).unwrap();
+    let app = t.p("root/app").canonicalize().unwrap();
+    let r = call(&mut ws, 1, "session.start", json!({"path": app}));
+    let id = r["result"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{r}"))
+        .to_string();
+    // Attach never answers until it is detached: wait for its first notice instead.
+    let req = json!({"jsonrpc": "2.0", "id": 2, "method": "session.attach", "params": {"path": app, "id": id}});
+    ws.send(Message::text(req.to_string())).unwrap();
+    loop {
+        let Message::Text(m) = ws.read().unwrap() else {
+            continue;
+        };
+        if m.as_str().contains("session.viewers") {
+            break;
+        }
+    }
+    let mut pid = w.proc.child.id().to_string();
+    if init_process {
+        // The child of bubblewrap is the server.
+        let kids = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+        pid = kids
+            .split_whitespace()
+            .next()
+            .expect("the server")
+            .to_string();
+    }
+    assert!(std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap()
+        .success());
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if w.proc.child.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "prism web outlived SIGTERM by 5 s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if init_process {
+        // The namespace's other processes go with its init: nothing more to see.
+        return;
+    }
+    // Holders are their own processes: the one this chat opened is still running.
+    let state = t.ok_in(&t.p("root/app"), &["session", "list"]);
+    t.ok_in(&t.p("root/app"), &["session", "stop", &id]);
+    assert!(
+        state.contains(&id),
+        "the holder should outlive the server: {state}"
+    );
 }

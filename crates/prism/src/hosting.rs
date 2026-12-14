@@ -188,6 +188,39 @@ pub fn spawn_ticker(root: Option<PathBuf>) {
 
 // ------------------------------------------------------------------ the command line
 
+static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+/// Call `then` once this process gets SIGTERM or SIGINT. A process that is its own PID
+/// namespace's init (a sandbox) is never ended by a signal it has no handler for, so the web
+/// server asks for one. Holders are separate processes and are left running.
+pub fn on_termination(then: impl FnOnce() + Send + 'static) {
+    #[cfg(unix)]
+    {
+        extern "C" fn flag(_: libc::c_int) {
+            TERMINATED.store(true, Ordering::SeqCst);
+        }
+        // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
+        unsafe {
+            libc::signal(
+                libc::SIGTERM,
+                flag as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            );
+            libc::signal(
+                libc::SIGINT,
+                flag as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            );
+        }
+        std::thread::spawn(move || {
+            while !TERMINATED.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            then();
+        });
+    }
+    #[cfg(not(unix))]
+    drop(then);
+}
+
 /// `prism web start`: host it here in the foreground until it is stopped
 /// (Stop in Settings, `prism web stop`, or the window that started this helper closing).
 pub fn start_foreground(svc: Service, root: Option<PathBuf>, owner: bool) -> Result<()> {
@@ -200,6 +233,11 @@ pub fn start_foreground(svc: Service, root: Option<PathBuf>, owner: bool) -> Res
         return Ok(());
     }
     say_started(svc);
+    on_termination(|| {
+        let mut t = Threads::default();
+        t.stop(Service::Web);
+        std::process::exit(0);
+    });
     if owner {
         // The window that started this helper holds our stdin: it closing ends us.
         std::thread::spawn(|| {
