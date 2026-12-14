@@ -38,7 +38,14 @@ function check(cond, what) {
     const log = page.getByRole('log', { name: 'Conversation' });
     const mine = log.locator('.app-msg.user:not(.command)');
     const acts = page.getByRole('menu', { name: 'Message actions' });
-    const ready = () => page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+    // Ready is the answer being finished; the holder then records the turn in the chat's topic
+    // (and says so in a topics event carrying the message count). A Resend or Edit sent before that
+    // waits behind the record, so the question it asks can come late. Wait for the record too.
+    const ready = async () => {
+      await page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+      await page.waitForFunction(() => !!chat.topics && typeof chat.topics.count === 'number'
+        && chat.topics.count >= document.querySelectorAll('#transcript .app-msg.user:not(.command)').length, null, { timeout: 20000 });
+    };
     // A long press as the phone sends it: touch events, half a second without moving, then lift.
     const touch = (loc, type) => loc.evaluate((el, type) => {
       const r = el.getBoundingClientRect();
@@ -141,6 +148,32 @@ function check(cond, what) {
     await shot('ios-recover-done');
     await log.locator('.app-ask').last().getByRole('button', { name: 'Delete the later ones' }).tap();
     await page.waitForFunction(() => !chat.busy && document.querySelectorAll('#transcript .app-msg.assistant').length === 1, null, { timeout: 30000 });
+    // Phone polish (390 px wide): the mode sheet has room between its rows, the link message has a
+    // line of its own and does not cover the chat title, and a card keeps every chip, wrapped.
+    await page.locator('#mode-chip').tap();
+    const modeSheet = page.getByRole('dialog', { name: 'Mode' });
+    await modeSheet.waitFor();
+    const gaps = await modeSheet.getByRole('menuitemradio').evaluateAll((els) => els.slice(1).map((el, i) => el.getBoundingClientRect().top - els[i].getBoundingClientRect().bottom));
+    check(gaps.length === 2 && gaps.every((g) => g >= 6), `the mode sheet has room between its rows (${gaps.join(', ')} px)`);
+    await modeSheet.getByRole('button', { name: 'Done' }).tap();
+    await modeSheet.waitFor({ state: 'hidden' });
+    await page.evaluate(() => setLink('Not sent yet. Reconnecting to Prism…', 'needsYou'));
+    const bar = await page.evaluate(() => {
+      const r = (s) => document.querySelector(s).getBoundingClientRect();
+      const c = r('#crumbs'); const l = r('#link');
+      return { crumbW: c.width, overlap: !(l.top >= c.bottom - 1 || l.bottom <= c.top + 1 || l.left >= c.right - 1 || l.right <= c.left + 1), linkW: l.width, vw: innerWidth };
+    });
+    check(bar.crumbW > 120 && !bar.overlap && bar.linkW <= bar.vw, `the link message does not cover the chat title (${JSON.stringify(bar)})`);
+    await page.evaluate(() => setLink(''));
+    const chips = await page.evaluate(() => {
+      const row = cardRow({ id: 'T09', title: 'A card with every chip', status: 'not_started', status_label: 'Not started', fix_of: 'T01', queued: 2, next: true, comments: [] }, { n: 0 });
+      row.style.cssText = 'position:fixed;left:0;right:0;top:80px;z-index:99';
+      document.body.append(row);
+      const vis = [...row.querySelectorAll('.app-cardchips .ui-chip')].map((c) => { const b = c.getBoundingClientRect(); return b.width > 0 && b.left >= 0 && b.right <= innerWidth; });
+      row.remove();
+      return vis;
+    });
+    check(chips.length === 4 && chips.every(Boolean), `a card keeps all its chips on a phone (${chips.join()})`);
     // Branch from here.
     await log.locator('.app-msg.assistant').last().getByRole('button', { name: 'More actions' }).tap();
     await acts.waitFor({ timeout: 3000 });

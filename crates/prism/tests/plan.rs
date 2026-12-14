@@ -496,3 +496,49 @@ fn a_feature_in_an_unplanned_folder_runs_a_quick_import_first() {
     let said = String::from_utf8_lossy(&board.stdout).into_owned();
     assert!(said.contains("1 done"), "{said}");
 }
+
+/// An import's draft that was left is accepted after a resume without another interviewer call:
+/// the resume shows the draft and waits, and `accept` saves its cards.
+#[test]
+fn resuming_an_import_draft_and_accepting_it_spends_no_extra_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ws = setup(dir, false);
+    std::fs::write(ws.join("notes.py"), "print('notes')\n").unwrap();
+    reply(
+        dir,
+        1,
+        "[1] Built: notes print.\\n[2] To do: tags.\\nDONE\\nReason: read\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Print\\\",\\\"acceptance\\\":\\\"a\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[1],\\\"est_lines\\\":5,\\\"done\\\":true}]\\n```",
+    );
+    let mut child = cmd(dir, &ws)
+        .arg("import")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"/leave\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = || -> u32 {
+        std::fs::read_to_string(dir.join("t/n"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(calls(), 1);
+    let list = plan(dir, &ws, &["--list"], "");
+    let id = list.split_whitespace().next().unwrap().to_string();
+    let said = plan(dir, &ws, &["--resume", &id], "accept\n");
+    assert!(said.contains("Plan done: 1 cards"), "{said}");
+    assert!(
+        said.contains("Built: notes print."),
+        "the draft is shown: {said}"
+    );
+    assert_eq!(calls(), 1, "no interviewer call for the resume: {said}");
+}

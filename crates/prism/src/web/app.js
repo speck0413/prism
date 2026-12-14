@@ -380,7 +380,7 @@ function crumbs() {
     sub = projectName(app.project);
     if (app.tab === 'settings') title = 'Settings';
     else if (app.tab === 'runs') title = 'Runs';
-    else if (app.tab === 'plan') title = 'Plan';
+    else if (app.tab === 'plan') { title = app.planTitle || 'Plan'; if (app.planTitle) sub = `Plan · ${sub}`; }
     else if (app.tab === 'board') title = 'Board';
     else if (app.tab === 'files') title = 'Files';
     else {
@@ -1426,7 +1426,7 @@ const MODES = [
   ['code', 'Code', 'Edits files and runs commands in the sandbox. You can undo verified edits.'],
   ['plan', 'Plan', 'Plans a change with you, then makes the spec and the cards.'],
 ];
-const modeNow = () => chat.modeWant || chat.mode || 'ask';
+const modeNow = () => chat.modeQueued || chat.modeWant || chat.mode || 'ask';
 function modeChip() {
   const el = $('#mode-chip');
   if (!el) return;
@@ -1438,6 +1438,15 @@ function modeChip() {
 }
 async function setMode(mode) {
   if (mode === modeNow()) return;
+  // Messages still waiting in the outbox (or being delivered) were typed in the old mode: the change
+  // goes in its place behind them, like a model choice, and never overtakes them.
+  if (chat.outbox.length) {
+    chat.outbox.push({ cid: newCid(), mode });
+    chat.modeQueued = mode;
+    modeChip();
+    flush();
+    return;
+  }
   if (chat.id) {
     try {
       await rpc.call('session.control', { path: chat.path, id: chat.id, cmd: 'mode', mode });
@@ -1580,7 +1589,7 @@ function resetChat(path, want) {
     path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], waiting: false, attached: false,
     starting: false, progress: null, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], drafts: [], restored: false, pick: null, modelError: null, reopened: false,
     want: want || 'auto', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
-    changed: new Set(), shared: new Set(), mode: 'ask', modeWant: null, limit: null,
+    changed: new Set(), shared: new Set(), mode: 'ask', modeWant: null, modeQueued: null, limit: null,
     turn: null, turnTexts: [], lastGroup: null, checkpoints: new Map(),
     curTurn: null, editing: null, follow: false, quietDone: false, window: null,
   });
@@ -2065,7 +2074,7 @@ async function deliver(box, open) {
       const m = box[0];
       const id = t.id;
       // A model choice goes in its place among the messages.
-      const choice = m.model !== undefined;
+      const choice = m.model !== undefined || m.mode !== undefined;
       let settingMode = !!t.modeWant;
       try {
         if (t.modeWant) {
@@ -2077,7 +2086,11 @@ async function deliver(box, open) {
           if (t.modeWant === mode) t.modeWant = null;
         }
         settingMode = false;
-        if (choice) await sessionCall(box, 'session.model', { path: t.path, id, model: m.model, effort: m.effort });
+        if (m.mode !== undefined) {
+          // A mode change made behind messages: it goes after them, in order.
+          await rpc.call('session.control', { path: t.path, id, cmd: 'mode', mode: m.mode });
+          if (here()) { chat.mode = m.mode; if (chat.modeQueued === m.mode) chat.modeQueued = null; modeChip(); }
+        } else if (choice) await sessionCall(box, 'session.model', { path: t.path, id, model: m.model, effort: m.effort });
         else await sessionCall(box, 'session.send', { path: t.path, id, model: m.pick.model || 'auto', effort: m.pick.effort, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [], ...(m.device ? { device: m.device } : {}) });
         const i = box.findIndex((x) => x.cid === m.cid);
         if (i >= 0) box.splice(i, 1);
@@ -2101,7 +2114,7 @@ async function deliver(box, open) {
         if (choice && !settingMode && !e.link && !e.harness && e.type !== 'session_retry') {
           const i = box.findIndex((x) => x.cid === m.cid);
           if (i >= 0) box.splice(i, 1);
-          if (here()) modelFailed(m, e);
+          if (here()) { if (m.mode !== undefined) { chat.modeQueued = null; modeChip(); failed(e); } else modelFailed(m, e); }
           else toast('A model change in a chat you left was not made. Open that chat and pick the model again.');
           continue;
         }
@@ -4627,7 +4640,7 @@ function planFailed(e, what) {
 function renderPlan() {
   const view = $('#view-plan');
   if (!app.project) return noProject('plan', 'its plans');
-  if (!plan.cur) { plan.built = null; setKids(view, planHome()); return; }
+  if (!plan.cur) { plan.built = null; if (app.planTitle) { app.planTitle = ''; crumbs(); } setKids(view, planHome()); return; }
   if (plan.built !== plan.cur.id + (plan.cur.finished ? ':done' : '')) {
     plan.built = plan.cur.id + (plan.cur.finished ? ':done' : '');
     setKids(view, h('div', { class: 'app-planview' },
@@ -4676,6 +4689,9 @@ function planHome() {
     mode.note ? h('p', { class: 'ui-secondary app-plannote' }, mode.note) : null,
     appSized ? h('label', { class: 'app-appsized' }, h('input', { type: 'checkbox', id: 'plan-app', checked: !!plan.app, onchange: (e) => { plan.app = e.target.checked; } }),
       h('span', {}, 'App-sized: a whole new app in this project (more areas, its own group on the Board)')) : null,
+    importing ? h('label', { class: 'app-plandoc' }, h('span', { class: 'ui-secondary' }, 'A planning document (optional): a file in this project, like docs/ROADMAP.md'),
+      h('input', { class: 'ui-input', id: 'plan-doc', type: 'text', placeholder: 'docs/ROADMAP.md', 'aria-label': 'Planning document', autocapitalize: 'none', autocomplete: 'off', spellcheck: 'false',
+        value: plan.doc || '', oninput: (e) => { plan.doc = e.target.value; } })) : null,
     importing ? null : seg('Plan depth', l.depths, depth, (v) => { plan.depth = v; renderPlan(); }),
     d && !importing ? h('p', { class: 'ui-secondary app-plannote' }, d.note) : null,
     h('div', { class: 'app-box app-ideabox' }, idea,
@@ -4745,11 +4761,12 @@ async function startPlan() {
   if ((!idea && mode !== 'import') || !plan.list || plan.sending) return;
   const depth = plan.depth || (plan.list.modes.find((x) => x.value === mode) || {}).depth;
   const app = !!plan.app && mode === 'feature';
-  plan.idea = ''; plan.error = null; plan.app = false;
+  const doc = mode === 'import' ? (plan.doc || '').trim() : '';
+  plan.idea = ''; plan.error = null; plan.app = false; plan.doc = '';
   // What the person said shows at once, with the interviewer at work.
   plan.cur = { id: '', idea, mode, busy: true, finished: null, messages: [{ agent: false, text: idea }], lines: [], items: [], last_lines: [], phase: 'questions',
     progress: { text: '0 lines confirmed', stage: '', unsettled_assumed: 0 }, cost: '', build: { running: false } };
-  await turn('plan.start', { path: plan.path, idea, mode, depth, app });
+  await turn('plan.start', { path: plan.path, idea, mode, depth, app, ...(doc ? { doc } : {}) });
 }
 async function resumePlan(id) {
   plan.error = null; plan.notice = '';
@@ -4813,7 +4830,6 @@ function planHead() {
   const kids = [
     h('button', { class: 'ui-btn ui-btn-quiet app-round app-planback', type: 'button', 'aria-label': 'Save and leave', title: 'Plans', disabled: plan.sending, onclick: leavePlan }, icon('back')),
     h('div', { class: 'app-planhead-main' },
-      h('span', { class: 'app-planidea' }, shortText(p.idea, 80)),
       h('span', { class: 'app-planprog' },
         pr.stage ? h('span', { class: 'ui-chip', 'data-status': 'waiting' }, pr.stage) : null,
         h('span', {}, pr.text),
@@ -4823,6 +4839,8 @@ function planHead() {
     !p.finished && lines ? h('button', { class: 'ui-btn app-planall', type: 'button', onclick: allLinesSheet }, `All lines (${lines})`) : null,
   ];
   setKids(el, ...kids.filter(Boolean));
+  // The idea is the app bar's title now (one header, not two).
+  if (app.planTitle !== shortText(p.idea, 40)) { app.planTitle = shortText(p.idea, 40); crumbs(); }
 }
 // Every line so far, by area, each area folded (the window's right-hand list).
 function allLinesSheet() {

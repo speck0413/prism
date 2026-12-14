@@ -710,7 +710,12 @@ fn chats_list(c: &Call) -> Res {
     let live: HashMap<String, (String, &'static str, Option<String>)> = detached::list(&ws)
         .into_iter()
         .filter(|s| !s.chat.is_empty() && !s.status.is_over() && !s.is_gone(&cfg))
-        .map(|s| (s.chat.clone(), (s.id.clone(), s.status.name(), s.limit.clone())))
+        .map(|s| {
+            (
+                s.chat.clone(),
+                (s.id.clone(), s.status.name(), s.limit.clone()),
+            )
+        })
         .collect();
     // A chat whose holder died before its record filled has no messages: they come back from
     // Claude's transcript of its session; where there is none, a holder's first message is the title.
@@ -2133,6 +2138,18 @@ fn plan_start(c: &Call) -> Res {
         c.opt_str("depth")?,
     );
     check_claude(c, &ws)?;
+    // An import's planning document: a file of the project (`doc`, project-relative).
+    let mut docs = Vec::new();
+    if let Some(doc) = c.opt_str("doc")?.map(str::trim).filter(|d| !d.is_empty()) {
+        let full = crate::filesrpc::confine(&ws.root, doc)?;
+        if !full.is_file() {
+            return Err(RpcError::new(
+                ErrorKind::BadPath,
+                format!("{doc:?} is not a file"),
+            ));
+        }
+        docs.push(full);
+    }
     planrpc::start(
         &ws,
         idea,
@@ -2140,6 +2157,7 @@ fn plan_start(c: &Call) -> Res {
         depth,
         c.flag("app", false),
         c.flag("issues", true),
+        docs,
         &mut plan_text(c),
     )
 }

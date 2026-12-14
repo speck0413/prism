@@ -3659,7 +3659,10 @@ mod tests {
             detail: String::new(),
         };
         app.on_chat_event(0, limit("unreachable"));
-        assert_eq!(app.chat.held_limit, None, "an unreachable server is not a limit");
+        assert_eq!(
+            app.chat.held_limit, None,
+            "an unreachable server is not a limit"
+        );
         app.on_chat_event(0, limit("usage_limit"));
         assert_eq!(
             app.chat.held_limit.as_deref(),

@@ -24,6 +24,9 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-link[data-status] { background: var(--ui-cur-status-bg); color: var(--ui-cur-status-fg); border: 1px solid var(--ui-cur-status-border); }
 @media (max-width: 599px) {
   .app-picker { flex: 1 1 auto; }
+  /* The link message gets a line of its own: beside the title it pushed the title out. */
+  .ui-appbar { flex-wrap: wrap; }
+  .app-link { order: 10; flex: 1 0 100%; margin: 0 0 var(--ui-space-1); padding: 2px var(--ui-space-2); white-space: normal; text-align: center; border-radius: var(--ui-radius-card); }
 }
 
 /* ---------------------------------------------------------------- home */
@@ -566,7 +569,11 @@ dialog.ui-sheet { border-radius: 24px; }
 .app-cardid { flex: none; font: var(--ui-type-caption); color: var(--ui-text-secondary); }
 .app-cardtitle { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .app-cardchips { flex: none; display: flex; gap: 4px; }
-@media (max-width: 599px) { .app-cardchips .ui-chip:not(:last-child) { display: none; } }
+/* A phone: every chip stays; they wrap on a line of their own under the title. */
+@media (max-width: 599px) {
+  .app-cardline { flex-wrap: wrap; }
+  .app-cardchips { order: 3; flex: 1 0 100%; flex-wrap: wrap; padding: 0 var(--ui-space-3) var(--ui-space-2); }
+}
 .app-more-btn { flex: none; width: 36px; min-width: 36px; height: 36px; min-height: 36px; padding: 0 !important; border-radius: 50% !important; justify-content: center; }
 .app-grip { flex: none; cursor: grab; padding: 0 0 0 var(--ui-space-2); color: var(--ui-text-secondary); user-select: none; }
 .app-carddetail { display: grid; gap: var(--ui-space-1); padding: 0 var(--ui-space-3) var(--ui-space-3); font: var(--ui-type-dense); }
@@ -829,3 +836,7 @@ body.app-viewing .ui-app { visibility: hidden; }
 }
 /* The last model choice was not taken: the picker says so in red. */
 .app-modelchip.failed, .app-composer .app-modelchip.failed { background: var(--ui-status-error-bg); border: 1px solid var(--ui-status-error-border); color: var(--ui-status-error-fg); }
+
+/* The mode sheet: room between its three rows (each has a caption). */
+#mode-sheet .app-choice { padding-block: var(--ui-space-2); margin-bottom: var(--ui-space-2); }
+.app-plandoc { display: grid; gap: var(--ui-space-1); }

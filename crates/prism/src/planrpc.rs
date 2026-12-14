@@ -412,6 +412,7 @@ pub fn start(
     depth: Option<&str>,
     app: bool,
     issues: bool,
+    docs: Vec<std::path::PathBuf>,
     on_text: &mut dyn FnMut(&str),
 ) -> Res {
     let idea = idea.trim();
@@ -445,10 +446,7 @@ pub fn start(
     if matches!(m, Mode::Feature | Mode::Bug) && plan::folder(ws) == plan::Folder::Unplanned {
         plan::quick_import(ws, None, on_text).map_err(internal)?;
     }
-    let opts = prism_core::import::Options {
-        issues,
-        ..Default::default()
-    };
+    let opts = prism_core::import::Options { docs, issues };
     let p = plan::new_plan(ws, idea, mode, depth, app, &opts).map_err(internal)?;
     let first = p.idea.clone();
     run_turn(ws, p, &first, on_text)

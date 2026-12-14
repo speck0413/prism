@@ -1309,6 +1309,29 @@ let page;
     await page.evaluate(() => { rpc.call = window.__call; });
     await box.press('Enter');
     await log.getByText('echo mode draft').waitFor({ timeout: 20000 });
+    // A mode change made while messages still wait in the outbox goes behind them, never ahead:
+    // the first send is held back, so the second waits in the outbox when the mode is changed.
+    await page.evaluate(() => {
+      window.__order = [];
+      rpc.call = (method, p, ...rest) => {
+        if (method === 'session.send') {
+          window.__order.push('send:' + p.text);
+          return new Promise((r) => setTimeout(r, 500)).then(() => window.__call.call(rpc, method, p, ...rest));
+        }
+        if (method === 'session.control' && p.cmd === 'mode') window.__order.push('mode:' + p.mode);
+        return window.__call.call(rpc, method, p, ...rest);
+      };
+      window.__wasMode = modeNow();
+      send('order one'); send('order two'); setMode(window.__wasMode === 'code' ? 'ask' : 'code');
+    });
+    await page.waitForFunction(() => window.__order.length === 3 && !chat.outbox.length, null, { timeout: 20000 });
+    const orderSaw = await page.evaluate(() => ({ order: window.__order.join(), was: window.__wasMode }));
+    check(orderSaw.order === `send:order one,send:order two,mode:${orderSaw.was === 'code' ? 'ask' : 'code'}`, `a mode change goes in order behind the messages before it (${orderSaw.order})`);
+    await page.evaluate(() => { rpc.call = window.__call; });
+    await log.getByText('echo order two').waitFor({ timeout: 20000 });
+    await page.waitForFunction(() => !chat.busy, null, { timeout: 20000 });
+    await page.evaluate(() => setMode(window.__wasMode));
+    await page.waitForFunction(() => modeNow() === window.__wasMode && !chat.outbox.length, null, { timeout: 10000 });
     // A message typed while the link is down, then the chat left: it still goes to its own chat.
     await linkDown();
     await page.getByText('Reconnecting…').waitFor();
@@ -1590,12 +1613,19 @@ let page;
     await shot(page, 'import-start');
     const IMPORT_DRAFT = 'Stage: drafts\\nA project that makes a file.\\nSkipped: nothing\\n## Area 1 of 1: Files\\n[1] The project makes a file.\\n[2] Built: the check looks for the file\\n[3] To do: a readme (TODO)\\nDONE\\nReason: drafted\\n```json\\n[{\\"id\\":\\"T01\\",\\"title\\":\\"Check for the file\\",\\"done\\":true,\\"lines\\":[2,1]},{\\"id\\":\\"T02\\",\\"title\\":\\"Write a readme\\",\\"acceptance\\":\\"open README.md, see what it does\\",\\"lines\\":[3],\\"est_lines\\":20}]\\n```';
     let ki = reply(IMPORT_DRAFT);
+    // A planning document: a file of the project, named in the import's own field.
+    fs.mkdirSync(path.join(ROOT, 'build', 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(ROOT, 'build', 'docs', 'ROADMAP.md'), '# Roadmap\nship a readme\n');
+    await page.getByRole('textbox', { name: 'Planning document' }).fill('docs/ROADMAP.md');
     await imp.click();
     const accept = page.locator('#plan-accept');
     await accept.waitFor({ timeout: 20000 });
     const ip = fs.readFileSync(`${D}/prompt.${ki}`, 'utf8');
     check(fs.readFileSync(`${D}/oargv.${ki}`, 'utf8').includes('files.txt'), 'the import names the file list Prism made');
     check(ip.includes('Import this project'), `the import starts with its note (${ip.slice(0, 80)})`);
+    check(fs.readFileSync(`${D}/oargv.${ki}`, 'utf8').includes('Planning documents the person added'), 'the import names the planning document');
+    const planDirs = fs.readdirSync(path.join(ROOT, 'build', '.prism', 'plans'));
+    check(planDirs.some((d) => fs.existsSync(path.join(ROOT, 'build', '.prism', 'plans', d, 'import', 'docs', 'ROADMAP.md'))), 'the planning document is copied for the agent');
     check(await page.getByText('Draft: 1 built, 1 to do').isVisible(), 'the draft counts built and to-do cards');
     check(!fs.existsSync(path.join(ROOT, 'build', 'plan', 'tickets.json')), 'nothing is saved before the person accepts');
     await shot(page, 'import-draft');
@@ -1706,6 +1736,9 @@ let page;
     await cardsArea.getByRole('button', { name: 'Card T01 Tags' }).click();
     await cardsArea.getByText('type #a, see tag a').waitFor();
     await shot(page, 'plan-card-open');
+    // One header, not two: the idea is the app bar's title, and the page has no second title.
+    const planHeads = await page.evaluate(() => ({ crumb: document.querySelector('#crumbs .app-crumb').textContent, sub: document.querySelector('#crumbs .app-crumb-sub').textContent, idea: document.querySelectorAll('#view-plan .app-planidea').length }));
+    check(planHeads.crumb === 'a notes app' && planHeads.sub.startsWith('Plan') && planHeads.idea === 0, `the plan's title is in the app bar only (${JSON.stringify(planHeads)})`);
     // Split the big card, from its sheet; the plan changes only once the pieces are agreed.
     reply(PLAN_PIECES);
     await cardsArea.getByRole('button', { name: 'Card actions T02' }).click();

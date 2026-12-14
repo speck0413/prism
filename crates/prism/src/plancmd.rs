@@ -69,12 +69,16 @@ pub fn run(
     let mut input = stdin.lock();
     let mut p;
     let mut message;
+    // An import's draft that was left to accept: resuming shows it as it was, with no turn (a turn
+    // costs a call and the draft needs no answer to be accepted).
+    let mut show_draft = false;
     match (resume, idea) {
         (Some(id), _) => {
             let Some(found) = Plan::load(&ws, &id) else {
                 bail!("no plan called {id}; `prism plan --list` shows them");
             };
             p = found;
+            show_draft = p.draft.is_some() && p.finished.is_none();
             message = prism_core::templates::text(Some(&ws), "plan-resume", &[]);
         }
         (None, idea) => {
@@ -112,11 +116,24 @@ pub fn run(
         }
     }
     loop {
-        writeln!(out, "\n... waiting for the interviewer")?;
-        let turn = plan::turn(&ws, &mut p, &message, model.as_deref(), &mut |_| {})?;
-        show(&p, &turn.blocks, &mut out)?;
-        if let Some(e) = turn.error {
-            eprintln!("{e}");
+        if std::mem::take(&mut show_draft) {
+            let blocks: Vec<plan::Block> = p
+                .lines
+                .values()
+                .map(|l| plan::Block::Line {
+                    id: l.id,
+                    text: l.text.clone(),
+                    assumed: false,
+                })
+                .collect();
+            show(&p, &blocks, &mut out)?;
+        } else {
+            writeln!(out, "\n... waiting for the interviewer")?;
+            let turn = plan::turn(&ws, &mut p, &message, model.as_deref(), &mut |_| {})?;
+            show(&p, &turn.blocks, &mut out)?;
+            if let Some(e) = turn.error {
+                eprintln!("{e}");
+            }
         }
         if let Some(f) = &p.finished {
             writeln!(

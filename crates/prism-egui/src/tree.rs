@@ -753,9 +753,17 @@ pub(crate) fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
     let icon_x = x0 + 18.0 + 8.0;
     icons::paint(
         ui,
-        if look.held { Icon::Hourglass } else { look.icon },
+        if look.held {
+            Icon::Hourglass
+        } else {
+            look.icon
+        },
         Rect::from_center_size(Pos2::new(icon_x, rect.center().y), Vec2::splat(14.0)),
-        if look.held { t.usage.fg } else { t.text_secondary },
+        if look.held {
+            t.usage.fg
+        } else {
+            t.text_secondary
+        },
     );
     let time = ui.painter().layout_no_wrap(
         look.when.to_string(),

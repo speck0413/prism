@@ -4373,3 +4373,37 @@ fn a_family_word_reaches_claude_as_written_and_the_chat_names_what_answered() {
     );
     r.close();
 }
+
+#[test]
+fn an_imports_planning_document_is_a_file_of_the_project() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    std::fs::create_dir_all(t.proj().join("docs")).unwrap();
+    std::fs::write(t.proj().join("docs/ROADMAP.md"), "# Roadmap\nship tags\n").unwrap();
+    for bad in ["../outside.md", "/etc/hostname", "docs/missing.md", "docs"] {
+        let (kind, _) = r.fail(
+            "plan.start",
+            json!({"path": p, "idea": "", "mode": "import", "doc": bad}),
+        );
+        assert!(
+            ["bad_path", "not_found"].contains(&kind.as_str()),
+            "{bad}: {kind}"
+        );
+    }
+    next_reply(&t, "[1] Built: notes.\\nDONE\\nReason: read");
+    let s = r.call(
+        "plan.start",
+        json!({"path": p, "idea": "", "mode": "import", "doc": "docs/ROADMAP.md"}),
+    );
+    let id = s["plan"]["id"].as_str().unwrap().to_string();
+    let copied = t
+        .proj()
+        .join(format!(".prism/plans/{id}/import/docs/ROADMAP.md"));
+    assert_eq!(
+        std::fs::read_to_string(&copied).unwrap_or_default(),
+        "# Roadmap\nship tags\n",
+        "the document is copied for the agent"
+    );
+    r.close();
+}
