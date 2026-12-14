@@ -125,6 +125,7 @@ pub fn stage(ws: &Workspace, raw: &str, data: &[u8]) -> Result<String> {
         words("attach_type")
     );
     let dir = directory(ws, &[".prism", "uploads"])?;
+    sweep(ws);
     crate::init::ensure_ignored(ws, "uploads/")?;
     let tmp = tempfile::Builder::new()
         .prefix("draft-")
@@ -142,6 +143,48 @@ pub fn stage(ws: &Workspace, raw: &str, data: &[u8]) -> Result<String> {
         token.file_name().unwrap().to_string_lossy(),
         name
     ))
+}
+
+/// How long an upload draft or a raw copy may sit unused before it is swept.
+const STALE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Remove the drafts of interrupted uploads and the raw copies of `prism docs raw` that nobody
+/// has touched for a day. Best effort: a folder that cannot be removed stays for the next sweep.
+pub fn sweep(ws: &Workspace) {
+    sweep_older(ws, STALE);
+}
+
+fn sweep_older(ws: &Workspace, age: std::time::Duration) {
+    for (parts, drafts) in [
+        ([".prism", "uploads"], true),
+        ([".prism", "tmp"], false),
+    ] {
+        let Ok(dir) = ws.root.canonicalize().map(|r| r.join(parts[0]).join(parts[1])) else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let mine = if drafts {
+                token(&name)
+            } else {
+                name.starts_with(library::RAW_PREFIX)
+            };
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|e| e >= age);
+            if mine && old && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                library::cancel(&entry.path());
+                library::finish(&entry.path());
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
 }
 
 fn draft_dir(ws: &Workspace, path: &str) -> Option<PathBuf> {
@@ -269,6 +312,7 @@ pub fn claim(ws: &Workspace, chat: &str, path: &str) -> Result<String> {
         _ => anyhow::bail!("invalid attachment"),
     };
     ensure!(safe_name(name) == name, "invalid attachment");
+    sweep(ws);
     let uploads = directory(ws, &[".prism", "chats", chat, "uploads"])?;
     // Older chats kept the draft name. A saved path can only reopen an existing file.
     let id = if draft && !uploads.join(id).exists() {

@@ -582,14 +582,33 @@ pub fn read(path: &Path, doc: &str, part: Part, max_bytes: usize) -> Result<Stri
     ))
 }
 
-/// Write the original to a new read-only file in the temp folder and return its path.
+/// The folder name prefix of a raw copy (swept after a day, see `attachments::sweep`).
+pub(super) const RAW_PREFIX: &str = "raw-";
+
+/// Write the original to a new read-only file and return its path. The file goes in the
+/// project's `.prism/tmp` when the library lives under one (the system temp folder may be RAM).
 pub fn raw(path: &Path, doc: &str) -> Result<PathBuf> {
     let lib = open(path)?;
     let d = resolve(&lib, doc)?;
-    let dir = tempfile::Builder::new()
-        .prefix("prism-raw-")
-        .tempdir()?
-        .keep();
+    let scratch = path
+        .canonicalize()
+        .ok()
+        .and_then(|p| {
+            p.ancestors()
+                .find(|a| a.file_name().is_some_and(|n| n == ".prism"))
+                .map(|a| a.join("tmp"))
+        })
+        .filter(|t| fs::create_dir_all(t).is_ok());
+    if let Some(root) = scratch.as_deref().and_then(|t| t.parent()?.parent()) {
+        let _ = crate::init::ensure_ignored(&crate::workspace::Workspace::at(root), "tmp/");
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(RAW_PREFIX);
+    let dir = match &scratch {
+        Some(t) => builder.tempdir_in(t)?,
+        None => builder.tempdir()?,
+    }
+    .keep();
     let out = dir.join(super::safe_name(&d.name));
     lib.materialize(d.id, &out).map_err(lib_error)?;
     let mut perm = fs::metadata(&out)?.permissions();

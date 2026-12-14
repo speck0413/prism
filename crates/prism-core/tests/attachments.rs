@@ -530,3 +530,33 @@ fn saved_uploads_have_unique_numbers_and_old_paths_still_replay() {
     assert_eq!(std::fs::read(ws.root.join(first)).unwrap(), b"first");
     assert!(!stored(".prism/chats/chat1/uploads/../notes.txt"));
 }
+
+#[test]
+fn stale_drafts_and_raw_copies_are_swept_and_raw_copies_stay_in_the_project() {
+    let (_t, ws) = workspace();
+    let old = stage(&ws, "old.txt", b"left behind").unwrap();
+    let stale = ws.root.join(&old).parent().unwrap().to_path_buf();
+    let two_days = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+    std::fs::File::open(&stale)
+        .unwrap()
+        .set_modified(two_days)
+        .unwrap();
+    // A raw copy lives under .prism/tmp of the project that owns the library.
+    let f = stage(&ws, "a.csv", b"Rail,Volts\nVDDIO,1.8 V\n").unwrap();
+    assert!(matches!(wait_ready(&ws, &f), Status::Ready { .. }));
+    let p = claim(&ws, "chat1", &f).unwrap();
+    let m = modes::with_attachments(Some(&ws), std::slice::from_ref(&p), "ask");
+    assert!(for_backend(&ws, &m, false).contains("document library"));
+    // The new upload swept the old draft.
+    assert!(!stale.exists(), "the old draft is swept");
+    let raw = library::raw(&chat_library(&ws), "1").unwrap();
+    let scratch = ws.root.canonicalize().unwrap().join(".prism/tmp");
+    assert!(raw.starts_with(&scratch), "{raw:?}");
+    let dir = raw.parent().unwrap().to_path_buf();
+    std::fs::File::open(&dir)
+        .unwrap()
+        .set_modified(two_days)
+        .unwrap();
+    attachments::sweep(&ws);
+    assert!(!dir.exists(), "the old raw copy is swept");
+}
