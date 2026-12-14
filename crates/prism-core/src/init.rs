@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 const CONFIG: &str = include_str!("defaults/prism.toml");
-const SYSTEM: &str = include_str!("defaults/system.md");
+pub(crate) const SYSTEM: &str = include_str!("defaults/system.md");
 /// Whether `name` is one of the helpers `prism init` writes (they keep runs and the council
 /// working, so the windows offer no Remove for them).
 pub fn is_builtin_agent(name: &str) -> bool {

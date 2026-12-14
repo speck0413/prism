@@ -420,6 +420,71 @@ pub fn write_defaults(ws: &Workspace) -> std::io::Result<Vec<std::path::PathBuf>
     Ok(created)
 }
 
+/// Every version of every shipped template that git has held, `name hash` per line (see
+/// `scripts/prompt-history.py`): what tells an untouched older default from an edited copy.
+const HISTORY: &str = include_str!("defaults/prompt-history.txt");
+
+/// FNV-1a 64 of `text` with CRLF as LF and trailing whitespace dropped, in hex.
+pub fn text_hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.replace("\r\n", "\n").trim_end().bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// What [`refresh_defaults`] did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Refreshed {
+    /// Copies that still held an older shipped default, now replaced by the new one.
+    pub updated: Vec<String>,
+    /// Edited copies whose shipped default has changed: left as they are, reported once per
+    /// shipped version.
+    pub edited: Vec<String>,
+}
+
+/// Bring a project's `.prism/prompts/` up to this version's defaults: a copy that equals an older
+/// shipped version (unedited) is replaced; an edited copy is never touched, and is named once
+/// per new shipped version (in `.prism/prompts/.refresh`). Missing files are not created.
+pub fn refresh_defaults(ws: &Workspace) -> std::io::Result<Refreshed> {
+    let dir = ws.dir().join("prompts");
+    let mut out = Refreshed::default();
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    let owner: &[(&str, &str)] = if owner_pack(ws) { OWNER } else { &[] };
+    let told_path = dir.join(".refresh");
+    let told = std::fs::read_to_string(&told_path).unwrap_or_default();
+    let mut told_now: Vec<String> = told.lines().map(String::from).collect();
+    let system = [("system", crate::init::SYSTEM)];
+    for (name, shipped) in DEFAULTS.iter().chain(owner).chain(system.iter()) {
+        let mut path = dir.clone();
+        path.extend(format!("{name}.md").split('/'));
+        let Ok(have) = crate::text::read(&path) else {
+            continue;
+        };
+        let (have_hash, new_hash) = (text_hash(&have), text_hash(shipped));
+        if have_hash == new_hash {
+            continue;
+        }
+        if HISTORY.lines().any(|l| l == format!("{name} {have_hash}")) {
+            std::fs::write(&path, shipped)?;
+            out.updated.push((*name).into());
+        } else {
+            let line = format!("{name} {new_hash}");
+            if !told_now.contains(&line) {
+                told_now.retain(|l| !l.starts_with(&format!("{name} ")));
+                told_now.push(line);
+                out.edited.push((*name).into());
+            }
+        }
+    }
+    if !out.edited.is_empty() {
+        std::fs::write(&told_path, told_now.join("\n") + "\n")?;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,5 +685,31 @@ mod tests {
         std::fs::write(&path, "mine").unwrap();
         assert!(write_defaults(&ws).unwrap().is_empty());
         assert_eq!(crate::text::read(&path).unwrap(), "mine");
+    }
+
+    const OLD_PLAN_CLOSE: &str = "You said DONE, but the close-out is not finished: {{missing}} {{#many}}have{{/many}}{{^many}}has{{/many}} not been done yet (no message of yours carried that Stage line). Do it now, in the same format, one step per message, each starting with its Stage line. Say DONE again, with the ticket list, only after all three steps are done.\n";
+
+    #[test]
+    fn an_older_untouched_default_is_replaced_and_an_edited_copy_is_kept_and_named_once() {
+        let d = tempfile::tempdir().unwrap();
+        crate::init::init(d.path()).unwrap();
+        let ws = Workspace::at(d.path());
+        let prompts = ws.dir().join("prompts");
+        // plan-close still holds a version shipped earlier; run-again was edited.
+        std::fs::write(prompts.join("plan-close.md"), OLD_PLAN_CLOSE).unwrap();
+        std::fs::write(prompts.join("run-again.md"), "my own words\n").unwrap();
+        let first = refresh_defaults(&ws).unwrap();
+        assert_eq!(first.updated, vec!["plan-close"]);
+        assert_eq!(first.edited, vec!["run-again"]);
+        assert_eq!(
+            std::fs::read_to_string(prompts.join("plan-close.md")).unwrap(),
+            default_text("plan-close").unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(prompts.join("run-again.md")).unwrap(),
+            "my own words\n"
+        );
+        // Nothing more to say the second time.
+        assert_eq!(refresh_defaults(&ws).unwrap(), Refreshed::default());
     }
 }

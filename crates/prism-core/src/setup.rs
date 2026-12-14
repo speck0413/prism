@@ -71,6 +71,19 @@ impl Setup {
         let config = Config::load(ws)?;
         crate::tmp::configure(&config.temp);
         crate::tmp::sweep(ws);
+        if let Ok(r) = crate::templates::refresh_defaults(ws) {
+            for (key, names) in [
+                ("prompts_updated", &r.updated),
+                ("prompts_newer", &r.edited),
+            ] {
+                if !names.is_empty() {
+                    eprintln!(
+                        "{}",
+                        crate::templates::message(Some(ws), key, &[("names", &names.join(", "))])
+                    );
+                }
+            }
+        }
         let agents: Vec<Agent> = agents::list(ws)?
             .into_iter()
             .filter(|a| a.subagent)

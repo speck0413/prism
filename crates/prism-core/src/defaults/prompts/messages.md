@@ -7,6 +7,8 @@ ctx_design_workspace: workspace design guide
 ctx_mcp_desc: MCP server ({{summary}}); loading it enables the server for the session
 ctx_mcp_requested: mcp:{{name}} will be enabled; end your turn and you will be resumed with it.
 mcp_enabled: mcp:{{name}} is now enabled
+prompts_updated: Prism updated these prompts to the new version (you had not edited them): {{names}}.
+prompts_newer: These prompts you edited have a newer Prism version, so yours are kept: {{names}}. Delete a file in .prism/prompts and run `prism init` to take the new one.
 check_needs_bash: Prism needs Git for Windows' bash to run this project's check.
 run_locked: Another `prism flow run` (pid {{pid}}) is already working in this workspace. Wait for it to finish, or stop it first.
 run_busy: A run or plan build is already working in this project. Wait for it to finish or stop it first.
