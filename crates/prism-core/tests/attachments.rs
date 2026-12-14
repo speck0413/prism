@@ -347,34 +347,6 @@ fn a_library_cut_off_mid_write_still_opens_and_takes_the_file() {
 }
 
 #[test]
-fn code_mode_returns_only_the_program_result() {
-    let (_t, ws) = with_mode("library-code");
-    let (_, m) = send(
-        &ws,
-        "limits.csv",
-        "Parameter,Min,Typ,Max,Unit\nQuiescent current,,35,50,µA\nSupply voltage,1.8,3.3,3.6,V\n"
-            .as_bytes(),
-    );
-    let a = for_backend(&ws, &m, false);
-    assert!(
-        a.contains("prism docs query") && !a.contains("prism docs search"),
-        "{a}"
-    );
-    let lib = chat_library(&ws);
-    let out = attachments::query::run(
-        &lib,
-        "async (lib) => { const out = []; for (const d of lib.list()) for (const t of lib.index(d.id).tables) for (const r of lib.table(d.id, t.id).rows) if (/quiescent/i.test(r.cells[0])) out.push({typ: r.cells[2], max: r.cells[3], unit: r.cells[4], page: r.page}); return out; }",
-    )
-    .unwrap();
-    assert_eq!(out, r#"[{"typ":"35","max":"50","unit":"µA","page":1}]"#);
-    assert!(attachments::query::run(&lib, "async (lib) => { while (true) {} }").is_err());
-    let err = attachments::query::run(&lib, "async (lib) => lib.read(9, {page: 1})")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("no document 9"), "{err}");
-}
-
-#[test]
 fn benchmark_arms_markdown_source_and_lopdf() {
     let bytes = pdf(3, (2, "Reset pin RST active low."));
     let (_t, ws) = with_mode("markdown");

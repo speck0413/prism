@@ -2,7 +2,6 @@
 //! into a chat. The saved conversation only names originals, even across model changes.
 mod convert;
 pub mod library;
-pub mod query;
 use crate::{templates::message, workspace::Workspace};
 use anyhow::{ensure, Result};
 pub use library::Status;
@@ -78,15 +77,17 @@ fn directory(ws: &Workspace, parts: &[&str]) -> Result<PathBuf> {
 }
 
 /// How attachments reach the agent (`[attachments] mode` in prism.toml, a benchmark switch kept
-/// out of the settings screens; see docs/DESIGN.md, "Attachment arms").
+/// out of the settings screens; see docs/DESIGN.md, "Attachment arms"). A Code Mode arm
+/// (`prism docs query`, a JavaScript program against the library) was measured against `library`
+/// on the 30 corpus questions of harness-status/bench/attach-tokens with Haiku and removed: about
+/// as many tokens per right answer (2.5% fewer), one more wrong answer, 17% more cost per right
+/// answer (DESIGN.md, "Attachment arms").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
     /// The chat's document library, read with `prism docs search/read/list/raw`.
     #[default]
     Library,
-    /// The same library, read with `prism docs query` (Code Mode).
-    LibraryCode,
     /// docmill's Markdown as a plain file beside the original.
     Markdown,
     /// The original only.
@@ -318,14 +319,9 @@ pub fn for_backend(ws: &Workspace, prompt: &str, claude: bool) -> String {
         })
         .collect();
     if let (Some(lib), Some(at)) = (library, last) {
-        let name = if mode == Mode::LibraryCode {
-            "docs-query"
-        } else {
-            "docs-library"
-        };
         out.insert(
             at + 1,
-            crate::templates::text(Some(ws), name, &[("library", &lib)]),
+            crate::templates::text(Some(ws), "docs-library", &[("library", &lib)]),
         );
     }
     out.join("\n")
@@ -368,7 +364,7 @@ fn describe(
         k if !library::supported(k) => read(path),
         _ if !stored(path) => msg("attached_missing", &[]),
         _ if mode == Mode::Source => original(None),
-        _ if matches!(mode, Mode::Library | Mode::LibraryCode) => match library::ensure(ws, path) {
+        _ if mode == Mode::Library => match library::ensure(ws, path) {
             Ok(doc) => {
                 let lib = library::of_upload(ws, path)
                     .and_then(|l| {

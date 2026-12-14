@@ -283,7 +283,7 @@ pub(super) fn start(file: PathBuf, mode: Mode) {
         };
         let cancel = Some(job.cancel.clone());
         let result = match mode {
-            Mode::Library | Mode::LibraryCode => convert_draft(&file, &dir, cancel, progress),
+            Mode::Library => convert_draft(&file, &dir, cancel, progress),
             _ => markdown(&file, mode, cancel, Some(progress)).map(|_| String::new()),
         };
         if let Ok(mut s) = job.status.lock() {
@@ -359,7 +359,7 @@ fn fail(key: &str, vars: &[(&str, &str)]) -> anyhow::Error {
     anyhow!(message(None, key, vars))
 }
 
-pub(super) fn lib_error(e: docmill_library::Error) -> anyhow::Error {
+fn lib_error(e: docmill_library::Error) -> anyhow::Error {
     match e {
         docmill_library::Error::NotFound(id) => fail("docs_no_doc", &[("doc", &id.to_string())]),
         docmill_library::Error::Range => fail("docs_range", &[]),
@@ -382,12 +382,12 @@ pub fn locate(given: Option<&Path>) -> Result<PathBuf> {
         .ok_or_else(|| fail("docs_no_library", &[]))
 }
 
-pub(super) fn open(path: &Path) -> Result<Library> {
+fn open(path: &Path) -> Result<Library> {
     Library::open(path).map_err(lib_error)
 }
 
 /// A document by its number or its name.
-pub(super) fn resolve(lib: &Library, doc: &str) -> Result<DocumentInfo> {
+fn resolve(lib: &Library, doc: &str) -> Result<DocumentInfo> {
     if let Ok(id) = doc.parse::<u32>() {
         return lib.info(id).map_err(lib_error);
     }
@@ -435,7 +435,7 @@ pub struct Find<'a> {
     pub limit: usize,
 }
 
-pub(super) fn search_options(lib: &Library, f: &Find) -> Result<SearchOptions> {
+fn search_options(lib: &Library, f: &Find) -> Result<SearchOptions> {
     let doc = f.doc.map(|d| resolve(lib, d)).transpose()?.map(|d| d.id);
     let pages = match f.pages {
         None => None,

@@ -230,7 +230,6 @@ docs_kind: --kind takes text, table or figure.
 docs_no_hits: No matches. Try other words, or fewer of them.
 docs_cut: [… cut at 4 KB: narrow the search or read a smaller part …]
 docs_more: (cut: read fewer lines for the rest)
-docs_query_failed: The query failed: {{reason}}
 attach_invalid: This file could not be read. Check that it opens and has no password.
 attached_only: The user sent the attached files without a message. Read them and say briefly what they are; ask what to do with them if it is not clear.
 auto_switch: It appears needs have changed and {{to}} is the ideal model. Loading this conversation costs about ${{extra}} extra now (the cache is warm on {{from}}); later turns about {{ratio}}x.

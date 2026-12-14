@@ -57,7 +57,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "docs-library",
         include_str!("defaults/prompts/docs-library.md"),
     ),
-    ("docs-query", include_str!("defaults/prompts/docs-query.md")),
     (
         "topic-access",
         include_str!("defaults/prompts/topic-access.md"),

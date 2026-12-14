@@ -1241,7 +1241,6 @@ switch, not a setting: it is not in the settings screens or the template.
 | mode | what the agent gets |
 |---|---|
 | `library` (default) | the chat's library and `prism docs search/read/list/raw` |
-| `library-code` | the same library and `prism docs query '<async JS function>'` (Code Mode, `attachments/query.rs`, prompt `docs-query.md`) |
 | `markdown` | docmill's Markdown as `<file>.md` beside the original; its own file tools |
 | `source` | the original only (Claude reads PDFs itself; other routes get the "cannot read" note) |
 | `lopdf` | the page text Prism used before docmill (PDF only); deleted after the benchmark |
@@ -1250,6 +1249,18 @@ switch, not a setting: it is not in the settings screens or the template.
 converting, in every mode (in the library as `<name>.md`): this feeds another converter's output
 (Docling's) through the same path. Each turn's tokens (input, cached, output) and cost are in
 `runs/dispatches.jsonl`; `prism stats --chat <id> --json` prints one chat's turns.
+
+**Code Mode, measured and removed (2026-12-13).** A `library-code` arm gave the agent
+`prism docs query '<async JS function>'`: one program against a read-only `lib` (list, search,
+index, table, figure, read) in QuickJS, only its JSON result in the context. It was to stay only
+with fewer tokens per right answer than `library` and no more wrong answers. The 30 corpus
+questions of the attach-tokens set, one fresh chat each, Haiku at low effort, driven through the
+web app (30 per arm, interleaved): `library` 30 right, 0 wrong, 1.13 M tokens (37.5 K per right
+answer, $0.061); `library-code` 29 right, 1 wrong (q25: a 2-bit RP2040-style code instead of
+RP2350's 0xAA1), 1.06 M tokens (36.6 K per right answer, $0.069). The question set's regex grader
+counted 5 and 4 wrong, but 7 of those 9 answers were right with a neighbouring value named as
+context; each was read against the expected answer. About the same tokens, one more wrong answer
+and 17% more cost per right answer, so it was removed.
 
 ## Out of scope (fork or later)
 Other backends (the `Backend` trait leaves room; `jsonl-adapter` is reserved), worktrees and parallel tickets,

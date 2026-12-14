@@ -5542,14 +5542,6 @@ fn docs_commands_read_a_chats_library_and_one_chats_turns_are_json() {
         std::fs::read(env.workspace().join(&saved)).unwrap()
     );
     std::fs::remove_dir_all(Path::new(raw.trim()).parent().unwrap()).unwrap();
-    let q = env.ok(&[
-        "docs",
-        "query",
-        "async (lib) => lib.list().map(d => d.name)",
-        "-l",
-        lib,
-    ]);
-    assert_eq!(q, "[\"limits.csv\"]\n");
     // From the chat's folder, no --library is needed.
     let mut cmd = prism_cmd();
     cmd.args(["docs", "list"])

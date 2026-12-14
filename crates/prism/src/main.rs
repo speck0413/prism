@@ -640,12 +640,6 @@ enum DocsCommand {
         #[command(flatten)]
         lib: LibraryArg,
     },
-    /// Run one async JavaScript function of `lib` and print its JSON result (Code Mode)
-    Query {
-        program: String,
-        #[command(flatten)]
-        lib: LibraryArg,
-    },
 }
 
 #[derive(Subcommand)]
@@ -1019,7 +1013,7 @@ fn main() -> Result<()> {
 }
 
 fn docs(c: DocsCommand) -> Result<()> {
-    use prism_core::attachments::{library, query};
+    use prism_core::attachments::library;
     let at = |l: &LibraryArg| library::locate(l.library.as_deref());
     let out = match c {
         DocsCommand::Search {
@@ -1066,7 +1060,6 @@ fn docs(c: DocsCommand) -> Result<()> {
         DocsCommand::Raw { doc, lib } => {
             format!("{}\n", library::raw(&at(&lib)?, &doc)?.display())
         }
-        DocsCommand::Query { program, lib } => format!("{}\n", query::run(&at(&lib)?, &program)?),
     };
     print!("{out}");
     Ok(())
