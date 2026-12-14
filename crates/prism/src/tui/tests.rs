@@ -1693,3 +1693,46 @@ fn keys_on_a_selected_tool_row_copy_its_input_and_output_in_full() {
         Some(format!("ls -la\necho done\n\n{long}"))
     );
 }
+
+// ---------------------------------------------------------------- the @ topic picker
+
+#[test]
+fn typing_at_lists_topics_and_the_chosen_one_goes_with_the_next_message() {
+    use prism_core::topics::{Index, Thread};
+    let mut t = T::new();
+    Index {
+        chat: "older".into(),
+        threads: vec![Thread {
+            id: "t1".into(),
+            label: "garden plan".into(),
+            messages: vec!["what to plant".into()],
+            ..Thread::default()
+        }],
+        ..Index::default()
+    }
+    .save(&t.ws)
+    .unwrap();
+    t.key(KeyCode::F(2));
+    t.type_text("see @gar");
+    t.wait_frame("Point to a topic");
+    t.assert_frame("@garden plan");
+    t.key(KeyCode::Enter);
+    // The word is gone from the box; the topic is a chip on the message line.
+    assert_eq!(t.app.chat_input(), "see ");
+    let frame = t.assert_frame("Message · @garden plan");
+    assert!(!frame.contains("Point to a topic"), "{frame}");
+    t.type_text("now");
+    t.key(KeyCode::Enter);
+    t.wait("the answer", |a| !a.chat.busy());
+    let log = std::fs::read_to_string(t.path("t/order.log")).unwrap();
+    assert!(
+        log.contains("garden plan") && log.contains("older/topics/t1.md"),
+        "the agent is told where the topic is: {log}"
+    );
+    t.assert_not_frame("Message · @garden plan");
+    // Your own message shows as you typed it.
+    t.assert_frame("› see now");
+    // A word that matches nothing says so, and Enter still sends.
+    t.type_text("@zzzz");
+    t.wait_frame("No topic matches");
+}

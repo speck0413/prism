@@ -288,7 +288,7 @@ impl App {
             profile,
             web,
             mcp: self.chat.enabled.clone(),
-            refs: Vec::new(),
+            refs: std::mem::take(&mut self.chat.sent_refs),
             files: Vec::new(),
             device: None,
         }

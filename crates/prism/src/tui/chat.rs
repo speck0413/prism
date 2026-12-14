@@ -180,6 +180,14 @@ pub(super) struct Chat {
     pub(super) card_naming: bool,
     /// The chosen line of the command popup.
     pub(super) slash_sel: usize,
+    /// Topics pointed to with `@` for the next message: (`<chat>/<thread>`, label).
+    pub(super) refs: Vec<(String, String)>,
+    /// The references of the message being sent to a remote chat (`SendOpts.refs`).
+    pub(super) sent_refs: Vec<String>,
+    /// The `@` word the topic picker lists for (what follows the `@`), its list and chosen line.
+    ref_query: Option<String>,
+    ref_list: Vec<topics::TopicChoice>,
+    ref_sel: usize,
     /// The topic the conversation shows now (a divider marks a change).
     pub(super) shown_topic: Option<String>,
     /// The chat list (Ctrl+L) while it is open.
@@ -258,6 +266,11 @@ impl Chat {
             card: None,
             card_naming: false,
             slash_sel: 0,
+            refs: Vec::new(),
+            sent_refs: Vec::new(),
+            ref_query: None,
+            ref_list: Vec::new(),
+            ref_sel: 0,
             shown_topic: None,
             list: None,
             auto_model: None,
@@ -1122,6 +1135,11 @@ impl App {
     // ------------------------------------------------------------ keys
 
     pub(super) fn chat_key(&mut self, k: KeyEvent) {
+        self.chat_key_inner(k);
+        self.refs_refresh();
+    }
+
+    fn chat_key_inner(&mut self, k: KeyEvent) {
         if self.chat.confirm_interrupt {
             self.chat.confirm_interrupt = false;
             if matches!(k.code, KeyCode::Char('y' | 'Y')) {
@@ -1151,7 +1169,8 @@ impl App {
             self.chat_list_open();
             return;
         }
-        if self.slash_key(k)
+        if self.ref_key(k)
+            || self.slash_key(k)
             || self.switch_card_key(k)
             || self.size_card_key(k)
             || self.sandbox_card_key(k)
@@ -1196,6 +1215,7 @@ impl App {
 
     pub(super) fn chat_paste(&mut self, text: &str) {
         self.chat.input.apply(Key::Paste(text.to_string()));
+        self.refs_refresh();
     }
 
     pub(super) fn chat_mouse(&mut self, m: MouseEvent) {
@@ -1274,6 +1294,120 @@ impl App {
     }
 
     // ------------------------------------------------------------ sending and commands
+
+    /// Keep the `@` picker's list in step with what is typed: it lists this project's topics
+    /// while the message ends in an `@` word.
+    fn refs_refresh(&mut self) {
+        let typed = self.chat.input.text();
+        let q = topics::at_query(&typed).map(|(_, q)| q.to_string());
+        if q == self.chat.ref_query {
+            return;
+        }
+        self.chat.ref_sel = 0;
+        self.chat.ref_list = match &q {
+            Some(q) => {
+                let here = self
+                    .chat
+                    .topics
+                    .as_ref()
+                    .map(|t| t.index.chat.clone())
+                    .unwrap_or_default();
+                topics::Topics::pickable(&self.ws, &here, q)
+            }
+            None => Vec::new(),
+        };
+        self.chat.ref_query = q;
+    }
+
+    /// Keys of the `@` picker: Up and Down choose, Tab or Enter takes the topic (it becomes a
+    /// chip on the message line), Backspace on an empty line takes the last chip off.
+    fn ref_key(&mut self, k: KeyEvent) -> bool {
+        let plain = k.modifiers.is_empty();
+        if self.chat.ref_query.is_none() {
+            if k.code == KeyCode::Backspace && plain && self.chat.input.is_empty() {
+                return self.chat.refs.pop().is_some();
+            }
+            return false;
+        }
+        let n = self.chat.ref_list.len();
+        if n == 0 {
+            return false;
+        }
+        match k.code {
+            KeyCode::Down if plain => self.chat.ref_sel = (self.chat.ref_sel + 1).min(n - 1),
+            KeyCode::Up if plain => self.chat.ref_sel = self.chat.ref_sel.saturating_sub(1),
+            KeyCode::Tab | KeyCode::Enter if plain || k.code == KeyCode::Tab => {
+                let c = self.chat.ref_list[self.chat.ref_sel.min(n - 1)].clone();
+                let typed = self.chat.input.text();
+                if let Some((at, _)) = topics::at_query(&typed) {
+                    self.chat.input.set_text(&typed[..at]);
+                }
+                self.chat.refs.retain(|r| r.0 != c.reference);
+                self.chat.refs.push((c.reference, c.label));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The `@` picker's popup.
+    fn ref_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let th = self.theme;
+        if self.chat.ref_query.is_none() {
+            return Vec::new();
+        }
+        let list = &self.chat.ref_list;
+        let head = if list.is_empty() {
+            "┌ No topic matches"
+        } else {
+            "┌ Point to a topic · ↑↓ choose · Tab or Enter takes it"
+        };
+        let mut out = vec![Line::styled(head, th.fg(Tok::Accent))];
+        let sel = self.chat.ref_sel.min(list.len().saturating_sub(1));
+        let start = sel.saturating_sub(9);
+        for (i, c) in list.iter().enumerate().skip(start).take(10) {
+            let text = super::widgets::trunc(
+                &format!(
+                    "{} @{}  {}",
+                    if i == sel { "›" } else { " " },
+                    c.label,
+                    c.chat
+                ),
+                width.saturating_sub(3),
+            );
+            let style = if i == sel {
+                th.bold(Tok::Accent)
+            } else {
+                th.text()
+            };
+            out.push(Line::from(vec![
+                Span::styled("│", th.fg(Tok::Accent)),
+                Span::styled(text, style),
+            ]));
+        }
+        out
+    }
+
+    /// The topics pointed to for this message, taken from the box. On this computer each is a
+    /// line that tells the agent where the topic can be read (put before the message); the host
+    /// of a remote chat does that from the references in the send options.
+    fn chat_take_refs(&mut self) -> Vec<String> {
+        let refs = std::mem::take(&mut self.chat.refs);
+        if self.api.is_remote() {
+            return refs.into_iter().map(|r| r.0).collect();
+        }
+        let mut restart = false;
+        for (r, _) in &refs {
+            if let Some((line, again)) = self.chat.topics.as_mut().and_then(|t| t.reference(r)) {
+                self.chat.forced.push(line);
+                restart |= again;
+            }
+        }
+        if restart {
+            self.chat_restart_when_idle();
+        }
+        Vec::new()
+    }
 
     /// The commands the popup shows for what is typed: the line starts with `/` and has no space.
     fn slash_list(&self) -> Vec<prism_core::slash::Command> {
@@ -1802,6 +1936,9 @@ impl App {
             let word = rest.split_whitespace().next().unwrap_or("");
             !word.is_empty() && !word.contains('/')
         });
+        if !is_command {
+            self.chat.sent_refs = self.chat_take_refs();
+        }
         if is_command {
             self.chat_command(line);
         } else if let Some(r) = self
@@ -2526,6 +2663,9 @@ impl App {
         let input_h = rows_all.len().min(INPUT_MAX) as u16;
         let mut card = self.chat_list_lines(width);
         if card.is_empty() {
+            card = self.ref_lines(width);
+        }
+        if card.is_empty() {
             card = self.slash_lines(width);
         }
         if card.is_empty() {
@@ -2592,6 +2732,9 @@ impl App {
         } else {
             " Message".to_string()
         };
+        for (_, label) in &self.chat.refs {
+            title.push_str(&format!(" · @{label}"));
+        }
         if first_row > 0 {
             title.push_str(&format!(
                 " · ↑ {first_row} more line{}",
