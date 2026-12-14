@@ -3442,15 +3442,25 @@ impl Drop for Reap {
 fn legacy_holder(t: &T, stays: bool) -> (String, Reap) {
     let exe = t.p("rbin/oldprism");
     std::fs::copy("/bin/sh", &exe).unwrap();
+    std::fs::File::open(&exe).unwrap().sync_all().unwrap();
     let script = if stays {
         "trap '' TERM; while :; do sleep 1; done"
     } else {
         "while :; do sleep 1; done"
     };
-    let child = std::process::Command::new(&exe)
-        .args(["-c", script])
-        .spawn()
-        .unwrap();
+    // Another test thread forking while the copy above was open for writing can still hold that
+    // descriptor for a moment, so exec answers "text file busy". That is transient: retry.
+    let mut tries = 0;
+    let child = loop {
+        match std::process::Command::new(&exe).args(["-c", script]).spawn() {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(26) && tries < 200 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => panic!("start the old holder: {e}"),
+        }
+    };
     poll("the old holder to run", || {
         std::fs::read_link(format!("/proc/{}/exe", child.id()))
             .ok()
