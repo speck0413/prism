@@ -2952,8 +2952,20 @@ fn the_chat_chip_changes_one_chat_and_can_make_it_the_default() {
         "still untouched after the message"
     );
     assert!(!toml_of(&env).contains("effort = \"high\""));
-    // The popover closes on outside clicks. Reopen it after the answer.
-    click(&mut h, "Model and effort: Sonnet 9.1 · Claude · High");
+    // The popover closes on outside clicks. Reopen it once the turn has ended (a late turn event
+    // can close it under load), and click only when it is on the screen.
+    wait_until(&mut h, "turn over", |h| {
+        !has(h, "Stop") && !has(h, "Working")
+    });
+    for _ in 0..20 {
+        if has(&h, "Make this the default") {
+            break;
+        }
+        click(&mut h, "Model and effort: Sonnet 9.1 · Claude · High");
+        for _ in 0..5 {
+            h.step();
+        }
+    }
     // Make this the default writes prism.toml.
     click(&mut h, "Make this the default");
     wait_until(&mut h, "saved", |_| {
