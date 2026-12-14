@@ -160,7 +160,10 @@ fn call(ws: &mut tungstenite::WebSocket<TcpStream>, id: u64, method: &str, param
 
 #[test]
 fn serves_the_page_its_files_and_the_projects() {
-    let t = T::new();
+    let mut t = T::new();
+    // A home folder that holds none of the registered projects: only the root's is listed.
+    t.extra_env
+        .push(("HOME".into(), t.p("t").display().to_string()));
     let w = Web::start(&t);
     let (head, body) = w.get("/");
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
@@ -192,6 +195,52 @@ fn serves_the_page_its_files_and_the_projects() {
         .collect();
     assert_eq!(names, ["app"], "{v}");
     assert!(v["context_window"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn the_project_list_has_the_registered_projects_in_the_home_folder_and_names_the_others() {
+    use prism_core::registry::{Entry, Registry};
+    let mut t = T::new();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(t.p("elsewhere")).unwrap();
+    let home = t.p("elsewhere").canonicalize().unwrap();
+    t.extra_env
+        .push(("HOME".into(), home.display().to_string()));
+    // Registered like the desktop and the terminal app do: one in the home folder but not under
+    // the server's root, and one in neither.
+    std::fs::create_dir_all(t.p("elsewhere/mine")).unwrap();
+    t.ok_in(&t.p("elsewhere/mine"), &["init"]);
+    std::fs::create_dir_all(outside.path().join("far")).unwrap();
+    let reg = Registry::at(&t.p("state"));
+    for p in [t.p("elsewhere/mine"), outside.path().join("far")] {
+        reg.touch(&Entry::local(
+            p.canonicalize().unwrap().display().to_string(),
+        ))
+        .unwrap();
+    }
+    let w = Web::start(&t);
+    let (_, body) = w.get("/api/projects");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let mut names: Vec<&str> = v["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["app", "mine"], "{v}");
+    let far = outside.path().join("far").canonicalize().unwrap();
+    let unlisted: Vec<&str> = v["unlisted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert!(
+        unlisted.contains(&far.display().to_string().as_str()),
+        "{v}"
+    );
+    assert!(!unlisted.iter().any(|p| p.ends_with("/mine")), "{v}");
 }
 
 #[test]

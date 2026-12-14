@@ -587,6 +587,7 @@ async function loadProjects() {
     const r = await (await fetch('/api/projects', { cache: 'no-store' })).json();
     app.projects = r.projects || [];
     app.root = r.root;
+    app.unlisted = r.unlisted || [];
     app.window = r.context_window || app.window;
   } catch (e) {
     return;
@@ -670,6 +671,7 @@ function renderHome() {
       app.root ? h('details', { class: 'app-project-root' }, h('summary', {}, chatWords.where), h('code', {}, app.root)) : null,
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: addProjectSheet }, 'Add a project'));
   } else if (!shown.length) body = h('p', { class: 'app-empty' }, 'No projects match. Change the search or the filter.');
+  const unlisted = (app.unlisted || []).length ? h('p', { class: 'app-empty app-unlisted' }, chatWords.unlisted.replace('{{n}}', String(app.unlisted.length))) : null;
   else {
     body = h('div', { class: 'app-cards' }, shown.map((s) => h('div', { class: 'app-cardwrap' }, card(s),
       h('button', { class: 'ui-btn ui-btn-quiet app-round app-cardmore', type: 'button', 'aria-label': `Project actions ${s.name}`, onclick: () => projectSheet(s) }, icon('more')))));
@@ -678,7 +680,7 @@ function renderHome() {
   const pos = focused ? document.activeElement.selectionStart : null;
   const add = h('button', { class: 'ui-btn app-addproject', type: 'button', onclick: addProjectSheet }, icon('plus'), 'Add a project');
   setKids(view, h('div', { class: 'app-tools' }, h('div', { class: 'app-toolrow' }, all.length > 1 ? search : null, all.length ? add : null),
-    h('div', { class: 'app-chips', role: 'group', 'aria-label': 'Filter' }, chips)), body);
+    h('div', { class: 'app-chips', role: 'group', 'aria-label': 'Filter' }, chips)), body, unlisted);
   if (focused) { const s = $('.app-search'); s.focus(); s.setSelectionRange(pos, pos); }
 }
 

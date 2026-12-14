@@ -891,7 +891,7 @@ cost), **Runs** (live dispatch table, totals by model),
   `crates/prism/src/web.rs`) is the phone and browser front end. A few lines of std HTTP serve the
   page embedded with `include_bytes!` (plain HTML, CSS and JavaScript in `src/web/`, no build step;
   the kit's `tokens.css` and `base.css`, so colours match the desktop app) and `/api/projects` (the
-  registered projects inside `--root`, the root and its set-up subfolders); `/ws` is a WebSocket
+  registered projects inside `--root` or the home folder, the root and its set-up subfolders; other registered projects are named in `unlisted`, and the page says they are not shown); `/ws` is a WebSocket
   (`tungstenite`) whose text frames are `prism rpc` lines, one `rpc::serve_io` per connection, so it
   needs no API of its own. One thread per connection owns the socket (20 ms read timeout) and moves
   lines between it and two channels. The old form `prism web --listen` has no login: it listens on
