@@ -35,7 +35,7 @@ SetCompressor /SOLID lzma
 
 VIProductVersion "0.0.0.0"
 VIAddVersionKey "ProductName" "prism"
-VIAddVersionKey "FileDescription" "prism installer"
+VIAddVersionKey "FileDescription" "prism setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "Copyright (c) speck0413"
 
@@ -107,7 +107,7 @@ Section "Install"
   ; Start-menu shortcuts (current user or all users, set by SetShellVarContext in .onInit).
   CreateDirectory "$SMPROGRAMS\prism"
   CreateShortCut "$SMPROGRAMS\prism\prism.lnk" "$INSTDIR\prism-gui.exe" "" "$INSTDIR\prism-gui.exe" 0
-  CreateShortCut "$SMPROGRAMS\prism\Uninstall prism.lnk" "$INSTDIR\uninstall.exe"
+  CreateShortCut "$SMPROGRAMS\prism\Uninstall prism.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\uninstall.exe" 0
   IfErrors install_failed
 
   ; Run the bundled helper from a private temporary directory.

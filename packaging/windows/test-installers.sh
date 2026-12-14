@@ -34,6 +34,9 @@ require 'ReadRegStr $0 ${UNINST_ROOT} "${UNINST_KEY}" "InstallLocation"'
 require 'RequestExecutionLevel user' prism-all.nsi
 require 'SetRegView 64' prism-all.nsi
 require '-Verb RunAs' manage.ps1
+# The Start-menu Uninstall shortcut has an icon, and the elevated uninstaller has a proper name.
+require 'Uninstall prism.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\uninstall.exe" 0'
+require "'Prism uninstaller.exe'" manage.ps1
 require "'prism', 'prism-gui'" manage.ps1
 require 'sandbox-labels.json' manage.ps1
 require 'ReparsePoint' manage.ps1

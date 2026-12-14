@@ -52,5 +52,19 @@ if ($Action -eq 'data') {
 # Preserve the installer worker's exit code, including cancellation of UAC.
 # NSIS requires /D= and _?= last, unquoted, even for paths with spaces.
 $arguments = if ($Action -eq 'elevate-install') { "/S /Machine /D=$Dir" } else { "/S /Machine _?=$Dir" }
-$worker = Start-Process -FilePath $Exe -Verb RunAs -ArgumentList $arguments -Wait -PassThru
-exit $worker.ExitCode
+# The uninstaller runs as a temporary copy named Un.exe, and that is the name the
+# UAC prompt shows. Run a copy with a proper name instead.
+$copyDir = $null
+if ($Action -eq 'elevate-remove') {
+  $copyDir = Join-Path ([IO.Path]::GetTempPath()) ('prism-uninstall-' + [Guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $copyDir | Out-Null
+  $copy = Join-Path $copyDir 'Prism uninstaller.exe'
+  Copy-Item -LiteralPath $Exe -Destination $copy
+  $Exe = $copy
+}
+try {
+  $worker = Start-Process -FilePath $Exe -Verb RunAs -ArgumentList $arguments -Wait -PassThru
+  exit $worker.ExitCode
+} finally {
+  if ($copyDir) { Remove-Item -LiteralPath $copyDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
