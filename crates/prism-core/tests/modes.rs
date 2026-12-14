@@ -74,6 +74,8 @@ impl Env {
         std::env::set_var("XDG_CACHE_HOME", p("cache"));
         std::env::set_var("PRISM_CLAUDE_VERSIONS", p("versions"));
         std::env::set_var("PRISM_CATALOGUE_URL", "file:///nonexistent");
+        // Never the real user settings: a model defined there would change what a test sees.
+        std::env::set_var("PRISM_PREFS_DIR", p("prefs"));
         let root = p("ws");
         std::fs::create_dir_all(&root).unwrap();
         init::init(&root).unwrap();
@@ -371,9 +373,14 @@ fn a_chat_on_a_model_of_your_own_runs_on_that_models_backend() {
     // The window used the project's default backend (Claude) for a chat whose model is a pi
     // model: "Something went wrong while talking to Claude".
     let env = Env::new();
-    env.set_modes(
+    // A model's address is a user setting: a project cannot point a chat at a server.
+    let prefs = env.dir.path().join("prefs");
+    std::fs::create_dir_all(&prefs).unwrap();
+    std::fs::write(
+        prefs.join("prism.toml"),
         "[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"qwen4\"\n",
-    );
+    )
+    .unwrap();
     let setup = Setup::load(&env.ws).unwrap();
     let (_, req) = setup
         .chat_session(&env.ws, Kind::Ask, Some("qwen4"), None, &[])
