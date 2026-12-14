@@ -1,5 +1,6 @@
-//! Resolving model settings against the catalogue: a family word floats to the newest model of
-//! that family; a full id is pinned and passed as-is. Also pinning, unpinning and fallbacks.
+//! Resolving model settings against the catalogue: a family word stands for the newest model of
+//! that family (the Claude CLI takes the word itself and picks it); a full id is pinned and passed
+//! as-is. Also pinning, unpinning and fallbacks.
 
 use crate::agents;
 use crate::catalogue::{self, Catalogue, Loaded, Model};
@@ -171,6 +172,12 @@ impl Models {
     /// newest model of the next family up by input price. Pinned models never fall back.
     pub fn fallback(&self, provider: &str, rejected: &str, family: &str) -> Option<Resolved> {
         let cat = self.catalogue();
+        // A family word the CLI resolved itself stands for the newest model of the family.
+        let newest = self.family_models(provider, family).first().copied();
+        let rejected = match newest {
+            Some(m) if rejected == family => m.id.as_str(),
+            _ => rejected,
+        };
         let price = |id: &str| cat.find(provider, id).and_then(|m| m.input);
         let same: Vec<&Model> = self
             .family_models(provider, family)
@@ -442,6 +449,34 @@ pub fn unpin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn models() -> Models {
+        Models::with_catalogue(
+            Catalogue::parse(
+                r#"{"p":{"models":{
+              "v-small-2":{"release_date":"2026-02-01","cost":{"input":1.0}},
+              "v-small-1":{"release_date":"2025-01-01","cost":{"input":1.5}},
+              "v-big-1":{"release_date":"2026-01-01","cost":{"input":5.0}}}}}"#,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_refused_family_word_falls_back_past_its_newest_model() {
+        let m = models();
+        // The word stood for the newest model of its family: the older one is tried next.
+        let next = m.fallback("p", "small", "small").unwrap();
+        assert_eq!(next.id, "v-small-1");
+        // With no other model of the family, the next family up by price.
+        let only = Models::with_catalogue(
+            Catalogue::parse(
+                r#"{"p":{"models":{"v-small-2":{"cost":{"input":1.0}},"v-big-1":{"cost":{"input":5.0}}}}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(only.fallback("p", "small", "small").unwrap().id, "v-big-1");
+    }
 
     #[test]
     fn replaces_whole_model_keys_only() {

@@ -398,7 +398,7 @@ pub fn breakdown(
     let limit = configured_window(&setup.config, &model).or_else(|| {
         backend
             .provider()
-            .and_then(|p| setup.models.catalogue().find(p, &model))
+            .and(setup.catalogue_entry(&backend_name, &model))
             .map(|m| m.context)
             .filter(|c| *c > 0)
     });

@@ -129,13 +129,9 @@ impl Setup {
         }
         let backend = backend::name_for(&self.config, Some(setting), None).to_string();
         let resolved = self.resolve_model(&backend, setting);
-        let named = backend::provider_of(&self.config, &backend)
-            .and_then(|p| {
-                self.models
-                    .catalogue()
-                    .find(p, &resolved.id)
-                    .map(|m| m.name.clone())
-            })
+        let named = self
+            .catalogue_entry(&backend, &resolved.id)
+            .map(|m| m.name.clone())
             .filter(|n| !n.is_empty());
         named.unwrap_or_else(|| {
             let w = crate::words::model_name(&resolved.id);
@@ -146,8 +142,19 @@ impl Setup {
         })
     }
 
+    /// The catalogue entry of a model on the named backend: the model with exactly this id (what
+    /// the CLI reported, or a pinned id), else for a family word the newest model of that family
+    /// (what the CLI is expected to pick). Names, prices and context come from it.
+    pub fn catalogue_entry(&self, backend: &str, model: &str) -> Option<&crate::catalogue::Model> {
+        let provider = backend::provider_of(&self.config, backend)?;
+        let cat = self.models.catalogue();
+        cat.find(provider, model)
+            .or_else(|| cat.find(provider, &self.models.resolve(provider, model).id))
+    }
+
     /// Resolve a model setting (family word or pinned id) for the named backend; warns once about
-    /// a pinned id the catalogue does not list.
+    /// a pinned id the catalogue does not list. A family word on the Claude CLI stays a family
+    /// word: the CLI resolves it to the newest model of the family itself.
     pub fn resolve_model(&self, backend: &str, setting: &str) -> Resolved {
         if let Some(e) = self.config.model_entry(setting) {
             return Resolved {
@@ -174,7 +181,13 @@ impl Setup {
         if let Some(w) = self.models.pin_warning(&r) {
             eprintln!("warning: {w}");
         }
-        r
+        if r.pinned {
+            return r;
+        }
+        Resolved {
+            id: setting.trim().to_string(),
+            ..r
+        }
     }
 
     /// The request to retry with after the backend refused `req`'s model: marks the model

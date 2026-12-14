@@ -437,13 +437,8 @@ impl App {
         self.chat.family = spec.family.clone();
         self.chat.effort = spec.effort.clone();
         self.chat.name = setup
-            .backend(Some(&spec.backend))
-            .ok()
-            .and_then(|b| {
-                let p = b.provider()?;
-                let m = setup.models.catalogue().find(p, &spec.model)?;
-                Some(m.name.clone())
-            })
+            .catalogue_entry(&spec.backend, &spec.model)
+            .map(|m| m.name.clone())
             .unwrap_or_default();
         // The model's own window: its entry's `context_window`, else the catalogue's.
         let setting = self
@@ -553,9 +548,8 @@ impl App {
         self.chat.model = req.spec.model.clone();
         self.chat.family = req.spec.family.clone();
         self.chat.effort = req.spec.effort.clone();
-        self.chat.name = backend
-            .provider()
-            .and_then(|p| setup.models.catalogue().find(p, &req.spec.model))
+        self.chat.name = setup
+            .catalogue_entry(&req.spec.backend, &req.spec.model)
             .map(|m| m.name.clone())
             .unwrap_or_default();
         self.chat.profile = Some(profile);
@@ -769,7 +763,22 @@ impl App {
             Event::TextDelta { .. } => {}
             Event::ThinkingDelta { text } => self.chat.thinking(&text, None),
             Event::Thinking { text } => self.chat.thinking("", Some(text)),
-            Event::Init { session_id, .. } => {
+            Event::Init {
+                session_id, model, ..
+            } => {
+                // The model that answers, as the CLI reports it (a family word resolves there).
+                if let Some(m) = self
+                    .rl
+                    .setup
+                    .catalogue_entry(&self.chat.acts.backend, &model)
+                    .filter(|m| m.id == model && !m.name.is_empty())
+                {
+                    self.chat.name = m.name.clone();
+                    let own = self.rl.setup.config.model_entry(&self.chat.acts.backend);
+                    if own.is_none() && m.context > 0 {
+                        self.chat.limit = Some(m.context);
+                    }
+                }
                 self.chat.sid = session_id;
                 if !self.api.is_remote() {
                     self.chat_save_profile();

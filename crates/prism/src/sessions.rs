@@ -557,7 +557,15 @@ impl Ctx {
                 let seq = cx.emit(&event);
                 seen(&event);
                 touch(&cx.state, |s| match &event {
-                    Event::Init { session_id, .. } => s.session_id = session_id.clone(),
+                    Event::Init {
+                        session_id, model, ..
+                    } => {
+                        s.session_id = session_id.clone();
+                        // What the turn runs on, as the CLI reports it.
+                        if !model.is_empty() {
+                            s.model = model.clone();
+                        }
+                    }
                     Event::Done(d) => {
                         s.session_id = d.session_id.clone();
                         if s.status != Status::Starting && !control.is_busy() {
@@ -1019,6 +1027,8 @@ struct Live {
     ttl_1h: Option<bool>,
     /// The conversation was compacted since Auto last routed a message (a free point).
     compacted: bool,
+    /// The model that answers, as the live session's CLI reports it (a family word resolved).
+    answered: Option<String>,
 }
 
 /// What the holder's worker gets: a line from the inbox, or an event of the live session (a
@@ -3345,7 +3355,11 @@ impl Worker {
         let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
             return;
         };
-        let window = prism_core::settings::model_window(&cfg, &model);
+        // The window of the model that answered, when the catalogue knows it exactly.
+        let answered = self.live.lock().unwrap().answered.clone();
+        let window = answered
+            .and_then(|m| prism_core::settings::catalogue_window(&cfg, &m))
+            .unwrap_or_else(|| prism_core::settings::model_window(&cfg, &model));
         self.cx.emit(&Event::Window { tokens: window });
         let Some(pct) = prism_core::chatops::handoff_due(tokens, window, offered) else {
             return;
@@ -3792,6 +3806,7 @@ impl Worker {
             l.succeeded = false;
             l.sid.clear();
         }
+        l.answered = None;
         touch(&self.cx.state, |s| s.model = req.spec.model.clone());
         let on_claude = setup
             .config
@@ -3818,7 +3833,15 @@ impl Worker {
             events,
             move |e| {
                 match e {
-                    Event::Init { session_id, .. } => seen.lock().unwrap().sid = session_id.clone(),
+                    Event::Init {
+                        session_id, model, ..
+                    } => {
+                        let mut l = seen.lock().unwrap();
+                        l.sid = session_id.clone();
+                        if !model.is_empty() {
+                            l.answered = Some(model.clone());
+                        }
+                    }
                     Event::Usage(u) => {
                         let mut l = seen.lock().unwrap();
                         l.ctx_tokens =

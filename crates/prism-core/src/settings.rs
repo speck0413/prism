@@ -526,6 +526,16 @@ pub fn model_window(config: &Config, setting: &str) -> u64 {
         .unwrap_or(crate::compaction::DEFAULT_WINDOW)
 }
 
+/// The context window the model catalogue gives a model id a Claude CLI reported, when it lists
+/// exactly that id.
+pub fn catalogue_window(config: &Config, id: &str) -> Option<u64> {
+    models::Models::new(config)
+        .catalogue()
+        .find(crate::claude::PROVIDER, id)
+        .map(|m| m.context)
+        .filter(|c| *c > 0)
+}
+
 fn route(config: &Config, key: &str) -> String {
     config
         .model_entry(key)

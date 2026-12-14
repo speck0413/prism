@@ -1089,7 +1089,14 @@ function modelName(path, id, backend) {
   if (!selected && backend && harnessNames[backend.split(':')[0]] && backend !== 'claude') return routed(id, backend.split(':')[0]);
   const m = selected || c?.models.find((x) => x.value !== 'auto' && ((x.id && x.id === id) || x.value === id));
   // A model of your own reads as the model id it runs ("qwen4-35b-a3b"), so you see what runs.
-  return m ? routed(m.name || m.id || m.label, m.harness) : id;
+  if (m) return routed(m.name || m.id || m.label, m.harness);
+  // A Claude model the picker does not list (the CLI picked another of a family): its family
+  // and version ("Sonnet 4.6").
+  const parts = String(id || '').split('-');
+  const fam = c?.models.find((x) => x.harness === 'claude' && x.value !== 'auto' && !x.own && parts.slice(1).includes(x.value));
+  if (!fam) return id;
+  const version = parts.slice(1).filter((p) => /^\d{1,5}$/.test(p)).join('.');
+  return routed(version ? `${fam.label} ${version}` : fam.label, 'claude');
 }
 async function choicesFor(path) {
   if (models.byPath.has(path) || !rpc.up) return;

@@ -288,8 +288,9 @@ pub(super) fn model_words(data: Option<&Settings>, id: &str) -> String {
             }
         }
     }
+    // A model the CLI reported that the lists do not name ("Sonnet 4.6").
     prism_core::catalogue::family_of(id)
-        .map(|family| capital(&family))
+        .map(|_| prism_core::words::model_version_name(id))
         .unwrap_or_else(|| "Other model".into())
 }
 

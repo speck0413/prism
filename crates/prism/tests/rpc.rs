@@ -4266,3 +4266,42 @@ fn checkup_uses_the_chat_harness_and_does_not_ask_for_an_unrelated_login() {
         .any(|row| row["level"] == "ok" && row["text"] == "pi is installed."));
     r.close();
 }
+
+#[test]
+fn a_family_word_reaches_claude_as_written_and_the_chat_names_what_answered() {
+    let t = T::new();
+    std::fs::write(
+        t.p("catalogue.json"),
+        r#"{"anthropic": {"models": {
+  "claude-haiku-9-1": {"name": "Claude Haiku 9.1", "release_date": "2026-10-01", "limit": {"context": 200000}, "cost": {"input": 1.0}},
+  "claude-haiku-9-0": {"name": "Claude Haiku 9.0", "release_date": "2026-02-01", "limit": {"context": 100000}, "cost": {"input": 0.8}}}}}"#,
+    )
+    .unwrap();
+    // The CLI picked an older haiku than the catalogue's newest (an account without the newest).
+    std::fs::write(t.p("t/reports-model"), "claude-haiku-9-0").unwrap();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "haiku"}),
+    );
+    r.call("session.send", json!({"path": p, "id": id, "text": "hi"}));
+    t.wait_text(&t.proj(), &id, "echo hi");
+    let a = argv(&t, 1);
+    let at = a.iter().position(|x| x == "--model").unwrap();
+    assert_eq!(a[at + 1], "haiku", "{a:?}");
+    let init = wait_event(&t, &id, "init", |e| e["type"] == "init");
+    assert_eq!(init["model"], "claude-haiku-9-0");
+    // The context bar measures against the model that answered, not the family's newest.
+    let w = wait_event(&t, &id, "window", |e| e["type"] == "window");
+    assert_eq!(w["tokens"], 100000, "{w}");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}

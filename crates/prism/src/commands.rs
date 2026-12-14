@@ -318,17 +318,23 @@ pub fn doctor() -> Result<()> {
             println!("warning: {w}");
         }
     }
+    // A family word goes to the CLI as written; the catalogue says which model that is now.
+    let newest = setup
+        .catalogue_entry(&req.spec.backend, &req.spec.model)
+        .filter(|m| m.id != req.spec.model)
+        .map(|m| format!(", now {}", m.id))
+        .unwrap_or_default();
     if setup.config.model == "auto" && !setup.config.show_models() {
-        println!("model: auto (resolved: {})", req.spec.model);
+        println!("model: auto (resolved: {}{newest})", req.spec.model);
     } else {
         println!(
             "model: {} -> {}{}",
             setup.config.model,
             req.spec.model,
             if req.spec.family.is_some() {
-                " (family, floats to the newest)"
+                format!(" (family, the CLI takes its newest model{newest})")
             } else {
-                " (pinned)"
+                " (pinned)".to_string()
             }
         );
     }
@@ -1791,9 +1797,12 @@ pub fn canary(
         gates: Default::default(),
     };
     let backend_name = setup.config.backend.clone();
-    let id = setup.resolve_model(&backend_name, model).id;
-    let entry = prism_core::backend::provider_of(&setup.config, &backend_name)
-        .and_then(|p| setup.models.catalogue().find(p, &id));
+    // The canary measures one exact model: a family word is taken at its newest model.
+    let id = match prism_core::backend::provider_of(&setup.config, &backend_name) {
+        Some(p) => setup.models.resolve(p, model).id,
+        None => setup.resolve_model(&backend_name, model).id,
+    };
+    let entry = setup.catalogue_entry(&backend_name, &id);
     let (max, note) = cn::cap_max(max, entry, setup.config.canary.headroom_tokens);
     if let (Some(note), false) = (note, accept) {
         println!("{note}");

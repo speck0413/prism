@@ -2163,22 +2163,23 @@ fn models_lists_families_with_newest_model_prices_and_pins() {
 }
 
 #[test]
-fn family_floats_to_the_newest_and_a_full_id_is_passed_as_is() {
+fn a_family_goes_to_the_cli_as_written_and_a_full_id_is_passed_as_is() {
     let env = Env::full(CATALOGUE);
+    // The Claude CLI takes the family word and picks its newest model itself.
     env.ok(&["ask", "hi"]);
-    assert_eq!(model_arg(&env), "claude-sonnet-9-1");
+    assert_eq!(model_arg(&env), "sonnet");
     env.ok(&["ask", "hi", "--model", "haiku"]);
-    assert_eq!(model_arg(&env), "claude-haiku-9-1");
-    // A family the catalogue lacks goes to the CLI as written (it accepts aliases).
+    assert_eq!(model_arg(&env), "haiku");
+    // A family the catalogue lacks goes to the CLI as written too.
     env.ok(&["ask", "hi", "--model", "fable"]);
     assert_eq!(model_arg(&env), "fable");
     // A pinned id is passed untouched, even an old one.
     env.ok(&["ask", "hi", "--model", "claude-haiku-9-0"]);
     assert_eq!(model_arg(&env), "claude-haiku-9-0");
-    // A newer release moves the family on its own.
+    // A newer release changes nothing Prism passes: the CLI follows it.
     env.catalogue(&CATALOGUE.replace("\"claude-opus-9-1\": {", "\"claude-sonnet-9-2\": {\"release_date\": \"2026-11-01\", \"cost\": {\"input\": 3.0}}, \"claude-opus-9-1\": {"));
     env.ok(&["ask", "hi"]);
-    assert_eq!(model_arg(&env), "claude-sonnet-9-2");
+    assert_eq!(model_arg(&env), "sonnet");
 }
 
 #[test]
@@ -2205,7 +2206,7 @@ fn pin_writes_the_resolved_id_and_unpin_reverts_it() {
     assert!(toml_text(&env).contains("model = \"sonnet\""));
     assert!(!toml_text(&env).contains("claude-sonnet"));
     env.ok(&["ask", "hi"]);
-    assert_eq!(model_arg(&env), "claude-sonnet-9-3");
+    assert_eq!(model_arg(&env), "sonnet");
 }
 
 #[test]
@@ -2369,7 +2370,7 @@ fn starts(env: &Env) -> String {
 }
 
 #[test]
-fn reload_models_picks_up_a_newer_family_model_and_restarts() {
+fn reload_models_sees_a_newer_family_model_without_restarting() {
     let env = Env::live();
     env.catalogue(CATALOGUE);
     let mut chat = env.chat(&[]);
@@ -2378,13 +2379,14 @@ fn reload_models_picks_up_a_newer_family_model_and_restarts() {
     env.catalogue(&CATALOGUE.replace("claude-sonnet-9-1", "claude-sonnet-9-2"));
     chat.send("/reload models");
     chat.wait_for("reloaded models:");
-    chat.wait_for("restarting the session (model changed)");
     chat.send("two");
     chat.wait_for("echo two");
-    chat.finish();
+    let out = chat.finish();
+    // The session already runs on the family word: the CLI follows the newer model itself.
+    assert!(!out.contains("restarting the session"), "{out}");
     assert_eq!(
         env.read("t/models.log").lines().collect::<Vec<_>>(),
-        ["claude-sonnet-9-1", "claude-sonnet-9-2"]
+        ["sonnet"]
     );
 }
 
@@ -3124,6 +3126,7 @@ fn context_breakdown_arithmetic_uses_exact_usage_and_a_measured_overhead() {
     ctx_session(&env, "ctx1", 6000, &[]);
     let v = ctx_json(&env, &[]);
     assert_eq!(v["session_id"], "ctx1");
+    // The model the transcript names; the probe goes on the family word as configured.
     assert_eq!(v["model"], "claude-haiku-9-1");
     assert_eq!(v["total"]["tokens"], 6000);
     assert_eq!(v["total"]["limit"], 200000);
@@ -3132,7 +3135,7 @@ fn context_breakdown_arithmetic_uses_exact_usage_and_a_measured_overhead() {
     // The probe saw 4000 tokens; the user message "ok" is one of them.
     assert_eq!(v["overhead"]["tokens"], 3999);
     assert_eq!(v["overhead"]["measured"], true);
-    assert_eq!(v["overhead"]["probe_model"], "claude-haiku-9-1");
+    assert_eq!(v["overhead"]["probe_model"], "haiku");
     assert_eq!(category(&v, "messages")["tokens"], 6000 - 3999);
     assert_eq!(category(&v, "messages")["exact"], false);
     assert_eq!(category(&v, "free_space")["tokens"], 194000);
@@ -3177,7 +3180,7 @@ fn the_overhead_probe_is_cached_by_cli_version_tools_mcp_and_system_prompt() {
     ctx_json(&env, &[]);
     assert_eq!(probes(&env), 1);
     let log = env.read("t/probes.log");
-    assert!(log.contains("model=claude-haiku-9-1"), "{log}");
+    assert!(log.contains("model=haiku"), "{log}");
     ctx_json(&env, &[]);
     assert_eq!(probes(&env), 1, "same configuration: no new probe");
     let v = ctx_json(&env, &[]);
@@ -4091,14 +4094,19 @@ fn doctor_shows_one_model_line_when_show_models_is_off() {
     env.init_defaults();
     env.seed_fingerprint();
     let out = env.ok(&["doctor"]);
-    assert!(out.contains("model: auto -> claude-haiku-9-1"), "{out}");
+    assert!(
+        out.contains(
+            "model: auto -> haiku (family, the CLI takes its newest model, now claude-haiku-9-1)"
+        ),
+        "{out}"
+    );
     set_toml(
         &env,
         &toml_text(&env).replace("show_models = true", "show_models = false"),
     );
     let out = env.ok(&["doctor"]);
     assert!(
-        out.contains("model: auto (resolved: claude-haiku-9-1)"),
+        out.contains("model: auto (resolved: haiku, now claude-haiku-9-1)"),
         "{out}"
     );
     assert!(!out.contains("model: auto ->"), "{out}");

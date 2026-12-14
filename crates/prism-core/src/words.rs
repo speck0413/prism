@@ -120,6 +120,26 @@ pub fn model_name(id: &str) -> String {
     }
 }
 
+/// A model id the catalogue does not name, for people: its family word in capitals and its
+/// version ("Sonnet 4.6" for `<vendor>-sonnet-4-6`; a date segment is left out), else
+/// [`model_name`].
+pub fn model_version_name(id: &str) -> String {
+    let name = model_name(id);
+    if crate::catalogue::family_of(id).is_none() {
+        return name;
+    }
+    let version: Vec<&str> = id
+        .split('-')
+        .skip(1)
+        .filter(|s| !s.is_empty() && s.len() < 6 && s.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    if version.is_empty() {
+        name
+    } else {
+        format!("{name} {}", version.join("."))
+    }
+}
+
 /// Who answers the chat and whether to show Claude sign-in. With no custom Auto
 /// list, keep the sign-in warning for other reachable sizes on the run ladder.
 pub fn answering(config: &crate::config::Config) -> (String, bool) {
@@ -184,6 +204,15 @@ pub const QUEUED_NOTE: &str = "Queued – read at the next step";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reported_model_id_reads_as_family_and_version() {
+        assert_eq!(model_version_name("v-sonnet-4-6"), "Sonnet 4.6");
+        assert_eq!(model_version_name("v-haiku-4-5-20251001"), "Haiku 4.5");
+        assert_eq!(model_version_name("v-opus-5"), "Opus 5");
+        assert_eq!(model_version_name("sonnet"), "sonnet");
+        assert_eq!(model_version_name("v-fable"), "Fable");
+    }
 
     #[test]
     fn a_turn_in_one_line() {

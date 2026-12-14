@@ -40,6 +40,8 @@ sid="live-$n"
 model=fake
 prev=
 for a in "$@"; do [ "$prev" = --model ] && model=$a; prev=$a; done
+# A family word resolves in the CLI: "$D/reports-model" is the model it then reports.
+[ -f "$D/reports-model" ] && model=$(cat "$D/reports-model")
 inited=0
 content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/'; }
 while IFS= read -r line; do
