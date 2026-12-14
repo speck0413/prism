@@ -46,11 +46,16 @@ if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
 n=$(( $(cat .pi-n 2>/dev/null || echo 0) + 1 )); echo $n > .pi-n
 printf '%s\0' "$@" > ".pi-argv.$n"
 cat > /dev/null
+for lib in .prism/chats/*/library.docs; do
+  [ -f "$lib" ] && "$PRISM_DOCS_BIN" docs search Datasheet -l "$lib" > ".pi-search.$n"
+done
 echo '{"type":"session","version":3,"id":"pi-'$n'","cwd":"."}'
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"pi says hi"}],"usage":{"input":120,"output":10},"stopReason":"stop"}}'
 echo '{"type":"agent_settled","aborted":false}'
 SH
 chmod +x "$work/bin/pi"
+# Its search goes through the prism under test, named in full (the sandbox keeps a short PATH).
+sed -i "s|\"\$PRISM_DOCS_BIN\"|\"$PRISM_BIN\"|" "$work/bin/pi"
 # Real model names, so the model chip and the picker can be checked for them.
 cat > "$work/catalogue.json" <<'JSON'
 {"anthropic": {"models": {
