@@ -85,6 +85,22 @@ fn build_chat(count: usize, render: bool) -> (Scratch, Harness<'static, App>) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     h.state_mut().auth = Some(crate::auth::Status::SignedIn);
+    // The project list was made while the real answer (signed out, on a machine with its own
+    // `claude`) was in force, so its state says "Needs you". List again with the pinned sign-in.
+    for _ in 0..500 {
+        if h.state_mut().dash.forget_list() {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    for _ in 0..500 {
+        h.step();
+        if h.state().dash.has_list() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     for _ in 0..6 {
         h.step();
     }

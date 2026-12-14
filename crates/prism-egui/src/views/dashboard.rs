@@ -84,6 +84,20 @@ impl DashState {
         self.inflight = false;
         self.last = Some(Instant::now());
     }
+    /// Tests only: drop the list once nothing is in flight, so the next frame lists again.
+    #[cfg(test)]
+    pub(crate) fn forget_list(&mut self) -> bool {
+        if self.inflight {
+            return false;
+        }
+        self.list = None;
+        true
+    }
+    /// Tests only: a list has arrived.
+    #[cfg(test)]
+    pub(crate) fn has_list(&self) -> bool {
+        self.list.is_some()
+    }
     /// The projects as last listed (empty until the first answer).
     pub(crate) fn summaries(&self) -> &[Summary] {
         self.list.as_deref().unwrap_or(&[])
