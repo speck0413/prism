@@ -85,22 +85,22 @@ fn unix_probe(pid: u32) -> std::io::Result<bool> {
             _ => Err(e),
         };
     }
-    #[cfg(target_os = "macos")]
+    // An ended process its parent has not reaped yet still takes signals. `ps` names its state
+    // (Z) on macOS and the BSDs.
+    match std::process::Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-o", "stat=", "-p", &id.to_string()])
+        .output()
     {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let got = unsafe {
-            libc::proc_pidinfo(
-                id,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&mut info as *mut libc::proc_bsdinfo).cast(),
-                size,
-            )
-        };
-        if got == size && info.pbi_status == libc::SZOMB {
-            return Ok(false);
+        Ok(out) => {
+            let stat = String::from_utf8_lossy(&out.stdout);
+            let stat = stat.trim();
+            if stat.is_empty() || stat.starts_with('Z') {
+                return Ok(false);
+            }
         }
+        // Without ps the signal check above is the best answer there is.
+        Err(_) => return Ok(true),
     }
     Ok(true)
 }
