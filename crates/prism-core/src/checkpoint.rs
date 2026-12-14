@@ -42,6 +42,17 @@ fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
+/// The git folder spelled as the person knows it: below the project's path as given, with this
+/// platform's separators. A message naming a recovery folder in it must name a path they can open;
+/// on Windows git answers `C:/...` with forward slashes.
+fn git_dir(root: &Path) -> Result<PathBuf> {
+    let dir = git(root, &["rev-parse", "--git-dir"], None)?;
+    let dir = dir.trim_end_matches(['\n', '\r']);
+    #[cfg(windows)]
+    let dir = dir.replace('/', "\\");
+    Ok(root.join(dir))
+}
+
 /// Whether the project is a git work tree (checkpoints need one).
 pub fn available(root: &Path) -> bool {
     git(root, &["rev-parse", "--is-inside-work-tree"], None).is_ok_and(|o| o.trim() == "true")
@@ -391,10 +402,9 @@ pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
     // Materialize every replacement before touching the first original. checkout-index
     // includes the project's prefix even when invoked from a subdirectory.
     let stage = (|| -> Result<_> {
-        let dir = git(root, &["rev-parse", "--absolute-git-dir"], None)?;
         let tmp = tempfile::Builder::new()
             .prefix("prism-undo-")
-            .tempdir_in(dir.trim_end())?;
+            .tempdir_in(git_dir(root)?)?;
         let index = tmp.path().join("index");
         let prefix = git(root, &["rev-parse", "--show-prefix"], None)?;
         let ready = tmp.path().join("ready");
@@ -982,6 +992,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         sh(root, &["init", "-q", "."]);
+        // Undo writes files as `git checkout` would with the person's settings; this test checks
+        // exact bytes, so it turns off the line-ending conversion a Windows git has by default.
+        sh(root, &["config", "core.autocrlf", "false"]);
         std::fs::write(root.join("a.txt"), "one\n").unwrap();
         std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
         // Prism keeps its folder out of git, as `prism init` does.
