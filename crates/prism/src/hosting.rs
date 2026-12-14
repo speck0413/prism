@@ -188,6 +188,7 @@ pub fn spawn_ticker(root: Option<PathBuf>) {
 
 // ------------------------------------------------------------------ the command line
 
+#[cfg(unix)]
 static TERMINATED: AtomicBool = AtomicBool::new(false);
 
 /// Call `then` once this process gets SIGTERM or SIGINT. A process that is its own PID
@@ -217,8 +218,31 @@ pub fn on_termination(then: impl FnOnce() + Send + 'static) {
             then();
         });
     }
-    #[cfg(not(unix))]
-    drop(then);
+    #[cfg(windows)]
+    {
+        use std::sync::Mutex;
+        type Handler = unsafe extern "system" fn(u32) -> i32;
+        extern "system" {
+            fn SetConsoleCtrlHandler(handler: Option<Handler>, add: i32) -> i32;
+        }
+        static THEN: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+        // Ctrl+C, Ctrl+Break, the console closing, logoff and shutdown all land here, on a
+        // thread Windows starts for the purpose, so `then` may take its time.
+        unsafe extern "system" fn on_ctrl(_: u32) -> i32 {
+            let then = THEN.lock().ok().and_then(|mut t| t.take());
+            if let Some(then) = then {
+                then();
+            }
+            1
+        }
+        if let Ok(mut t) = THEN.lock() {
+            *t = Some(Box::new(then));
+        }
+        // SAFETY: registers a handler that only runs the closure stored above.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    }
 }
 
 /// `prism web start`: host it here in the foreground until it is stopped
