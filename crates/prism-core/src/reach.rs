@@ -210,10 +210,17 @@ mod tests {
         let path = dir.path().join("slots").join("y.lock");
         let a = take_at(&path, "chat a").unwrap();
         assert!(a.is_some());
-        let mut child = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .unwrap();
+        // A long-lived child on any system: Windows has no `sleep` of its own, but has `ping`.
+        let mut command = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "60", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("60");
+            c
+        };
+        let mut child = command.stdout(std::process::Stdio::null()).spawn().unwrap();
         drop(a);
         let free = free_soon(&path);
         let _ = child.kill();
