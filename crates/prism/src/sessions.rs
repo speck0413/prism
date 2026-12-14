@@ -3355,11 +3355,9 @@ impl Worker {
         let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
             return;
         };
-        // The window of the model that answered, when the catalogue knows it exactly.
+        // The window the user set on their entry, else that of the model that answered.
         let answered = self.live.lock().unwrap().answered.clone();
-        let window = answered
-            .and_then(|m| prism_core::settings::catalogue_window(&cfg, &m))
-            .unwrap_or_else(|| prism_core::settings::model_window(&cfg, &model));
+        let window = prism_core::settings::answered_window(&cfg, &model, answered.as_deref());
         self.cx.emit(&Event::Window { tokens: window });
         let Some(pct) = prism_core::chatops::handoff_due(tokens, window, offered) else {
             return;

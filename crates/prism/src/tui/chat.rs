@@ -774,10 +774,21 @@ impl App {
                     .filter(|m| m.id == model && !m.name.is_empty())
                 {
                     self.chat.name = m.name.clone();
-                    let own = self.rl.setup.config.model_entry(&self.chat.acts.backend);
-                    if own.is_none() && m.context > 0 {
-                        self.chat.limit = Some(m.context);
-                    }
+                }
+                // The window the user set on their entry comes first.
+                let setting = self
+                    .chat
+                    .model_override
+                    .clone()
+                    .or_else(|| self.chat.auto_model.clone())
+                    .unwrap_or_else(|| self.rl.setup.config.model.clone());
+                let w = prism_core::settings::answered_window(
+                    &self.rl.setup.config,
+                    &setting,
+                    Some(&model).filter(|m| !m.is_empty()).map(|m| m.as_str()),
+                );
+                if w > 0 {
+                    self.chat.limit = Some(w);
                 }
                 self.chat.sid = session_id;
                 if !self.api.is_remote() {

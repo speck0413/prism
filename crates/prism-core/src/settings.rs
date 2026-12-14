@@ -553,43 +553,65 @@ fn yes() -> bool {
 /// model of your own): its entry's `context_window` when set, else the model catalogue's, else
 /// 200k.
 pub fn model_window(config: &Config, setting: &str) -> u64 {
+    match own_window(config, setting) {
+        Ok(w) => w,
+        Err(id) => {
+            let m = models::Models::new(config);
+            let r = m.resolve(crate::claude::PROVIDER, &id);
+            m.catalogue()
+                .find(crate::claude::PROVIDER, &r.id)
+                .map(|x| x.context)
+                .filter(|c| *c > 0)
+                .unwrap_or(crate::compaction::DEFAULT_WINDOW)
+        }
+    }
+}
+
+/// The window of a chat on `setting` whose CLI reported `answered` as the model that answers.
+/// What the user set on their entry (or a server reported for it) comes first; the catalogue's
+/// size for the reported id only when the setting has none, then the setting's own.
+pub fn answered_window(config: &Config, setting: &str, answered: Option<&str>) -> u64 {
+    if own_window(config, setting).is_err() {
+        if let Some(w) = answered.and_then(|id| catalogue_window(config, id)) {
+            return w;
+        }
+    }
+    model_window(config, setting)
+}
+
+/// A setting's window when it does not come from the catalogue: `Err` holds the id to look up.
+fn own_window(config: &Config, setting: &str) -> Result<u64, String> {
     let auto;
     let setting = if setting.is_empty() || setting == "auto" {
         auto = crate::autoroute::current(config, None);
         if auto.is_empty() {
-            return 0;
+            return Ok(0);
         }
         auto.as_str()
     } else {
         setting
     };
     if let Some(m) = crate::discovery::cached(setting).filter(|m| m.context > 0) {
-        return m.context;
+        return Ok(m.context);
     }
     let mut id = setting.to_string();
     if let Some(e) = config.model_entry(setting) {
         if e.context_window > 0 {
-            return e.context_window;
+            return Ok(e.context_window);
         }
         if e.is_other_harness() || !e.base_url.is_empty() {
-            return crate::compaction::DEFAULT_WINDOW;
+            return Ok(crate::compaction::DEFAULT_WINDOW);
         }
         if !e.model.is_empty() {
             id = e.model.clone();
         }
     }
-    let m = models::Models::new(config);
-    let r = m.resolve(crate::claude::PROVIDER, &id);
-    m.catalogue()
-        .find(crate::claude::PROVIDER, &r.id)
-        .map(|x| x.context)
-        .filter(|c| *c > 0)
-        .unwrap_or(crate::compaction::DEFAULT_WINDOW)
+    Err(id)
 }
 
 /// The context window the model catalogue gives a model id a Claude CLI reported, when it lists
 /// exactly that id.
-pub fn catalogue_window(config: &Config, id: &str) -> Option<u64> {
+fn catalogue_window(config: &Config, id: &str) -> Option<u64> {
     models::Models::new(config)
         .catalogue()
         .find(crate::claude::PROVIDER, id)

@@ -4268,6 +4268,53 @@ fn checkup_uses_the_chat_harness_and_does_not_ask_for_an_unrelated_login() {
 }
 
 #[test]
+fn an_entry_of_your_own_keeps_its_window_whatever_model_answers() {
+    let t = T::new();
+    std::fs::write(
+        t.p("catalogue.json"),
+        r#"{"anthropic": {"models": {
+  "claude-haiku-9-1": {"name": "Claude Haiku 9.1", "release_date": "2026-10-01", "limit": {"context": 1000000}, "cost": {"input": 1.0}}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(t.p("t/reports-model"), "claude-haiku-9-1").unwrap();
+    // A Claude entry of your own over a family, with a small window set by hand.
+    let prefs = t.p("state/prefs/prism.toml");
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    let text = std::fs::read_to_string(&prefs).unwrap_or_default();
+    std::fs::write(
+        &prefs,
+        format!("{text}\n[models.smallctx]\nmodel = \"haiku\"\ncontext_window = 2000\n"),
+    )
+    .unwrap();
+    // 65% of the entry's window, a sliver of the reported model's.
+    std::fs::write(t.p("t/ctx"), "1300").unwrap();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "smallctx"}),
+    );
+    r.call("session.send", json!({"path": p, "id": id, "text": "hi"}));
+    t.wait_text(&t.proj(), &id, "echo hi");
+    let init = wait_event(&t, &id, "init", |e| e["type"] == "init");
+    assert_eq!(init["model"], "claude-haiku-9-1");
+    let w = wait_event(&t, &id, "window", |e| e["type"] == "window");
+    assert_eq!(w["tokens"], 2000, "{w}");
+    // Past 60% of the entry's window, the handoff is suggested.
+    let ask = wait_event(&t, &id, "ask", |e| e["type"] == "ask");
+    assert!(ask["text"].as_str().unwrap().contains("65%"), "{ask}");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
 fn a_family_word_reaches_claude_as_written_and_the_chat_names_what_answered() {
     let t = T::new();
     std::fs::write(
