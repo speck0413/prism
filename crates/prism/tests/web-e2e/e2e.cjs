@@ -756,7 +756,8 @@ let page;
     check(await page.locator('#picked-chip').count() === 0, 'the pointed-at element goes with that message only');
     await box.fill('and one more thing');
     await box.press('Enter');
-    check(!/picked element/.test(await lastLine('one more thing')) && /viewport:/.test(fs.readFileSync(`${D}/live-last`, 'utf8')), 'the next message does not point at it again, but still carries the device');
+    const next = await lastLine('one more thing');
+    check(!/picked element/.test(next) && !/Device context/.test(fs.readFileSync(`${D}/live-last`, 'utf8')), 'the next Ask message does not point at it again and carries no device block');
 
     // The agent works: the send button becomes Stop, and the box says it queues.
     await box.fill('slow');
