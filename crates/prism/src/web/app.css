@@ -128,11 +128,15 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-model-tag { margin-right: var(--ui-space-2); padding: 0 var(--ui-space-1); border: 1px solid var(--ui-border-hairline); border-radius: 4px; }
 .app-hello { margin: auto; text-align: center; color: var(--ui-text-secondary); display: grid; gap: var(--ui-space-1); }
 .app-hello strong { color: var(--ui-text-primary); font: var(--ui-type-title); }
+/* A harness to install: needs you (a tinted card, a red stripe, a badge that names the reason). */
 .app-install {
-  display: grid; gap: var(--ui-space-1); justify-items: start; align-self: stretch; min-width: 0; overflow-wrap: anywhere;
-  padding: var(--ui-space-3); background: var(--ui-surface-paper); color: var(--ui-text-primary);
-  border: 1px solid var(--ui-border-hairline); border-radius: var(--app-r-card); font: var(--ui-type-dense);
+  position: relative; display: grid; gap: var(--ui-space-1); justify-items: start; align-self: stretch; min-width: 0; overflow-wrap: anywhere;
+  padding: var(--ui-space-3) var(--ui-space-3) var(--ui-space-3) calc(var(--ui-space-3) + 3px);
+  background: var(--ui-status-needs-you-bg); color: var(--ui-text-primary);
+  border: 1px solid var(--ui-status-needs-you-border); border-radius: var(--app-r-card); font: var(--ui-type-dense);
 }
+.app-install::before { content: ''; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 0 3px 3px 0; background: var(--ui-status-needs-you-solid); }
+.app-install .app-card-top { flex-wrap: wrap; }
 .app-install-links { display: flex; align-items: center; flex-wrap: wrap; max-width: 100%; gap: var(--ui-space-1) var(--ui-space-3); }
 .app-install-link { display: inline-flex; align-items: center; min-height: var(--ui-target); font: var(--ui-type-label); }
 .app-composer { position: relative; display: grid; gap: var(--ui-space-1); padding: var(--ui-space-2) var(--ui-space-3); background: var(--ui-surface-paper); border-top: 1px solid var(--ui-border-hairline); }

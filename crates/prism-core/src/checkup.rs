@@ -114,6 +114,8 @@ pub struct InstallGuide {
     pub choose: String,
     pub other: String,
     pub check: String,
+    /// The needs-you badge of the card that asks for a harness.
+    pub need: String,
     pub again: String,
     pub restart: String,
     pub tools: [Download; 4],
@@ -136,6 +138,7 @@ pub static INSTALL_GUIDE: std::sync::LazyLock<InstallGuide> = std::sync::LazyLoc
         choose: say("harness_choose"),
         other: say("harness_other"),
         check: say("harness_check"),
+        need: say("harness_need"),
         again: say("harness_again"),
         restart: say("harness_restart"),
         tools: INSTALLERS.map(|tool| Download {

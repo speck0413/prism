@@ -1116,6 +1116,7 @@ function setPick(p) {
   localStorage.setItem(pickKey(), JSON.stringify(p));
   chat.modelError = null;
   chip();
+  status();
   // A chat with a session (or messages on their way to one) gets the choice in order with its
   // messages: picked before a message, it applies to it; picked after, from the next one. Sent
   // when the link is back if it is down.
@@ -1460,8 +1461,10 @@ function installIssue(tool, choices) {
 function installCard(tool, choices) {
   const guide = chatWords.install;
   const all = !tool || !choices?.harnesses?.some(key => key !== tool.key);
-  return h('div', { class: 'app-install', role: 'status', 'data-missing': tool?.key },
-    h('strong', {}, tool ? installIssue(tool, choices) : guide.start),
+  return h('div', { class: 'app-install', role: 'status', 'data-status': 'needsYou', 'data-missing': tool?.key },
+    h('div', { class: 'app-card-top' },
+      h('span', { class: 'app-badge' }, icon('warning'), guide.need),
+      h('strong', { class: 'app-need-task' }, tool ? installIssue(tool, choices) : guide.start)),
     h('span', { class: 'ui-secondary' }, all ? guide.choose : guide.other),
     h('div', { class: 'app-install-links' }, (all ? guide.tools : [tool]).map(t => installLink(t)), checkSetupButton()));
 }
@@ -1476,11 +1479,13 @@ function refreshInstallCard(c) {
   card?.remove();
   if (!c.harnesses.length) $('.app-hello', chat.el)?.remove();
   hello(c);
+  status();
 }
 function hello(choices = chat.path === models.path ? models.choices : null) {
   if (chat.el && !chat.el.children.length) {
     if (choices?.harnesses?.length === 0) {
       chat.el.append(installCard(null, choices));
+      status();
       return;
     }
     chat.el.append(h('div', { class: 'app-hello' }, h('strong', {}, `${chatWords.ask} ${projectName(chat.path)}`), 'Type below and press Enter. Type / for the commands.'));
@@ -1524,6 +1529,8 @@ function status() {
   // A local server with one slot is serving another chat: this one waits its turn.
   else if (chat.status && chat.status.startsWith('busy:')) { word = `${chat.status.slice(5)} busy, waiting for its turn`; st = 'running'; }
   else if (chat.busy) { word = 'Working'; st = 'running'; }
+  // The setup card asks for a harness: the header says so too (never "Not started" or "Ready").
+  else if (chat.el?.querySelector('.app-install')) { word = chatWords.install.need; st = 'needsYou'; }
   else if (chat.id) { word = 'Ready'; st = 'waiting'; }
   else { word = 'Not started'; st = 'waiting'; }
   el.replaceChildren(...[
@@ -1873,8 +1880,11 @@ function stopWaiting() {
 // Queue a line for the session; a `quiet` one (a choice made in a sheet) shows no bubble.
 function send(text, quiet) {
   const cid = newCid();
-  chat.own.add(cid);
   const command = text.startsWith('/');
+  // For a harness this server lacks, the setup card comes instead of the message: no bubble that
+  // is taken back. Should the message go after all, the session's echo of it draws it.
+  const held = !command && !quiet && harnessMissing();
+  if (!held) chat.own.add(cid);
   // `@` references go with this message only: the topic's name and where to read it.
   const refs = command || quiet ? [] : (chat.refs || []);
   chat.refs = [];
@@ -1882,7 +1892,7 @@ function send(text, quiet) {
   // Attached files go with this message only: their project paths, never their bytes.
   const sent = command || quiet ? [] : chat.attach.filter((a) => a.state === 'done');
   if (!command && !quiet) { for (const a of chat.attach) if (!sent.includes(a)) dropPreview(a); chat.attach = []; attachDraw(); }
-  if (!quiet) {
+  if (!quiet && !held) {
     const queued = chat.busy && !command ? h('span', { class: 'app-queued' }, 'Queued – read at the next step') : null;
     add(h('div', { class: 'app-msg user' + (command ? ' command' : ''), 'data-cid': cid, 'data-text': text },
       refs.length ? h('span', { class: 'app-refs' }, refs.map((r) => h('span', { class: 'app-ref' }, `@${r.label}`))) : null,
@@ -1896,6 +1906,15 @@ function send(text, quiet) {
   chat.outbox.push({ cid, text, sent, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path), device, pick: pick() });
   watchSend(chat.outbox, cid, quiet);
   flush();
+}
+// Whether the harness of the chat's model is one this server does not have (as its last list says).
+function harnessMissing() {
+  const c = chat.path === models.path ? models.choices : null;
+  if (!c?.harnesses) return false;
+  const value = pick().model || 'auto';
+  if (value === 'auto') return c.harnesses.length === 0;
+  const key = routeOf(c, value);
+  return !!harnessNames[key] && !c.harnesses.includes(key);
 }
 // Never silence: a choice made in a sheet shows "Sending…" at once; one still not delivered
 // after 5 s says so in plain words (and is sent when the link is back); a page that has heard

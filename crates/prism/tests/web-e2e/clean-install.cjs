@@ -41,6 +41,30 @@ async function checkLinks(scope) {
   }
 }
 
+// Count every message bubble drawn from now on, even one removed again at once.
+async function watchBubbles(page) {
+  await page.evaluate(() => {
+    window.__bubbles = 0;
+    new MutationObserver((list) => {
+      for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1 && n.matches('.app-msg.user')) window.__bubbles += 1;
+    }).observe(document.querySelector('#transcript') || document.body, { childList: true, subtree: true });
+  });
+}
+// The setup card needs the person: tinted, a red stripe, a badge naming the reason; the header
+// says the same (never "Not started" or "Ready").
+async function needsYou(page) {
+  const card = page.locator('.app-install');
+  assert.equal(await card.getAttribute('data-status'), 'needsYou');
+  assert.equal((await card.locator('.app-badge').innerText()).trim(), 'Install needed');
+  const look = await card.evaluate(el => ({ bg: getComputedStyle(el).backgroundColor, stripe: getComputedStyle(el, '::before').width }));
+  assert.notEqual(look.bg, 'rgb(255, 255, 255)');
+  assert.equal(look.stripe, '3px');
+  const header = page.locator('#chat-status .ui-status');
+  assert.equal((await header.innerText()).trim(), 'Install needed');
+  assert.equal(await header.getAttribute('data-status'), 'needsYou');
+  assert.equal(await page.evaluate(() => window.__bubbles), 0, 'no message bubble flashed before the card');
+}
+
 (async () => {
   fs.mkdirSync(root);
   fs.mkdirSync(env.PRISM_TEST_DIR, { recursive: true });
@@ -66,11 +90,13 @@ async function checkLinks(scope) {
     await checkLinks(chat);
     const box = page.getByRole('textbox', { name: 'Message' });
     await box.fill('please keep my draft');
+    await watchBubbles(page);
     await box.press('Enter');
     await chat.getByText('Claude Code is not installed on this computer.').waitFor();
     await checkLinks(chat);
     assert.equal(await box.inputValue(), 'please keep my draft');
     assert.equal(await chat.locator('.app-msg.user, .app-note.error').count(), 0);
+    await needsYou(page);
     assert.equal(await chat.getByRole('button', { name: 'Check setup' }).count(), 1);
     assert.ok(await chat.evaluate(el => el.scrollWidth <= el.clientWidth));
     await page.screenshot({ path: path.join(process.env.WEB_SHOTS, 'clean-chat.png') });
@@ -105,8 +131,12 @@ async function checkLinks(scope) {
     await install.waitFor();
     fs.copyFileSync(process.env.PRISM_CLAUDE_BIN, env.PRISM_CLAUDE_BIN);
     fs.chmodSync(env.PRISM_CLAUDE_BIN, 0o755);
-    await setup.getByRole('button', { name: 'Check again' }).click();
-    await setup.getByText('Claude Code is installed.').waitFor();
+    // Opening Settings reads the setup again; when that read comes after the copy, the setup is
+    // already fine and Check again (shown only for a problem) is gone before it can be clicked.
+    const installed = setup.getByText('Claude Code is installed.');
+    await setup.getByRole('button', { name: 'Check again' }).click({ timeout: 5000 })
+      .catch(async (e) => { if (!(await installed.isVisible())) throw e; });
+    await installed.waitFor();
     await page.locator('.ui-bottombar').getByRole('button', { name: 'Chat' }).click();
     assert.equal(await box.inputValue(), 'please keep my draft');
     assert.equal(await chat.getByRole('link', { name: 'Get pi' }).count(), 0);
@@ -114,6 +144,22 @@ async function checkLinks(scope) {
     await box.press('Enter');
     await chat.getByText('echo please keep my draft', { exact: true }).waitFor();
     assert.equal(await chat.getByText('please keep my draft', { exact: true }).count(), 1);
+
+    // A chat set to OpenCode, which this server does not have: the card names OpenCode, no
+    // bubble flashes first, and Check setup checks OpenCode (not Claude Code, the project's).
+    // (The picker lists installed harnesses only: the chat was set to OpenCode before it went.)
+    await page.evaluate(() => { chat.pick = { model: 'opencode:opencode/free', effort: null }; localStorage.setItem(pickKey(), JSON.stringify(chat.pick)); chip(); });
+    await box.fill('which harness');
+    await watchBubbles(page);
+    await box.press('Enter');
+    await chat.getByText('OpenCode is not installed on this computer.').waitFor();
+    assert.equal(await box.inputValue(), 'which harness');
+    await needsYou(page);
+    await page.screenshot({ path: path.join(process.env.WEB_SHOTS, 'clean-opencode-card.png') });
+    await chat.getByRole('button', { name: 'Check setup' }).click();
+    await setup.getByText('OpenCode is not installed on this computer.').waitFor();
+    assert.doesNotMatch(await setup.innerText(), /Claude Code is installed|signed in to Claude/);
+    await page.screenshot({ path: path.join(process.env.WEB_SHOTS, 'clean-opencode-checkup.png') });
     assert.deepEqual(errors, []);
   } finally {
     server.kill();

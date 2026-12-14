@@ -112,6 +112,7 @@ harness_pi: Use a provider account or connect your own model server.
 harness_codex: Use Codex with your ChatGPT account.
 harness_opencode: Choose a provider in OpenCode. Install the command line tool.
 harness_check: Check setup
+harness_need: Install needed
 harness_again: Check again
 harness_sign_in: Install Claude Code, then come back and check again.
 web_projects_empty: The web app looks in the server's project folder and its subfolders. You can also add a project from another folder.
