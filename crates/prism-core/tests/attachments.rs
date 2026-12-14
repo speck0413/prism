@@ -531,16 +531,27 @@ fn saved_uploads_have_unique_numbers_and_old_paths_still_replay() {
     assert!(!stored(".prism/chats/chat1/uploads/../notes.txt"));
 }
 
+/// Make a folder look `when` old. Windows only opens a folder with backup semantics, and only
+/// sets its times through a handle that can write attributes.
+fn age(dir: &std::path::Path, when: std::time::SystemTime) {
+    let mut o = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    #[cfg(not(windows))]
+    o.read(true);
+    o.open(dir).unwrap().set_modified(when).unwrap();
+}
+
 #[test]
 fn stale_drafts_and_raw_copies_are_swept_and_raw_copies_stay_in_the_project() {
     let (_t, ws) = workspace();
     let old = stage(&ws, "old.txt", b"left behind").unwrap();
     let stale = ws.root.join(&old).parent().unwrap().to_path_buf();
     let two_days = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
-    std::fs::File::open(&stale)
-        .unwrap()
-        .set_modified(two_days)
-        .unwrap();
+    age(&stale, two_days);
     // A raw copy lives under .prism/tmp of the project that owns the library.
     let f = stage(&ws, "a.csv", b"Rail,Volts\nVDDIO,1.8 V\n").unwrap();
     assert!(matches!(wait_ready(&ws, &f), Status::Ready { .. }));
@@ -553,10 +564,7 @@ fn stale_drafts_and_raw_copies_are_swept_and_raw_copies_stay_in_the_project() {
     let scratch = ws.root.canonicalize().unwrap().join(".prism/tmp");
     assert!(raw.starts_with(&scratch), "{raw:?}");
     let dir = raw.parent().unwrap().to_path_buf();
-    std::fs::File::open(&dir)
-        .unwrap()
-        .set_modified(two_days)
-        .unwrap();
+    age(&dir, two_days);
     attachments::sweep(&ws);
     assert!(!dir.exists(), "the old raw copy is swept");
 }
