@@ -45,10 +45,10 @@ function renderBoard() {
   const view = $('#view-board');
   if (!app.project) return noProject('board', 'its board');
   const d = board.data;
-  if (board.error) { view.replaceChildren(h('div', { class: 'app-page' }, errorBox(board.error))); return; }
-  if (!d) { view.replaceChildren(h('div', { class: 'app-page' }, h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }))); return; }
+  if (board.error) { setKids(view, h('div', { class: 'app-page' }, errorBox(board.error))); return; }
+  if (!d) { setKids(view, h('div', { class: 'app-page' }, h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }))); return; }
   if (!d.groups.length) {
-    view.replaceChildren(h('div', { class: 'app-page' }, h('p', { class: 'app-empty' }, 'No plan yet, so the board is empty. Import the project or plan something first.'),
+    setKids(view, h('div', { class: 'app-page' }, h('p', { class: 'app-empty' }, 'No plan yet, so the board is empty. Import the project or plan something first.'),
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => show('plan') }, 'Go to Plan')));
     return;
   }
@@ -81,7 +81,7 @@ function renderBoard() {
     h('div', { class: 'app-board-colhead', 'data-status': c.cards.length ? BOARD_STATUS[c.key] : null }, h('span', {}, c.label), h('span', { class: 'app-board-count ui-num' }, String(c.cards.length))),
     h('div', { class: 'app-board-list' }, c.cards.length ? c.cards.map((k) => boardCard(k, c, d.groups.length > 1 && !board.group ? groupOf(k.plan) : '')) : h('p', { class: 'app-board-empty' }, 'Nothing here.'))));
   const strip = h('div', { class: 'app-board-cols', id: 'board-cols', onscroll: boardScrolled }, colEls);
-  view.replaceChildren(h('div', { class: 'app-board' }, head, tabs, strip));
+  setKids(view, h('div', { class: 'app-board' }, head, tabs, strip));
   strip.scrollLeft = keep;
 }
 function boardCard(k, c, group) {

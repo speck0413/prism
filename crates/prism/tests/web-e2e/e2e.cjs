@@ -458,6 +458,14 @@ let page;
     await box.fill('second');
     await box.press('Enter');
     await log.getByText('echo second').waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+    // The menu's chat list is refreshed when a turn ends: the chat shows without the menu reopening.
+    await page.waitForFunction(() => [...nav.chats.values()].some((l) => l.some((c) => c.title === 'second')), null, { timeout: 5000 })
+      .then(() => check(true, 'a chat that just got its first message is in the menu list at once'),
+        () => check(false, 'a chat that just got its first message is in the menu list at once'));
+    // A small turn cost reads as core prints it, never "$0.00".
+    const usds = await page.evaluate(() => [0.002, 0.0020441, 0.00001, 0, 0.01, 1.236].map(usd));
+    check(usds.join(' ') === '$0.0020 $0.0020 <$0.0001 $0.00 $0.01 $1.24', 'cost formats like core text::usd: ' + usds.join(' '));
     // The actions of a message: a right-click opens one menu; Edit an earlier message and
     // delete the later ones, so only the edited path stays.
     for (const w of ['alpha', 'beta']) {
@@ -489,6 +497,8 @@ let page;
     check((await crumbs.innerText()).includes('second'), 'the top bar names the chat');
     await openMenu();
     await navChat('second').waitFor();
+    // The list is already there (kept from the last turn's end); the menu's own refresh turns it yellow.
+    await menu.locator('.app-navchat[data-status=running]', { hasText: /^second$/ }).waitFor({ timeout: 5000 }).catch(() => {});
     check(await menu.locator('.app-navchat[data-status=running]', { hasText: /^second$/ }).count() === 1, 'a chat that is answering is yellow');
     check(await navChat('hello').count() === 1, 'the first chat is listed');
     await shot(page, 'chats-list');

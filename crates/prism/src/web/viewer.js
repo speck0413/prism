@@ -51,7 +51,7 @@ function openOutside(src) {
 
 // The plain message shown instead of a page that cannot be shown here.
 function viewRefused(body, src, why) {
-  body.replaceChildren(h('div', { class: 'app-web-refused', role: 'status' },
+  setKids(body, h('div', { class: 'app-web-refused', role: 'status' },
     h('p', {}, why),
     h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => openOutside(src) }, 'Open in browser')));
 }

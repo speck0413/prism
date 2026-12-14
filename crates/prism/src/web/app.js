@@ -16,12 +16,8 @@ function h(tag, attrs, ...kids) {
   for (const k of kids.flat()) if (k !== null && k !== undefined && k !== false) el.append(k);
   return el;
 }
-// replaceChildren skips what h() skips (null, undefined, false), so a missing piece never
-// shows as the word "null".
-{
-  const replace = Element.prototype.replaceChildren;
-  Element.prototype.replaceChildren = function (...kids) { replace.apply(this, kids.flat().filter((k) => k !== null && k !== undefined && k !== false)); };
-}
+// setKids skips what h() skips (null, undefined, false), so a missing piece never shows as the word "null".
+const setKids = (el, ...kids) => el.replaceChildren(...kids.flat().filter((k) => k !== null && k !== undefined && k !== false));
 const ICONS = {
   home: '<path d="M4 11l8-7 8 7"/><path d="M6 10v10h12V10"/>',
   chat: '<path d="M4 5h16v11H9l-5 4z"/>',
@@ -59,7 +55,14 @@ const ICONS = {
 };
 const icon = (name, cls = 'app-icon') =>
   h('span', { class: 'app-icon-wrap', 'aria-hidden': 'true', html: `<svg class="${cls}" viewBox="0 0 24 24">${ICONS[name]}</svg>` });
-const usd = (v) => '$' + (Math.round((v || 0) * 100) / 100).toFixed(2);
+// Same rule as core `text::usd`: cents from one cent up, four decimals below, "<$0.0001" under that.
+const usd = (v) => {
+  v = Math.max(Number(v) || 0, 0);
+  if (v === 0) return '$0.00';
+  if (v >= 0.01) return '$' + v.toFixed(2);
+  if (v >= 0.00005) return '$' + v.toFixed(4);
+  return '<$0.0001';
+};
 function ago(ms) {
   const s = Math.max(0, (Date.now() - ms) / 1000);
   if (s < 45) return 'just now';
@@ -78,7 +81,7 @@ function toast(text, cls) {
   // grows or a view drawn anew never ends up under it.
   const box = $('#toasts');
   const t = h('div', { class: 'ui-toast' + (cls ? ` ${cls}` : ''), role: 'status' }, text);
-  box.replaceChildren(t);
+  setKids(box, t);
   box.style.bottom = 'auto';
   const place = () => {
     if (!t.isConnected) return;
@@ -278,11 +281,16 @@ function navShow(on) {
     if (f) f.focus({ preventScroll: true });
   }
 }
+let navSeq = 0;
 async function navLoad() {
+  const mine = ++navSeq; // an answer that arrives after a newer request is older news: dropped
   await Promise.all(app.projects.filter((p) => nav.open.has(p.path) && !p.missing).map(async (p) => {
-    try { nav.chats.set(p.path, (await rpc.call('chats', { path: p.path })).chats || []); } catch (e) { /* kept as it was */ }
+    try {
+      const list = (await rpc.call('chats', { path: p.path })).chats || [];
+      if (mine === navSeq) nav.chats.set(p.path, list);
+    } catch (e) { /* kept as it was */ }
   }));
-  if (!$('#nav').hidden) renderNav();
+  if (mine === navSeq && !$('#nav').hidden) renderNav();
 }
 // Running yellow, needs you red, failed red, the rest grey.
 const NAV_STATE = { running: 'running', needs_you: 'needsYou', failed: 'error' };
@@ -330,7 +338,7 @@ function renderNav() {
           () => { navShow(false); setProject(p.path); show('chat'); })),
       open ? h('div', { class: 'app-navkids' }, rows) : null);
   });
-  el.replaceChildren(
+  setKids(el, 
     item('Home', 'app-navtop', app.tab === 'home', null, () => { navShow(false); show('home'); }, null, 'home'),
     item('Add a project', 'app-navtop app-navadd', false, null, () => { navShow(false); addProjectSheet(); }, null, 'plus'),
     h('div', { class: 'app-navtree' }, projects),
@@ -380,7 +388,7 @@ function crumbs() {
       if (chat.topics && chat.topics.current && (topicCount() > 1 || chat.pickedTopic)) sub += ` · ${chat.topics.current}`;
     }
   }
-  el.replaceChildren(h('span', { class: 'app-crumb' }, title), sub ? h('span', { class: 'app-crumb-sub' }, sub) : null);
+  setKids(el, h('span', { class: 'app-crumb' }, title), sub ? h('span', { class: 'app-crumb-sub' }, sub) : null);
   el.setAttribute('aria-label', `${title}${sub ? `, ${sub}` : ''}. Open the menu`);
   const more = $('#chat-more');
   if (more) more.hidden = !(app.tab === 'chat' && app.project);
@@ -546,7 +554,7 @@ function renderSide() {
   });
   const shared = [...new Set([...((side.info && side.info.shared) || []), ...chat.shared])];
   const sharedRows = shared.map((f) => sideFileRow(f, 'Shared', 'file', null));
-  el.replaceChildren(
+  setKids(el, 
     h('div', { class: 'app-sidetop' }, h('strong', {}, 'This chat'),
       h('button', { class: 'ui-btn ui-btn-quiet app-round', type: 'button', 'aria-label': 'Close the chat panel', onclick: () => sideShow(false) }, '×')),
     h('div', { class: 'app-sidescroll' },
@@ -668,7 +676,7 @@ function renderHome() {
   const focused = document.activeElement && document.activeElement.classList.contains('app-search');
   const pos = focused ? document.activeElement.selectionStart : null;
   const add = h('button', { class: 'ui-btn app-addproject', type: 'button', onclick: addProjectSheet }, icon('plus'), 'Add a project');
-  view.replaceChildren(h('div', { class: 'app-tools' }, h('div', { class: 'app-toolrow' }, all.length > 1 ? search : null, all.length ? add : null),
+  setKids(view, h('div', { class: 'app-tools' }, h('div', { class: 'app-toolrow' }, all.length > 1 ? search : null, all.length ? add : null),
     h('div', { class: 'app-chips', role: 'group', 'aria-label': 'Filter' }, chips)), body);
   if (focused) { const s = $('.app-search'); s.focus(); s.setSelectionRange(pos, pos); }
 }
@@ -1029,7 +1037,7 @@ function editBar() {
   if (!bar) return;
   bar.hidden = !chat.editing;
   if (chat.editing) {
-    bar.replaceChildren(icon('edit'), h('span', { class: 'grow' }, `Editing message ${chat.editing.n + 1}. Enter runs it again from there.`),
+    setKids(bar, icon('edit'), h('span', { class: 'grow' }, `Editing message ${chat.editing.n + 1}. Enter runs it again from there.`),
       h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => { stopEdit(); const b = $('#message'); b.value = ''; b.dispatchEvent(new Event('input')); } }, 'Cancel'));
   }
 }
@@ -1232,7 +1240,7 @@ function updateSend() {
   const mode = chat.waiting ? 'wait' : stop ? 'stop' : 'send';
   if (b.dataset.mode !== mode) {
     b.dataset.mode = mode;
-    b.replaceChildren(icon(stop ? 'stop' : 'send'));
+    setKids(b, icon(stop ? 'stop' : 'send'));
     b.setAttribute('aria-label', chat.waiting ? chatWords.stop : stop ? 'Stop' : 'Send (Enter)');
   }
   b.disabled = !stop && !has;
@@ -1245,7 +1253,7 @@ function chip() {
   el.hidden = false;
   const lbl = $('.lbl', el);
   const [model, ...rest] = chipText().split(' · ');
-  lbl.replaceChildren(model, rest.length ? h('span', { class: 'app-effort' }, ` ${rest.join(' · ')}`) : null);
+  setKids(lbl, model, rest.length ? h('span', { class: 'app-effort' }, ` ${rest.join(' · ')}`) : null);
   // Red while the last choice was not taken.
   el.classList.toggle('failed', !!chat.modelError);
   el.setAttribute('aria-label', chat.modelError ? `Model not changed (${chat.modelError}). Model and effort: ${chipText()}` : `Model and effort: ${chipText()}`);
@@ -1307,7 +1315,7 @@ async function modelSheet() {
     const list = c.models.filter((x) => x.value !== 'auto' && (!c.harnesses || x.harness === harness) && (x.pick !== false || x.value === p.model)).map(one);
     const efforts = m && (!harness || m.harness === harness) ? m.efforts : [];
     const effort = p.effort;
-    body.replaceChildren(
+    setKids(body, 
       h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Auto' }, auto),
       harnessPicker(c, chat.path, harness, 'Harness', (key) => { if (key) harness = key; draw(); }),
       h('div', { class: 'ui-menu-heading' }, 'Model'),
@@ -1339,7 +1347,7 @@ function chatView() {
   if (view.dataset.built === chat.path) return;
   view.dataset.built = chat.path || '';
   if (!chat.path) {
-    view.replaceChildren(h('div', { class: 'ui-state' }, h('div', { class: 'ui-state-icon' }, icon('chat')),
+    setKids(view, h('div', { class: 'ui-state' }, h('div', { class: 'ui-state-icon' }, icon('chat')),
       h('h3', {}, 'Choose a project'),
       h('p', {}, 'Pick a project on Home, then talk to Claude about it here.'),
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => show('home') }, 'Go to Home')));
@@ -1372,7 +1380,7 @@ function chatView() {
   }
   box.addEventListener('focus', () => keyboard(true));
   box.addEventListener('blur', () => setTimeout(() => keyboard(document.activeElement === box), 0));
-  view.replaceChildren(
+  setKids(view, 
     h('div', { class: 'app-chathead' },
       h('div', { class: 'app-chatrow app-chatstat', id: 'chat-status' })),
     h('div', { class: 'app-transcript', id: 'transcript', role: 'log', 'aria-live': 'polite', 'aria-label': 'Conversation' }),
@@ -1438,7 +1446,7 @@ async function setMode(mode) {
   modeChip();
 }
 function modeSheet() {
-  const draw = () => body.replaceChildren(h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Mode' },
+  const draw = () => setKids(body, h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Mode' },
     MODES.map(([v, label, about]) => h('button', {
       class: 'ui-menu-item app-choice', type: 'button', role: 'menuitemradio', 'aria-checked': String(modeNow() === v),
       onclick: async () => { await setMode(v); draw(); },
@@ -1540,7 +1548,7 @@ function status() {
   else if (chat.el?.querySelector('.app-install')) { word = chatWords.install.need; st = 'needsYou'; }
   else if (chat.id) { word = 'Ready'; st = 'waiting'; }
   else { word = 'Not started'; st = 'waiting'; }
-  el.replaceChildren(...[
+  setKids(el, ...[
     h('span', { class: 'ui-status', 'data-status': st }, st === 'running' ? h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }) : null, word),
     h('span', { class: 'grow' }),
     pct !== null ? h('span', { class: 'ui-num app-ctx', 'data-window': String(win), title: `${thousands(chat.tokens)} of ${thousands(win)}` }, `Context ${pct}%`) : null,
@@ -1819,7 +1827,7 @@ function attachDraw() {
   const el = $('#attached');
   if (!el) return;
   el.hidden = !chat.attach.length && !pickedEl;
-  el.replaceChildren(
+  setKids(el, 
     ...(pickedEl ? [h('span', { class: 'app-chip', id: 'picked-chip', title: pickedEl },
       h('span', { class: 'app-chipname' }, `Pointing at ${pickedEl}`),
       h('button', { class: 'ui-btn ui-btn-quiet app-ref-x', type: 'button', 'aria-label': 'Stop pointing', onclick: () => { pickedEl = ''; attachDraw(); } }, '×'))] : []),
@@ -1969,7 +1977,7 @@ async function startSession(box) {
   // conversation: the screen starts over from the note that says why, so nothing shows twice;
   // messages still waiting show again as they reach the chat.
   if (t.want && t.want !== 'new' && t.want !== 'auto' && chat.el && chat.el.querySelector('.app-msg')) {
-    chat.el.replaceChildren(...[...chat.el.querySelectorAll('.app-note.error')].slice(-1));
+    setKids(chat.el, ...[...chat.el.querySelectorAll('.app-note.error')].slice(-1));
     for (const m of box) chat.own.delete(m.cid);
     Object.assign(chat, { tools: new Map(), partial: null, partialText: '', turn: null, turnTexts: [], lastGroup: null, curTurn: null, asks: new Map(), lastAnswer: null, checkpoints: new Map() });
   }
@@ -2208,7 +2216,7 @@ function refsDraw() {
   if (!el) return;
   const refs = chat.refs || [];
   el.hidden = !refs.length;
-  el.replaceChildren(...refs.map((r, n) => h('span', { class: 'app-ref' }, `@${r.label}`,
+  setKids(el, ...refs.map((r, n) => h('span', { class: 'app-ref' }, `@${r.label}`,
     h('button', { class: 'ui-btn ui-btn-quiet app-ref-x', type: 'button', 'aria-label': `Remove reference ${r.label}`,
       onclick: () => { chat.refs.splice(n, 1); refsDraw(); } }, '×'))));
 }
@@ -2255,13 +2263,13 @@ function slashDraw() {
   if (!el) return;
   el.setAttribute('aria-label', slash.mode === 'ref' ? 'Topics' : 'Commands');
   if (slash.mode === 'ref') {
-    el.replaceChildren(h('div', { class: 'ui-menu-heading', role: 'presentation' }, slash.list.length ? 'Point to a topic' : 'No topic matches'),
+    setKids(el, h('div', { class: 'ui-menu-heading', role: 'presentation' }, slash.list.length ? 'Point to a topic' : 'No topic matches'),
       ...slash.list.map((c, n) => h('div', {
         class: 'ui-menu-item app-slashitem', role: 'option', id: `slash-${n}`, 'aria-selected': String(n === slash.at),
         onmousedown: (e) => e.preventDefault(), onclick: () => { slash.at = n; slashPick(false); },
       }, h('span', { class: 'app-slashname' }, `@${c.label}`), h('span', { class: 'app-slashabout' }, c.chat))));
   } else if (!slash.list.length) {
-    el.replaceChildren(h('div', { class: 'ui-menu-heading' }, 'No command matches'));
+    setKids(el, h('div', { class: 'ui-menu-heading' }, 'No command matches'));
   } else {
     const kids = [];
     let last = null;
@@ -2277,7 +2285,7 @@ function slashDraw() {
       }, h('span', { class: 'app-slashname' }, `/${c.name}`, c.args ? h('span', { class: 'app-slashargs' }, ` ${c.args}`) : null),
       h('span', { class: 'app-slashabout' }, c.about)));
     });
-    el.replaceChildren(...kids);
+    setKids(el, ...kids);
   }
   el.hidden = false;
   slash.open = true;
@@ -2487,7 +2495,7 @@ function finishTurn(failed) {
   if (!t || !t.el.isConnected) return;
   t.el.open = false;
   t.el.dataset.status = failed ? 'error' : 'ok';
-  $('.app-actstate', t.el).replaceChildren(icon(failed ? 'error' : 'ok'));
+  setKids($('.app-actstate', t.el), icon(failed ? 'error' : 'ok'));
   t.body.style.maxHeight = '';
   for (const d of t.body.querySelectorAll('.app-thinking')) d.open = false;
   t.words.textContent = actWords(t.kinds, t.thought);
@@ -2530,14 +2538,14 @@ function undoBtn(cp, words) {
 function drawUndo(cp) {
   const slot = $('.app-actundo', cp.group.el);
   if (!slot) return;
-  if (cp.undone) { slot.replaceChildren(h('span', { class: 'app-undone' }, 'Undone')); return; }
+  if (cp.undone) { setKids(slot, h('span', { class: 'app-undone' }, 'Undone')); return; }
   const review = h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': 'Show changes',
     onclick: (ev) => {
       ev.preventDefault(); ev.stopPropagation();
       show('files');
       openDiff(null, 'Changes this turn', cp);
     } }, 'Changes');
-  slot.replaceChildren(review, undoBtn(cp, 'Undo'));
+  setKids(slot, review, undoBtn(cp, 'Undo'));
 }
 async function undoTurn(cp) {
   if (cp.undone || !chat.id) return;
@@ -2553,7 +2561,7 @@ function drawPartial() {
   if (!chat.partial || !chat.partial.isConnected) return;
   const t = chat.el;
   const stick = t.scrollHeight - t.scrollTop - t.clientHeight < 80;
-  chat.partial.replaceChildren(...markdown(stripRule(chat.partialText)));
+  setKids(chat.partial, ...markdown(stripRule(chat.partialText)));
   if (stick) t.scrollTop = t.scrollHeight;
 }
 function dropPartial() {
@@ -2570,7 +2578,7 @@ function onEvent(e) {
       for (const f of files) { const r = relPath(f); if (r) chat.shared.add(r); }
       if (mine && files.length) {
         const chips = $(`.app-msg.user[data-cid="${CSS.escape(e.cid)}"] .app-sentfiles`);
-        if (chips) chips.replaceChildren(...files.map(sentFile));
+        if (chips) setKids(chips, ...files.map(sentFile));
       }
       if (!mine) {
         add(h('div', { class: 'app-msg user' + (e.text.startsWith('/') ? ' command' : '') + (e.text ? '' : ' files-only'), 'data-text': e.text, 'data-cid': e.cid || null },
@@ -2711,6 +2719,7 @@ function onEvent(e) {
     case 'topics': {
       const before = chat.topics && chat.topics.current;
       chat.topics = e;
+      if (!before || (e.chat && !(nav.chats.get(chat.path) || []).some((c) => c.id === e.chat))) navLoad();
       if (before && e.current && before !== e.current) add(h('div', { class: 'app-divider', role: 'separator' }, h('span', {}, `Topic: ${e.current}`)));
       crumbs();
       pickWanted();
@@ -2745,6 +2754,7 @@ function onEvent(e) {
     case 'done':
       chat.busy = false;
       chat.status = null;
+      navLoad(); // a chat that has just got its first message now shows in the menu
       dropPartial();
       finishTools();
       finishTurn(!!e.is_error);
@@ -2808,11 +2818,11 @@ function onEvent(e) {
 
 // ------------------------------------------------------------------ shared pieces of Runs and Settings
 function soon(id, title) {
-  $(`#view-${id}`).replaceChildren(h('div', { class: 'ui-state' }, h('div', { class: 'ui-state-icon' }, icon(id)),
+  setKids($(`#view-${id}`), h('div', { class: 'ui-state' }, h('div', { class: 'ui-state-icon' }, icon(id)),
     h('h3', {}, title), h('p', {}, 'Coming soon. For now, use the desktop app for this.')));
 }
 function noProject(id, what) {
-  $(`#view-${id}`).replaceChildren(h('div', { class: 'ui-state' }, h('div', { class: 'ui-state-icon' }, icon(id)),
+  setKids($(`#view-${id}`), h('div', { class: 'ui-state' }, h('div', { class: 'ui-state-icon' }, icon(id)),
     h('h3', {}, 'Choose a project'),
     h('p', {}, `Pick a project on Home to see ${what}.`),
     h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => show('home') }, 'Go to Home')));
@@ -2989,9 +2999,9 @@ function renderRunning() {
   const box = $('#run-live');
   if (!box) return;
   const going = runs.busy || (runs.state && runs.state.running);
-  if (!going) { box.replaceChildren(); box.hidden = true; return; }
+  if (!going) { setKids(box); box.hidden = true; return; }
   box.hidden = false;
-  box.replaceChildren(h('span', { class: 'ui-status', 'data-status': 'running' }, h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }), 'Running'),
+  setKids(box, h('span', { class: 'ui-status', 'data-status': 'running' }, h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }), 'Running'),
     h('span', { class: 'app-live-text' }, runs.busy ? runs.progress : 'A run is going on this computer.'));
 }
 
@@ -3140,7 +3150,7 @@ function renderRuns() {
       rows.slice(0, runs.shown).map(callRow),
       more > 0 ? h('button', { class: 'ui-btn', type: 'button', onclick: () => { runs.shown += 25; renderRuns(); } }, `Show older (${more} more)`) : null);
   }
-  view.replaceChildren(h('div', { class: 'app-page' }, needsYouCard(), runBox(), list));
+  setKids(view, h('div', { class: 'app-page' }, needsYouCard(), runBox(), list));
   renderRunning();
   const ta = $('#run-request');
   if (ta && ta.value) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight + 2, 160) + 'px'; }
@@ -4102,7 +4112,7 @@ function renderSettings(force) {
   if (!force && ms.form && (ms.form.dirty || view.querySelector('form[data-ms=form]')?.contains(document.activeElement))) return;
   if (!app.project) {
     for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
-    view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(), remoteSection(), notifSection(), modelServersOnly(), harnessSection(), updatesSection(),
+    setKids(view, h('div', { class: 'app-page' }, themeSetting(), remoteSection(), notifSection(), modelServersOnly(), harnessSection(), updatesSection(),
       h('p', { class: 'ui-secondary' }, 'Pick a project on Home to see its settings.'),
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => show('home') }, 'Go to Home')));
     return;
@@ -4112,7 +4122,7 @@ function renderSettings(force) {
   if (settings.failed) kids.push(errorBox(settings.failed));
   else if (!settings.data) kids.push(h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
   else kids.push(checkupSection(), sizesSection(), modelsSection(), ...Object.keys(LISTS).map(listSection), userLevelNote());
-  view.replaceChildren(h('div', { class: 'app-page' }, kids));
+  setKids(view, h('div', { class: 'app-page' }, kids));
   if (settings.reveal && settings.path === app.project) {
     const target = view.querySelector(`details[data-sec="${settings.reveal}"]`);
     if (target) {
@@ -4340,12 +4350,12 @@ function segBar() {
 function renderFiles() {
   const view = $('#view-files');
   if (!files.path) return;
-  if (files.view) { view.replaceChildren(viewerBox()); return; }
+  if (files.view) { setKids(view, viewerBox()); return; }
   const kids = [segBar()];
   if (files.seg === 'files') kids.push(...filesPane()); else kids.push(...changesPane());
   const keep = document.activeElement && document.activeElement.id === 'file-search';
   const pos = $('#files-scroll') ? $('#files-scroll').scrollTop : 0;
-  view.replaceChildren(h('div', { class: 'app-fpane' }, kids[0], h('div', { class: 'app-fscroll', id: 'files-scroll' }, kids.slice(1))));
+  setKids(view, h('div', { class: 'app-fpane' }, kids[0], h('div', { class: 'app-fscroll', id: 'files-scroll' }, kids.slice(1))));
   $('#files-scroll').scrollTop = pos;
   if (keep) { const s = $('#file-search'); s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
 }
@@ -4595,10 +4605,10 @@ function planFailed(e, what) {
 function renderPlan() {
   const view = $('#view-plan');
   if (!app.project) return noProject('plan', 'its plans');
-  if (!plan.cur) { plan.built = null; view.replaceChildren(planHome()); return; }
+  if (!plan.cur) { plan.built = null; setKids(view, planHome()); return; }
   if (plan.built !== plan.cur.id + (plan.cur.finished ? ':done' : '')) {
     plan.built = plan.cur.id + (plan.cur.finished ? ':done' : '');
-    view.replaceChildren(h('div', { class: 'app-planview' },
+    setKids(view, h('div', { class: 'app-planview' },
       h('div', { class: 'app-planhead', id: 'plan-head' }),
       plan.cur.finished ? h('div', { class: 'app-planbody', id: 'plan-body' }) : null,
       plan.cur.finished ? null : h('div', { class: 'app-transcript app-planlog', id: 'plan-log', role: 'log', 'aria-label': 'Conversation' }),
@@ -4689,7 +4699,7 @@ function interviewerSheet() {
     const chatModel = c.models.find((x) => x.value === c.model) || c.models[0];
     const cur = l.model ? list.find((x) => x.value === l.model) : chatModel;
     const efforts = cur ? cur.efforts : [];
-    body.replaceChildren(
+    setKids(body, 
       h('p', { class: 'ui-secondary' }, 'The model that asks you questions and writes the plan. A stronger one asks better questions.'),
       h('div', { class: 'ui-menu-heading' }, 'Model'),
       harnessPicker(c, plan.path, harness, 'Interviewer harness', (key) => { if (key) harness = key; draw(); }),
@@ -4790,7 +4800,7 @@ function planHead() {
         p.cost ? h('span', { class: 'app-plancost ui-num' }, p.cost) : null)),
     !p.finished && lines ? h('button', { class: 'ui-btn app-planall', type: 'button', onclick: allLinesSheet }, `All lines (${lines})`) : null,
   ];
-  el.replaceChildren(...kids.filter(Boolean));
+  setKids(el, ...kids.filter(Boolean));
 }
 // Every line so far, by area, each area folded (the window's right-hand list).
 function allLinesSheet() {
@@ -4888,7 +4898,7 @@ function planLog() {
   const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   const kids = planMessages(p, live);
   if (plan.error) kids.push(errorBox(plan.error.text, plan.error.details));
-  log.replaceChildren(...kids);
+  setKids(log, ...kids);
   if (plan.sending) drawPartialPlan();
   const f = $('.app-planline.focus, .app-planq.focus', log);
   if (f && plan.scrollFocus) { f.scrollIntoView({ block: 'center' }); plan.scrollFocus = false; } else if (stick || plan.sending) log.scrollTop = log.scrollHeight;
@@ -4955,7 +4965,7 @@ function taDraw(st) {
   if (!el) return;
   if (!taOpen(st)) { el.hidden = true; st.box.removeAttribute('aria-activedescendant'); return; }
   const labels = taLabels(st);
-  el.replaceChildren(h('div', { class: 'ui-menu-heading', role: 'presentation' }, st.sugg.kind === 'next' ? 'Next number' : 'Reply'),
+  setKids(el, h('div', { class: 'ui-menu-heading', role: 'presentation' }, st.sugg.kind === 'next' ? 'Next number' : 'Reply'),
     ...labels.map((l, n) => h('div', {
       class: 'ui-menu-item app-slashitem', role: 'option', id: `ta-${n}`, 'aria-selected': String(n === plan.popup.sel), 'aria-label': `Suggestion ${l}`,
       onmousedown: (e) => e.preventDefault(), onclick: () => { plan.popup.sel = n; taTake(n); },
@@ -5052,10 +5062,10 @@ function planBar() {
     kids.push(found ? h('div', { class: 'app-answering' }, h('strong', {}, `Answering ${q ? 'question' : 'line'} ${plan.focus.n}`), h('span', {}, shortText(found.text, 90)))
       : h('div', { class: 'app-answering' }, h('span', { class: 'ui-secondary' }, `There is no ${q ? 'question' : 'line'} ${plan.focus.n} in the last message`)));
   }
-  bar.replaceChildren(...kids);
+  setKids(bar, ...kids);
   bar.hidden = !kids.length;
   const chipEl = $('#plan-chip');
-  if (chipEl) chipEl.replaceChildren(interviewerChip());
+  if (chipEl) setKids(chipEl, interviewerChip());
   const can = !busy && !plan.pending && (box.value.trim() || p.lines.some((l) => l.unsent && l.state !== 'open'));
   $('#plan-send').disabled = !can;
   box.disabled = busy && !plan.pending;
@@ -5116,7 +5126,7 @@ function planBody() {
   const scroll = h('div', { class: 'app-planscroll', id: 'plan-scroll', onscroll: () => { plan.scrolled = Date.now(); } });
   if (plan.tab === 'conversation') scroll.append(h('div', { class: 'app-planlog' }, planMessages(p, false)));
   else scroll.append(...cardsView());
-  el.replaceChildren(done, seg, plan.tab === 'cards' ? buildBar() : null, scroll);
+  setKids(el, done, seg, plan.tab === 'cards' ? buildBar() : null, scroll);
   scroll.scrollTop = pos;
   followBuild();
 }
@@ -5357,7 +5367,7 @@ function proposeSheet(kind, k, a) {
     if (ok !== false) d.close();
   } }, kind === 'add' ? 'Add the card' : 'Split into these pieces');
   const draw = () => {
-    out.replaceChildren();
+    setKids(out);
     if (busy) out.append(h('p', { class: 'ui-secondary' }, h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }), ' ', kind === 'why' ? 'Waiting for the answer.' : kind === 'add' ? 'Waiting for the proposal.' : 'Waiting for the pieces.'));
     else if (failed) out.append(errorBox("The interviewer couldn't answer.", failed));
     else if (result) {
@@ -5418,10 +5428,10 @@ function likelyBox(close) {
       h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')), h('span', { class: 'app-fname' }, x.name),
       x.prism ? h('span', { class: 'ui-chip', 'data-status': 'ok' }, 'Prism') : x.git ? h('span', { class: 'ui-chip' }, 'Git') : null, h('span', { class: 'grow' }), h('span', { class: 'app-fcaret', 'aria-hidden': 'true' }, '+')));
     if (l && !box.dataset.seen) { box.dataset.seen = '1'; box.open = rows.length > 0; }
-    list.replaceChildren(
+    setKids(list, 
       !l ? h('div', { class: 'ui-skeleton' }) : rows.length ? h('div', { class: 'app-folderlist app-likelylist', role: 'list', 'aria-label': 'Likely projects' }, rows) : h('div', { class: 'app-fempty' }, 'No other projects found there.'),
       h('div', { class: 'app-fixrow' }, url, go));
-    box.replaceChildren(h('summary', { class: 'app-likelysum' }, l ? `Projects found (${rows.length}), or clone one` : 'Projects found, or clone one'), list);
+    setKids(box, h('summary', { class: 'app-likelysum' }, l ? `Projects found (${rows.length}), or clone one` : 'Projects found, or clone one'), list);
   };
   (async () => { try { folders.likely = await rpc.call('projects.likely', {}); } catch (e) { folders.likely = { projects: [] }; } draw(); })();
   draw();
@@ -5435,12 +5445,12 @@ function addProjectSheet() {
   const open = h('button', { class: 'ui-btn', type: 'button', onclick: () => { if (typed.value.trim()) addFolder(typed.value.trim()); } }, 'Open');
   const draw = () => {
     const l = folders.list;
-    if (folders.error) { body.replaceChildren(likely, errorBox(folders.error), h('div', { class: 'app-fixrow' }, typed, open)); return; }
-    if (!l) { body.replaceChildren(likely, h('div', { class: 'ui-skeleton' })); return; }
+    if (folders.error) { setKids(body, likely, errorBox(folders.error), h('div', { class: 'app-fixrow' }, typed, open)); return; }
+    if (!l) { setKids(body, likely, h('div', { class: 'ui-skeleton' })); return; }
     const rows = l.dirs.map((x) => h('button', { class: 'app-frow app-folder', type: 'button', 'aria-label': `Folder ${x.name}`, onclick: () => browse(x.path) },
       h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')), h('span', { class: 'app-fname' }, x.name),
       x.prism ? h('span', { class: 'ui-chip', 'data-status': 'ok' }, 'Prism') : null, h('span', { class: 'grow' }), h('span', { class: 'app-fcaret', 'aria-hidden': 'true' }, '›')));
-    body.replaceChildren(likely,
+    setKids(body, likely,
       h('div', { class: 'app-chips', role: 'group', 'aria-label': 'Places' }, l.roots.map((r) => h('button', { class: 'ui-btn app-chip', type: 'button', 'aria-pressed': String(l.path === r.path), onclick: () => browse(r.path) }, r.name))),
       h('div', { class: 'app-folderhead' },
         l.parent ? h('button', { class: 'ui-btn ui-btn-quiet app-vback', type: 'button', 'aria-label': 'Up one folder', onclick: () => browse(l.parent) }, icon('back')) : null,
@@ -5479,8 +5489,8 @@ function setUpSheet(path, name) {
   const body = h('div', { class: 'app-sheet-list' });
   const foot = h('div', { class: 'app-actions' });
   const ready = () => {
-    body.replaceChildren(h('p', {}, `"${name}" is ready.`), h('p', { class: 'ui-secondary' }, 'Plan what to change with Prism first, or talk to Claude about it.'));
-    foot.replaceChildren(
+    setKids(body, h('p', {}, `"${name}" is ready.`), h('p', { class: 'ui-secondary' }, 'Plan what to change with Prism first, or talk to Claude about it.'));
+    setKids(foot, 
       h('button', { class: 'ui-btn', type: 'button', onclick: () => { d.close(); setProject(path); show('chat'); } }, 'Open chat'),
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => { d.close(); setProject(path); plan.wantMode = 'import'; show('plan'); } }, 'Plan it with me for this project'));
   };
