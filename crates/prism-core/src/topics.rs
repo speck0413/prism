@@ -724,7 +724,13 @@ pub(crate) fn header(chat: &str, t: &Thread) -> String {
 
 /// Add one turn (`who` is `user` or `assistant`) to the thread's file and refresh its header
 /// (label, files). Plain text only: no tool calls or results.
-fn write_turn(ws: &Workspace, chat: &str, t: &Thread, who: &str, text: &str) {
+fn write_turn(
+    ws: &Workspace,
+    chat: &str,
+    t: &Thread,
+    who: &str,
+    text: &str,
+) -> std::io::Result<()> {
     let path = topic_file(ws, chat, &t.id);
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let body = old.split_once(TURN_MARK).map_or("", |(_, b)| b);
@@ -733,9 +739,9 @@ fn write_turn(ws: &Workspace, chat: &str, t: &Thread, who: &str, text: &str) {
         out.push_str(&format!("\n## {who}\n{}\n", text.trim_end()));
     }
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
     }
-    let _ = write_whole(&path, out.as_bytes());
+    write_whole(&path, out.as_bytes())
 }
 
 /// Replace the file at `path` whole: written beside it under a name of this writer's own, then
@@ -1262,8 +1268,24 @@ impl Topics {
         templates::message(Some(&self.ws), key, vars)
     }
 
-    fn save(&self) {
-        let _ = self.index.save(&self.ws);
+    /// Save the chat's index; a failed save becomes a note the next reply carries.
+    fn save(&mut self) {
+        if self.index.save(&self.ws).is_err() {
+            self.save_failed();
+        }
+    }
+
+    fn save_failed(&mut self) {
+        let note = self.msg("topic_save_failed", &[]);
+        if !self.notes.contains(&note) {
+            self.notes.push(note);
+        }
+    }
+
+    fn write_turn(&mut self, t: &Thread, who: &str, text: &str) {
+        if write_turn(&self.ws, &self.index.chat, t, who, text).is_err() {
+            self.save_failed();
+        }
     }
 
     fn label_for(&self, message: &str) -> String {
@@ -1308,7 +1330,7 @@ impl Topics {
         t.files.drain(..extra);
         self.refresh_brief(pos);
         let t = self.index.threads[pos].clone();
-        write_turn(&self.ws, &self.index.chat, &t, "assistant", reply);
+        self.write_turn(&t, "assistant", reply);
         self.save();
     }
 
@@ -1406,7 +1428,7 @@ impl Topics {
             .unwrap_or(0);
         self.refresh_brief(at);
         let t = self.index.current().clone();
-        write_turn(&self.ws, &self.index.chat, &t, "user", text);
+        self.write_turn(&t, "user", text);
         self.save();
     }
 
@@ -2888,6 +2910,34 @@ mod tests {
         let th = again.threads.iter().find(|x| x.session == "s1").unwrap();
         assert_eq!(th.backend, "pi");
         assert_eq!(th.changed, ["b.rs", "a.rs"], "deduped, latest last");
+    }
+
+    #[test]
+    fn a_failed_chat_save_reaches_the_user_as_a_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", None).unwrap();
+        let ok = t.message("first question here", 10);
+        assert!(!ok.quiet.iter().any(|n| n.contains("could not save")));
+        // The topic folder cannot be written: a file stands where it should be.
+        let dir = topic_file(&ws, &t.index.chat, "x").parent().unwrap().to_path_buf();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "in the way").unwrap();
+        t.turn_done("s1", 500, &[], "ok", 11);
+        let r = t.message("second question here", 12);
+        assert!(
+            r.quiet.iter().any(|n| n.contains("could not save this chat")),
+            "{:?}",
+            r.quiet
+        );
+        // The index cannot be written either.
+        let index = Index::path(&ws, &t.index.chat);
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        t.turn_done("s1", 500, &[], "again", 13);
+        let r = t.message("third question here", 14);
+        assert!(r.quiet.iter().any(|n| n.contains("could not save this chat")));
     }
 
     #[test]
