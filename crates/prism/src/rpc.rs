@@ -2156,8 +2156,10 @@ fn plan_start(c: &Call) -> Res {
         mode,
         depth,
         c.flag("app", false),
-        c.flag("issues", true),
-        docs,
+        prism_core::import::Options {
+            docs,
+            issues: c.flag("issues", true),
+        },
         &mut plan_text(c),
     )
 }
