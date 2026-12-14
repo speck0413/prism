@@ -247,8 +247,66 @@ pub fn resolve(config: &Config, name: &str) -> Result<Arc<dyn Backend>> {
     }
 }
 
-/// Resolve a saved or discovered entry on its own harness.
+/// Resolve a saved or discovered entry on its own harness. An entry whose server takes one call
+/// at a time (`slots = 1`) takes turns on it, whatever harness runs the call.
 fn resolve_model(
+    config: &Config,
+    name: &str,
+    model: &crate::config::ModelEntry,
+) -> Result<Arc<dyn Backend>> {
+    let inner = resolve_harness(config, name, model)?;
+    Ok(match crate::reach::slot_key(model) {
+        Some(key) => Arc::new(Slotted { inner, key }),
+        None => inner,
+    })
+}
+
+/// A backend whose turns each hold the slot of its single-slot server.
+struct Slotted {
+    inner: Arc<dyn Backend>,
+    key: String,
+}
+
+impl Backend for Slotted {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn capabilities(&self) -> Capabilities {
+        // Live sessions run one long process and could not give the slot back between
+        // turns; queued turns take it one at a time.
+        Capabilities {
+            live_input: false,
+            ..self.inner.capabilities()
+        }
+    }
+    fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
+        let (inner, req) = (self.inner.clone(), req.clone());
+        crate::reach::in_turn(&self.key, self.inner.name(), move || inner.start_turn(&req))
+    }
+    fn provider(&self) -> Option<&str> {
+        self.inner.provider()
+    }
+    fn model_rejected(&self, outcome: &TurnOutcome) -> bool {
+        self.inner.model_rejected(outcome)
+    }
+    fn runtime(&self) -> Option<Runtime> {
+        self.inner.runtime()
+    }
+    fn probe(&self, model: &str, tools: &[String]) -> Probe {
+        self.inner.probe(model, tools)
+    }
+    fn overhead_probe(&self, spec: &CallSpec) -> Probe {
+        self.inner.overhead_probe(spec)
+    }
+    fn transcript_parser(&self) -> Option<TranscriptParser> {
+        self.inner.transcript_parser()
+    }
+    fn doctor(&self, req: &TurnRequest) -> Vec<String> {
+        self.inner.doctor(req)
+    }
+}
+
+fn resolve_harness(
     config: &Config,
     name: &str,
     model: &crate::config::ModelEntry,

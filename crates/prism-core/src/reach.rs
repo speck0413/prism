@@ -156,9 +156,148 @@ fn take_at(path: &std::path::Path, holder: &str) -> std::io::Result<Option<Slot>
     }
 }
 
+/// Run a turn on a server with one slot: take the slot (every chat, front end and process on this
+/// computer takes turns), saying `busy:<name>` while another call holds it, and keep it until
+/// the turn's events end. `start` begins the turn once the slot is held. A caller that stops
+/// listening while it waits gives up its place.
+pub fn in_turn(
+    key: &str,
+    name: &str,
+    start: impl FnOnce() -> anyhow::Result<crate::backend::TurnHandle> + Send + 'static,
+) -> anyhow::Result<crate::backend::TurnHandle> {
+    in_turn_at(slot_path(key), name, start)
+}
+
+fn in_turn_at(
+    path: PathBuf,
+    name: &str,
+    start: impl FnOnce() -> anyhow::Result<crate::backend::TurnHandle> + Send + 'static,
+) -> anyhow::Result<crate::backend::TurnHandle> {
+    use crate::backend::TurnHandle;
+    use crate::stream::Event;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let holder = format!("{name} via prism");
+    let busy = format!("busy:{name}");
+    // A free slot: start at once, so the caller gets the turn's own handle (to stop it).
+    let first = take_at(&path, &holder);
+    if let Err(_) | Ok(Some(_)) = first {
+        let slot = first.ok().flatten();
+        let h = start()?;
+        let child = h.child;
+        let events = h.events;
+        std::thread::spawn(move || {
+            for e in events {
+                if tx.send(e).is_err() {
+                    break;
+                }
+            }
+            drop(slot);
+        });
+        return Ok(TurnHandle { child, events: rx });
+    }
+    std::thread::spawn(move || {
+        let mut said = false;
+        let slot = loop {
+            match take_at(&path, &holder) {
+                Ok(Some(s)) => break Some(s),
+                // No state folder to lock in: run without the lock rather than not at all.
+                Err(_) => break None,
+                Ok(None) => {
+                    let status = Event::Status {
+                        status: Some(busy.clone()),
+                    };
+                    if !said && tx.send(status).is_err() {
+                        return;
+                    }
+                    said = true;
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+        };
+        if said && tx.send(Event::Status { status: None }).is_err() {
+            return;
+        }
+        match start() {
+            Ok(h) => {
+                for e in h.events {
+                    if tx.send(e).is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Event::Error {
+                    message: format!("{e:#}"),
+                });
+            }
+        }
+        drop(slot);
+    });
+    Ok(TurnHandle {
+        child: None,
+        events: rx,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_waits_for_a_held_slot_and_says_the_model_is_busy() {
+        use crate::backend::TurnHandle;
+        use crate::stream::Event;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slots").join("z.lock");
+        let held = take_at(&path, "other").unwrap().unwrap();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = started.clone();
+        let h = in_turn_at(path.clone(), "qwen", move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Event::Status { status: Some("ran".into()) }).unwrap();
+            Ok(TurnHandle { child: None, events: rx })
+        })
+        .unwrap();
+        let first = h.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(first, Event::Status { status: Some(s) } if s == "busy:qwen"));
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst), "ran without the slot");
+        drop(held);
+        let rest: Vec<_> = h.events.iter().collect();
+        assert!(started.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(&rest[0], Event::Status { status: None }));
+        // The slot is free again once the turn's events end.
+        assert!(take_at(&path, "next").unwrap().is_some());
+    }
+
+    #[test]
+    fn an_entry_with_one_slot_takes_turns_whatever_harness_runs_it() {
+        let entry = |backend: &str, slots: u32| ModelEntry {
+            backend: backend.into(),
+            base_url: "http://gpu.lan:8000/v1".into(),
+            slots,
+            ..ModelEntry::default()
+        };
+        let mut checked = 0;
+        for backend in ["claude", "codex", "opencode"] {
+            let mut cfg = Config::default();
+            cfg.models.entries.insert("one".into(), entry(backend, 1));
+            cfg.models.entries.insert("many".into(), entry(backend, 4));
+            let one = crate::backend::resolve(&cfg, "one");
+            let many = crate::backend::resolve(&cfg, "many");
+            let (Ok(one), Ok(many)) = (one, many) else {
+                continue; // the harness program is not installed here
+            };
+            checked += 1;
+            assert!(!one.capabilities().live_input, "{backend}: takes the slot");
+            assert_eq!(
+                many.capabilities().live_input,
+                backend == "claude",
+                "{backend}: no lock"
+            );
+        }
+        assert!(checked > 0, "no harness could be built");
+    }
 
     #[test]
     fn an_endpoint_is_the_host_and_port_of_the_url() {
