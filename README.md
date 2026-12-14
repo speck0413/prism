@@ -133,6 +133,68 @@ add `--any`). Over Tailscale (HTTPS) the phone can also get notifications when P
 run finishes or fails (Settings > Notifications; on iPhone, from the Home Screen app). See
 `docs/REMOTE.md`, "Remote access".
 
+## Attachments and `prism docs`
+
+Attach a file to a chat in the desktop app or the web app. Prism stores the original at once and
+converts it in the background with [docmill](https://github.com/speck0413/docmill), a Rust library
+linked into the program (no separate install). A message sent while a file is still converting waits
+for it.
+
+- **Formats:** PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), CSV, TSV, HTML and Markdown.
+  A file may be up to 20 MB.
+- **OCR is on by default.** Pages with no text layer (scans) are read with the PP-OCR models, which
+  the release packages ship next to the program. If they are missing, the file chip says
+  "scanned pages could not be read: OCR models missing". `DOCMILL_MODELS` can point at another
+  folder of models.
+- **One library per chat**, in `.prism/chats/<chat>/library.docs`: the originals, their Markdown
+  with page markers, and an index of pages, tables and figures. It does not go into the prompt. The
+  agent reads only what it needs, on every backend, with `prism docs`:
+
+      prism docs list                          the documents: number, name, pages, size
+      prism docs search "words" [--doc N] [--pages A-B] [--kind text|table|figure] [--limit N]
+      prism docs read DOC --page N | --lines A-B | --table T | --figure F
+      prism docs raw DOC                       save the original to a new read-only file and print its path
+
+  Add `-l FILE` to use another library; without it the command uses the library of the chat folder
+  it runs in. Output is short (4 KB by default; `--max-bytes` changes it) and each hit starts with
+  its page. See `docs/DESIGN.md` ("Attachments").
+
+## Backends
+
+A backend is the coding agent that runs a turn. Prism talks to each one through the same events, so
+chats, runs, the Board and the dashboard behave the same on all of them. Full detail, including the
+events and how a new backend is added, is in `docs/BACKENDS.md`.
+
+| Backend | What must be installed and signed in |
+| --- | --- |
+| Claude Code (default) | the `claude` command on PATH (or pinned, see `[backends.claude]`), signed in with `claude auth login` |
+| pi | the `pi` command on PATH (or `PRISM_PI_BIN`), and a model server it can reach (`base_url`) or a provider set up in pi |
+| Codex | the `codex` command on PATH (or `PRISM_CODEX_BIN`), signed in with Codex's own login |
+| OpenCode | the `opencode` command on PATH (or `PRISM_OPENCODE_BIN`), with a provider signed in through OpenCode |
+| agy (Google Antigravity) | the `agy` command on PATH (or `PRISM_AGY_BIN`), signed in with agy's own login |
+
+Prism never handles these sign-ins or keeps their passwords; each tool keeps its own. `prism doctor`
+shows what it found.
+
+**Picking one.** Claude Code is used unless a model says otherwise. Each other backend is chosen by
+the model: pick it in the model list of a chat (the list asks each installed CLI for its models), or
+add a `[models.NAME]` entry to your user settings file with `backend = "pi"` (or `codex`, `opencode`,
+`agy`) and the model's name. `prism setup model` adds a server of your own. Anthropic models run
+only through Claude Code or OpenCode.
+
+**Local servers: `slots = 1`.** A local model server often handles one call at a time. For a model
+whose `base_url` is on this computer Prism assumes that. Set `slots = 1` (or a higher number) in its
+`[models.NAME]` entry to say it yourself. With one slot, calls from every chat and window take
+turns, and a waiting chat says the model is busy instead of failing. A remote server has no limit
+unless you set one.
+
+**Usage limit.** When a backend says it is out of tokens, Prism reads that from its structured
+output, never from its text. The chat is then held: lists and the dashboard show "Held by a usage
+limit" with the reset time when the backend gave one, and your next message tries again. If you set
+a `[fallback] order` list in your user settings (`prism setup fallback`), a chat asks before it moves
+to the next entry and an unattended run follows the list and logs each move. With no list, nothing
+moves on its own. See `docs/DESIGN.md` ("Tiered fallback").
+
 ## Install
 
 Download from the GitHub Releases page; every release lists `SHA256SUMS`.
@@ -206,6 +268,7 @@ environment: `PRISM_CATALOGUE_URL` (catalogue URL or `file://` path), `PRISM_CLA
     prism web --listen ADDR:PORT [--root DIR] [--any]              the same, the old way (no pairing)
     prism remember FACT                         append "- FACT" to .prism/memory.md (never automatic)
     prism memory [--numbered]                   print memory.md      prism forget N   remove line N
+    prism docs list|search|read|raw             read a chat's attached documents (see "Attachments and `prism docs`")
     prism ctx list                              print the manifest (one "- name: description" line per item)
     prism ctx load NAME                         print an item (skill:N, rules:FILE, memory, design:N); mcp:N asks to enable that server
     prism mcp add NAME [--env K=V]... -- CMD [ARGS]...

@@ -1,9 +1,10 @@
 # Backends
 
 A backend runs one coding-agent runtime. The core (engine, dispatch, flow, council, stats, CLI)
-knows only the `Backend` trait and the normalized `Event`s. Three are implemented: Claude Code
-(`claude-cli`, `crates/prism-core/src/claude/`), pi (`pi.rs`) and Google Antigravity's CLI
-(`agy.rs`); pi and agy are chosen by a `[models.<name>]` entry's `backend` (see DESIGN.md).
+knows only the `Backend` trait and the normalized `Event`s. Five are implemented: Claude Code
+(`claude-cli`, `crates/prism-core/src/claude/`), pi (`pi.rs`), Google Antigravity's CLI
+(`agy.rs`), and Codex and OpenCode (`exec_cli.rs`); all but Claude are chosen by a
+`[models.<name>]` entry's `backend` (see DESIGN.md).
 
 ## Configuration
 ```toml
