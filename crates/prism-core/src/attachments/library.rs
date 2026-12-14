@@ -149,8 +149,8 @@ pub fn of_upload(ws: &Workspace, rel: &str) -> Option<PathBuf> {
 }
 
 /// The library document of a saved upload, adding it the first time it is needed: the draft's
-/// own library becomes the chat's when the chat has none, otherwise the file is converted into
-/// the chat's library (older chats, and a draft whose conversion was cut off).
+/// own library becomes the chat's when the chat has none, otherwise its conversion is imported
+/// into the chat's library; only older chats and a draft cut off are converted again.
 pub fn ensure(ws: &Workspace, rel: &str) -> Result<DocumentInfo> {
     let lib = of_upload(ws, rel).context("not a saved upload")?;
     let file = crate::viewer::confined(&ws.root, rel).context("missing upload")?;
@@ -165,11 +165,43 @@ pub fn ensure(ws: &Workspace, rel: &str) -> Result<DocumentInfo> {
             return Ok(d);
         }
     }
-    let doc = open_or_create(&lib)
-        .and_then(|l| l.add_bytes(&bytes, &name, &options(None, None)))
-        .map_err(|e| anyhow!(reason(&e)))?;
+    let target = open_or_create(&lib).map_err(|e| anyhow!(reason(&e)))?;
+    let doc = match draft_document(&own, &name, &sha) {
+        // The draft already converted it: copy that conversion, no second run.
+        Some((from, id)) => target.import_document(&from, id, &options(None, None)),
+        None => {
+            counted(&lib);
+            target.add_bytes(&bytes, &name, &options(None, None))
+        }
+    }
+    .map_err(|e| anyhow!(reason(&e)))?;
     let _ = fs::remove_file(own);
     Ok(doc)
+}
+
+/// The draft library and the id of this document in it, if the draft converted it.
+fn draft_document(own: &Path, name: &str, sha: &str) -> Option<(Library, docmill_library::DocId)> {
+    let d = find(own, name, sha)?;
+    Some((Library::open(own).ok()?, d.id))
+}
+
+static CONVERSIONS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn counted(lib: &Path) {
+    if let Ok(mut c) = CONVERSIONS.lock() {
+        *c.entry(lib.to_path_buf()).or_default() += 1;
+    }
+}
+
+/// How many times a file was converted into this library by `ensure` (tests only: an import
+/// from the draft is not a conversion).
+pub fn conversions_into(lib: &Path) -> usize {
+    CONVERSIONS
+        .lock()
+        .ok()
+        .and_then(|c| c.get(lib).copied())
+        .unwrap_or(0)
 }
 
 /// The Markdown copy beside an original for the `markdown` and `lopdf` arms; returns the pages.

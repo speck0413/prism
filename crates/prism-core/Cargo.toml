@@ -8,8 +8,8 @@ license.workspace = true
 anyhow = "1"
 # The `lopdf` attachment benchmark arm only (src/attachments/convert.rs); goes after the benchmark.
 lopdf = { version = "0.47", default-features = false }
-docmill = { git = "https://github.com/speck0413/docmill", tag = "v0.3.0" }
-docmill-library = { git = "https://github.com/speck0413/docmill", tag = "v0.3.0" }
+docmill = { git = "https://github.com/speck0413/docmill", tag = "v0.3.1" }
+docmill-library = { git = "https://github.com/speck0413/docmill", tag = "v0.3.1" }
 ignore = "0.4"
 regex-automata = "0.4"
 regex-syntax = "0.8"

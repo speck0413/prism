@@ -303,6 +303,40 @@ fn a_file_docmill_cannot_read_fails_in_plain_words_and_the_original_stays() {
 }
 
 #[test]
+fn a_second_upload_is_copied_from_its_draft_not_converted_again() {
+    let (_t, ws) = workspace();
+    let a = "Signal,Current\nADC_EN,120µA\n".as_bytes();
+    let b = "Rail,Volts\nVDDIO,1.8 V\n".as_bytes();
+    let mut paths = vec![];
+    for (name, data) in [("a.csv", a), ("b.csv", b)] {
+        let f = stage(&ws, name, data).unwrap();
+        assert!(matches!(wait_ready(&ws, &f), Status::Ready { .. }));
+        let (p, m) = {
+            let p = claim(&ws, "chat1", &f).unwrap();
+            let m = modes::with_attachments(Some(&ws), std::slice::from_ref(&p), "ask");
+            (p, m)
+        };
+        assert!(for_backend(&ws, &m, false).contains("document library"));
+        paths.push(p);
+    }
+    let lib = chat_library(&ws);
+    assert_eq!(
+        library::conversions_into(&lib),
+        0,
+        "converted a second time"
+    );
+    let list = library::list(&lib).unwrap();
+    assert!(
+        list.contains("1  a.csv") && list.contains("2  b.csv"),
+        "{list}"
+    );
+    assert!(library::search(&lib, "VDDIO volts", &all())
+        .unwrap()
+        .contains("doc 2 b.csv"));
+    assert_eq!(std::fs::read(library::raw(&lib, "2").unwrap()).unwrap(), b);
+}
+
+#[test]
 fn older_chats_add_their_uploads_to_the_library_when_needed() {
     let (_t, ws) = workspace();
     let path = ".prism/chats/chat1/uploads/1/limits.csv";

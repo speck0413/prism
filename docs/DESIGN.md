@@ -1213,8 +1213,10 @@ Markdown with page markers, the page/table/figure index and search terms).
   message sent during a conversion waits for it (the chip says so); it never sends a half-converted
   file. `claim` waits for the worker before it moves the draft into the chat.
 - **Into the chat's library.** When the agent first needs the file (`for_backend`), the draft's
-  library becomes the chat's if the chat has none; otherwise the file is converted into the chat's
-  library. Older chats' `uploads/` files are added the same way the first time they are needed.
+  library becomes the chat's if the chat has none; otherwise the draft's stored conversion is copied
+  into the chat's library (`Library::import_document`, byte for byte, no second conversion). Only
+  a file with no draft conversion (older chats' `uploads/` files, a draft cut off) is converted
+  into the chat's library the first time it is needed.
 - **Agents read it on every route** with `prism docs search "<words>"`, `prism docs read <doc>
   --page N | --lines A-B | --table T | --figure F`, `prism docs list` and `prism docs raw <doc>`
   (`-l <library>`; without it, the `library.docs` of the chat folder the command runs in). Output
