@@ -1157,7 +1157,10 @@ async function loadChoices() {
   chip();
 }
 const harnessNames = { claude: 'Claude', opencode: 'OpenCode', codex: 'Codex', pi: 'pi', agy: 'agy' };
-const routed = (name, key) => harnessNames[key] ? `${name} · ${harnessNames[key]}` : name;
+// A model with the harness that runs it. The harness is left off where it adds nothing: a Claude
+// model on Claude Code already names it. It stays for the rest (an OpenCode model, a Claude model
+// reached through OpenCode), where it says how the model is reached.
+const routed = (name, key) => harnessNames[key] && !(key === 'claude' && /^claude\b/i.test(name)) ? `${name} · ${harnessNames[key]}` : name;
 const routeOf = (c, value) => c.models.find((m) => m.value === value)?.harness || value?.split(':')[0];
 function activeHarness(c, value) {
   const key = routeOf(c, value);

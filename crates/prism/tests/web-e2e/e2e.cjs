@@ -360,6 +360,24 @@ let page;
     await msheet.getByRole('menuitemradio', { name: 'High', exact: true }).click();
     await msheet.getByRole('button', { name: 'Done' }).click();
     check(/^Sonnet 5\.5\s+Claude · High/.test((await chip.innerText()).trim()), 'the chip shows the new choice by its real name');
+    // A model whose name already names its harness does not repeat it (chip, answer tag, sizes);
+    // one reached through another harness keeps it.
+    const repeats = await page.evaluate(() => {
+      const c = models.choices;
+      const m = c.models.find((x) => x.harness === 'claude' && /Sonnet 5\.5/.test(x.name || x.label));
+      const keep = m.name;
+      m.name = 'Claude Sonnet 5.5';
+      chip();
+      window.__keepName = keep;
+      const out = { chip: document.querySelector('#model-chip').innerText.trim(), tag: routed('Claude Haiku 5.5', 'claude'), sizes: pickWords(m),
+        opencode: routed('opencode/deepseek-v4.1-flash-free', 'opencode'), viaOpenCode: routed('Claude Haiku 5.5', 'opencode') };
+      return out;
+    });
+    await shot(page, 'model-chip-no-repeat');
+    await page.evaluate(() => { const m = models.choices.models.find((x) => x.name === 'Claude Sonnet 5.5'); m.name = window.__keepName; chip(); });
+    check(/^Claude Sonnet 5\.5\s+High/.test(repeats.chip) && !/Claude\s+Claude|· Claude/.test(repeats.chip), `the chip does not repeat Claude (${repeats.chip})`);
+    check(repeats.tag === 'Claude Haiku 5.5' && repeats.sizes === 'Claude Sonnet 5.5', `the answer tag and sizes do not repeat Claude (${repeats.tag} / ${repeats.sizes})`);
+    check(repeats.opencode === 'opencode/deepseek-v4.1-flash-free · OpenCode' && repeats.viaOpenCode === 'Claude Haiku 5.5 · OpenCode', 'the harness stays where it says how the model is reached');
     await shot(page, 'model-chip-changed');
     // The model, harness and effort together can be longer than the available space.
     const phone = page.viewportSize();
