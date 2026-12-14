@@ -1258,11 +1258,18 @@ index, table, figure, read) in QuickJS, only its JSON result in the context. It 
 with fewer tokens per right answer than `library` and no more wrong answers. The 30 corpus
 questions of the attach-tokens set, one fresh chat each, Haiku at low effort, driven through the
 web app (30 per arm, interleaved): `library` 30 right, 0 wrong, 1.13 M tokens (37.5 K per right
-answer, $0.061); `library-code` 29 right, 1 wrong (q25: a 2-bit RP2040-style code instead of
-RP2350's 0xAA1), 1.06 M tokens (36.6 K per right answer, $0.069). The question set's regex grader
+answer, $0.061 for the 30 questions); `library-code` 29 right, 1 wrong (q25: a 2-bit RP2040-style code instead of
+RP2350's 0xAA1), 1.06 M tokens (36.6 K per right answer, $0.069 for the 30). The question set's regex grader
 counted 5 and 4 wrong, but 7 of those 9 answers were right with a neighbouring value named as
 context; each was read against the expected answer. About the same tokens, one more wrong answer
 and 17% more cost per right answer, so it was removed.
+
+**Arms compared (2026-12-13).** All 48 questions (30 corpus + 18 more), same setup, one run per
+question per arm, answers read against the expected answer: `library` 48/48 right, 38.9 K tokens
+and $0.0021 per right answer; `markdown` (docmill Markdown, the agent's own file tools) 47/48,
+51.7 K, $0.0034; `docling` (Docling's Markdown through `PRISM_ATTACH_PRECONVERTED`) 47/48, 62.0 K,
+$0.0036; `source` (the PDF only) 48/48, 75.5 K, $0.0058. The library was cheapest for tables,
+figures and text alike, so it stays the default.
 
 ## Out of scope (fork or later)
 Other backends (the `Backend` trait leaves room; `jsonl-adapter` is reserved), worktrees and parallel tickets,
