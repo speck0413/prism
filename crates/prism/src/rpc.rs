@@ -2141,7 +2141,7 @@ fn plan_start(c: &Call) -> Res {
     // An import's planning document: a file of the project (`doc`, project-relative).
     let mut docs = Vec::new();
     if let Some(doc) = c.opt_str("doc")?.map(str::trim).filter(|d| !d.is_empty()) {
-        let full = crate::filesrpc::confine(&ws.root, doc)?;
+        let full = prism_core::filesrpc::confine(&ws.root, doc)?;
         if !full.is_file() {
             return Err(RpcError::new(
                 ErrorKind::BadPath,
