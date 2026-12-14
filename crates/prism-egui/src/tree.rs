@@ -236,7 +236,13 @@ impl App {
                     && s.path != here
                     && s.state != prism_core::dashboard::State::Missing
             })
-            .map(|s| (s.path.clone(), s.name.clone(), RowState::from_dashboard(s.state)))
+            .map(|s| {
+                (
+                    s.path.clone(),
+                    s.name.clone(),
+                    RowState::from_dashboard(s.state),
+                )
+            })
             .collect();
         let mut open: Option<String> = None;
         for (path, name, state) in &others {
@@ -940,11 +946,8 @@ pub(crate) fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
             ui.painter()
                 .rect_filled(Rect::from_min_size(rect.min, Vec2::new(3.0, h)), 0, c);
         }
-        ui.painter().circle_filled(
-            Pos2::new(icon_x + 6.0, rect.center().y + 5.0),
-            3.5,
-            c,
-        );
+        ui.painter()
+            .circle_filled(Pos2::new(icon_x + 6.0, rect.center().y + 5.0), 3.5, c);
     }
     let time = ui.painter().layout_no_wrap(
         look.when.to_string(),

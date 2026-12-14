@@ -3783,13 +3783,87 @@ fn the_sidebar_has_a_project_level_with_state_and_other_projects_open_from_it() 
     shot(&mut h, "09-project-level");
     // Folding the project hides its chats; the choice is remembered.
     click(&mut h, "Project ws");
-    wait_until(&mut h, "folded", |h| !has(h, "Open chat let us plan the garden"));
+    wait_until(&mut h, "folded", |h| {
+        !has(h, "Open chat let us plan the garden")
+    });
     let saved = std::fs::read_to_string(env.path("config/settings.json")).unwrap();
     assert!(saved.contains("false"), "{saved}");
     click(&mut h, "Project ws");
-    wait_until(&mut h, "unfolded", |h| has(h, "Open chat let us plan the garden"));
+    wait_until(&mut h, "unfolded", |h| {
+        has(h, "Open chat let us plan the garden")
+    });
     // A click on the other project opens it.
     click(&mut h, "Open project orchard");
     wait_until(&mut h, "orchard is open", |h| has(h, "Project orchard"));
     assert_eq!(h.state().tree_rows()[0].0, "orchard");
+}
+
+// ---------------------------------------------------------------- the Files screen
+
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+#[test]
+fn the_files_screen_browses_opens_a_file_and_shows_what_changed() {
+    let env = Env::new();
+    env.sign_in();
+    let root = env.ws_root();
+    std::fs::create_dir_all(&root).unwrap();
+    prism_core::init::init(&root).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(root.join("notes.md"), "plant tulips\n").unwrap();
+    std::fs::write(root.join(".gitignore"), ".prism/\n").unwrap();
+    git_in(&root, &["init", "-q"]);
+    git_in(&root, &["add", "-A"]);
+    git_in(&root, &["commit", "-q", "-m", "first commit"]);
+    std::fs::write(
+        root.join("src/main.rs"),
+        "fn main() { println!(\"hello\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("fresh.txt"), "brand new\n").unwrap();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    click(&mut h, "Files");
+    wait_until(&mut h, "the tree", |h| has(h, "Folder src"));
+    assert!(has(&h, "File notes.md"));
+    // The project's own hidden folder is ignored, so it is not listed.
+    assert!(!has(&h, "Folder .prism"));
+    click(&mut h, "Folder src");
+    wait_until(&mut h, "the folder's files", |h| has(h, "File main.rs"));
+    click(&mut h, "File main.rs");
+    wait_until(&mut h, "the file's text", |h| {
+        h.query_by_label_contains("println!").is_some()
+    });
+    shot(&mut h, "10-files-viewer");
+    click(&mut h, "Back");
+    wait_until(&mut h, "the tree again", |h| has(h, "Folder src"));
+    // Search by name.
+    type_into(&mut h, "Search files by name", "notes");
+    wait_until(&mut h, "the hit", |h| {
+        has(h, "File notes.md") && !has(h, "Folder src")
+    });
+    // Changes: the edited and the new file, and the commit.
+    click(&mut h, "Show changes");
+    wait_until(&mut h, "changes", |h| has(h, "Changed: src/main.rs"));
+    assert!(has(&h, "New: fresh.txt"));
+    assert!(has(&h, "Commit: first commit"));
+    click(&mut h, "Changed: src/main.rs");
+    wait_until(&mut h, "the diff", |h| {
+        h.query_by_label("Back").is_some()
+            && h.query_all_by_label_contains("println!").next().is_some()
+    });
+    shot(&mut h, "11-files-diff");
 }

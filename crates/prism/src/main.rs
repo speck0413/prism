@@ -3,7 +3,6 @@
 mod buildcmd;
 mod chatinput;
 mod commands;
-mod filesrpc;
 mod flowcmds;
 mod hosting;
 mod offload;

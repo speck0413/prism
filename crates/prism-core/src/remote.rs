@@ -421,6 +421,10 @@ impl api::Workspace for RemoteWorkspace {
             .rpc_as("git.diff", json!({"chat":chat, "checkpoint":id}), "")
     }
 
+    fn project_files(&self, method: &str, params: &Value) -> Result<Value> {
+        self.shared.rpc(method, params.clone())
+    }
+
     fn runs(&self, since: Option<&str>) -> Result<History> {
         self.shared.rpc_as("runs", json!({ "since": since }), "")
     }

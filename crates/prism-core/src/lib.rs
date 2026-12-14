@@ -37,6 +37,7 @@ pub mod events;
 mod exec_cli;
 pub mod ext;
 pub mod fallback;
+pub mod filesrpc;
 pub mod fingerprint;
 pub mod frontmatter;
 pub mod gate;

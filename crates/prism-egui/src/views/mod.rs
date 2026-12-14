@@ -4,6 +4,7 @@ pub mod chat;
 pub mod connect;
 pub mod context;
 pub mod dashboard;
+pub mod files;
 pub mod first_run;
 pub mod models;
 pub mod plan;

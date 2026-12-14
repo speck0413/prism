@@ -161,6 +161,12 @@ pub trait Workspace: Send + Sync {
     fn sessions(&self) -> Result<Vec<SessionRow>>;
     fn turn_diff(&self, chat: &str, id: &str) -> Result<crate::checkpoint::TurnDiff>;
 
+    /// One of the read-only `files.*` / `git.*` methods (the Files screen), as the rpc server
+    /// answers it: the tree, a file, a name search, what changed in git.
+    fn project_files(&self, _method: &str, _params: &Value) -> Result<Value> {
+        bail!("this workspace has no files to browse")
+    }
+
     /// The settings views' data and the changes they make; the same on both kinds of workspace.
     fn settings(&self) -> Result<Settings>;
     fn choices(&self, harness: &str, refresh: bool) -> Result<crate::settings::ChatChoices>;
@@ -256,6 +262,10 @@ impl Workspace for LocalWorkspace {
 
     fn turn_diff(&self, chat: &str, id: &str) -> Result<crate::checkpoint::TurnDiff> {
         crate::checkpoint::review(&self.ws.root, chat, id)
+    }
+
+    fn project_files(&self, method: &str, params: &Value) -> Result<Value> {
+        crate::filesrpc::call(&self.ws.root, method, params).map_err(|e| anyhow!("{e}"))
     }
 
     fn runs(&self, since: Option<&str>) -> Result<History> {

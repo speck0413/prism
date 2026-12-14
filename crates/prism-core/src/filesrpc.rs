@@ -4,7 +4,7 @@
 //! else is refused. Git is run with fixed argument lists, never a shell string, and only for
 //! reading.
 
-use prism_core::rpc::{ErrorKind, RpcError};
+use crate::rpc::{ErrorKind, RpcError};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -23,6 +23,34 @@ const MAX_HITS: usize = 200;
 const MAX_DIFF: usize = 1024 * 1024;
 /// Commits in the log.
 const LOG_COUNT: &str = "-30";
+
+/// One of the `files.*` / `git.*` methods by name, with its params as the wire carries them: what a
+/// local workspace answers for the desktop app (the rpc server has its own parameter checks).
+pub fn call(root: &Path, method: &str, params: &Value) -> Res {
+    let text = |k: &str| params.get(k).and_then(Value::as_str);
+    let flag = |k: &str| params.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let need = |k: &str| {
+        text(k).ok_or_else(|| {
+            err(
+                ErrorKind::BadParams,
+                format!("`{k}` (a string) is required"),
+            )
+        })
+    };
+    match method {
+        "files.list" => list(root, text("dir").unwrap_or(""), flag("ignored")),
+        "files.read" => read(root, need("file")?),
+        "files.search" => search(root, need("query")?, flag("ignored")),
+        "git.status" => git_status(root),
+        "git.diff" => git_diff(root, text("file"), flag("full")),
+        "git.log" => git_log(root),
+        "git.show" => git_show(root, need("commit")?),
+        _ => Err(err(
+            ErrorKind::BadParams,
+            format!("{method} is not a file method"),
+        )),
+    }
+}
 
 fn err(kind: ErrorKind, message: impl Into<String>) -> RpcError {
     RpcError::new(kind, message)
@@ -452,7 +480,7 @@ fn cut_diff(bytes: Vec<u8>) -> (String, bool) {
 
 /// A saved turn has the same wire format and size limit as the working diff.
 pub fn turn_diff(root: &Path, chat: &str, id: &str) -> Res {
-    let view = prism_core::checkpoint::review(root, chat, id)
+    let view = crate::checkpoint::review(root, chat, id)
         .map_err(|e| err(ErrorKind::NotFound, e.to_string()))?;
     let (diff, cut) = cut_diff(view.diff.into_bytes());
     Ok(json!({"diff":diff,"cut":cut,"files":view.files}))

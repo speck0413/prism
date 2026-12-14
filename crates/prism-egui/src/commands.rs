@@ -20,6 +20,7 @@ pub(crate) enum Cmd {
     ShowRuns,
     ShowPlan,
     ShowBoard,
+    ShowFiles,
     Panel(Drawer),
     SetTheme(egui::ThemePreference),
     Smaller,
@@ -98,6 +99,7 @@ impl App {
             );
             pages
                 .push(spec(Cmd::ShowBoard, "Board", Icon::Board).pressed(self.main == Main::Board));
+            pages.push(spec(Cmd::ShowFiles, "Files", Icon::File).pressed(self.main == Main::Files));
             pages.push(
                 spec(Cmd::ShowRuns, "Runs", Icon::Runs)
                     .pressed(self.main == Main::Runs)
@@ -220,6 +222,7 @@ impl App {
             Cmd::ShowRuns => self.show_main(Main::Runs),
             Cmd::ShowPlan => self.show_main(Main::Plan),
             Cmd::ShowBoard => self.show_main(Main::Board),
+            Cmd::ShowFiles => self.show_main(Main::Files),
             Cmd::Panel(d) => {
                 self.drawer = if self.drawer == Some(d) {
                     None

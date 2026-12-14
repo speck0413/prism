@@ -104,6 +104,8 @@ pub(crate) enum Msg {
     RunAnswered(Result<(prism_core::run::Outcome, Vec<String>), String>),
     /// A turn of "Plan it with me": a piece of the answer, or the whole of it.
     Plan(u64, PlanMsg),
+    /// An answer of the Files screen.
+    Files(crate::views::files::Reply),
     Holder(u64, crate::views::chat::holder::Update),
 }
 
@@ -150,6 +152,7 @@ pub(crate) enum Main {
     Runs,
     Plan,
     Board,
+    Files,
     Settings,
 }
 
@@ -264,6 +267,7 @@ pub struct App {
     pub(crate) runs: RunsState,
     pub(crate) plan: PlanState,
     pub(crate) board: crate::views::board::BoardState,
+    pub(crate) files: crate::views::files::FilesState,
     pub(crate) context: ContextState,
     pub(crate) setup: SetupState,
     pub(crate) hints: Vec<prism_core::advisor::Hint>,
@@ -339,6 +343,7 @@ impl App {
             runs: RunsState::default(),
             plan: PlanState::default(),
             board: Default::default(),
+            files: Default::default(),
             context: ContextState::default(),
             setup: SetupState::default(),
             hints: Vec::new(),
@@ -714,6 +719,7 @@ impl App {
         self.bus.ws_gen += 1;
         self.plan = PlanState::default();
         self.board = Default::default();
+        self.files = Default::default();
         self.tree = Default::default();
         self.chat = ChatState::default();
         self.runs = RunsState::default();
@@ -910,6 +916,7 @@ impl App {
                 Msg::RunAnswered(r) => self.on_run_answered(r),
                 Msg::RunLine(l) => self.on_run_line(l),
                 Msg::Plan(g, m) => self.on_plan_msg(g, m),
+                Msg::Files(r) => self.on_files_reply(r),
             }
         }
         self.toasts.retain(|t| t.expires > Instant::now());
@@ -1062,6 +1069,7 @@ impl App {
             Main::Runs => self.runs.dirty = true,
             Main::Plan => self.plan_shown(),
             Main::Board => self.board_shown(),
+            Main::Files => self.files_shown(),
             Main::Settings => self.setup.dirty = true,
         }
     }

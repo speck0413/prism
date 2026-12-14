@@ -4,7 +4,6 @@
 //! hold up the next request. Nothing here runs a shell; everything arrives as JSON. Nothing but
 //! protocol messages may be printed to stdout.
 
-use crate::filesrpc;
 use crate::planrpc;
 use crate::projrpc;
 use crate::sessions;
@@ -14,6 +13,7 @@ use prism_core::config::Config;
 use prism_core::context;
 use prism_core::dashboard::{self, Context as DashContext};
 use prism_core::detached::{self, Paths};
+use prism_core::filesrpc;
 use prism_core::registry::Entry;
 use prism_core::rpc::{self, ClaudeInfo, ErrorKind, Hello, RpcError, PROTOCOL};
 use prism_core::workspace::{check_name, Workspace};

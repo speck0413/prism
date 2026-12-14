@@ -1146,6 +1146,14 @@ impl App {
                         self.board_view(ui);
                     });
             }
+            Main::Files => {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(pad, 12))
+                    .show(ui, |ui| {
+                        self.banner_ui(ui);
+                        self.files_view(ui);
+                    });
+            }
             Main::Settings => {
                 self.settings_view(ui);
             }
