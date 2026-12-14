@@ -141,6 +141,43 @@ pub struct Env {
     pub pick: Arc<Mutex<Option<PathBuf>>>,
 }
 
+/// Stop every process whose working directory is under `dir`: the detached chat holders a
+/// test started outlive it by design, so the test stops them itself (panics included, as
+/// this runs from `Drop`).
+pub fn stop_holders_under(dir: &Path) {
+    for _ in 0..3 {
+        let mut found = false;
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !name.bytes().all(|b| b.is_ascii_digit())
+                    || name == std::process::id().to_string()
+                {
+                    continue;
+                }
+                if let Ok(cwd) = std::fs::read_link(e.path().join("cwd")) {
+                    if cwd.starts_with(dir) {
+                        found = true;
+                        let _ = std::process::Command::new("kill")
+                            .args(["-KILL", &name])
+                            .status();
+                    }
+                }
+            }
+        }
+        if !found {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        stop_holders_under(self.dir.path());
+    }
+}
+
 pub fn serial() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }

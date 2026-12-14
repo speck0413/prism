@@ -144,6 +144,35 @@ struct T {
     _guard: MutexGuard<'static, ()>,
 }
 
+impl Drop for T {
+    /// A detached holder a test opened outlives it by design: stop what runs in this test's
+    /// folder before the folder goes, or the holder keeps writing into a recreated `ws`.
+    fn drop(&mut self) {
+        let me = std::process::id().to_string();
+        for _ in 0..3 {
+            let mut found = false;
+            for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name == me || !name.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if std::fs::read_link(e.path().join("cwd"))
+                    .is_ok_and(|c| c.starts_with(self.dir.path()))
+                {
+                    found = true;
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &name])
+                        .status();
+                }
+            }
+            if !found {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
 
