@@ -259,6 +259,13 @@ function outside() {
     await converting.waitFor({ timeout: 20000 });
     const counted = Number((await converting.innerText()).match(/page ([\d,]+) of/)[1].replace(/,/g, ''));
     check(counted < 1500, `the chip counts before the last page (page ${counted})`);
+    // Its yellow edge is a straight stripe inside the chip, not a border bent round its corner.
+    const edge = await page.locator('#attached .app-chip.up').evaluate((el) => {
+      const s = getComputedStyle(el), b = getComputedStyle(el, '::before');
+      return { border: s.borderLeftWidth, stripe: b.width, top: b.top, color: b.backgroundColor };
+    });
+    check(edge.border === '1px' && edge.stripe === '3px' && edge.top !== '0px' && edge.color !== 'rgba(0, 0, 0, 0)', `the converting chip has a straight yellow edge (${JSON.stringify(edge)})`);
+    await page.locator('#attached .app-chip.up').screenshot({ path: path.join(SHOTS, 'converting-chip-edge.png') });
     await msg.fill('summarise the manual');
     await msg.press('Enter');
     await page.locator('#attached .app-chipstate', { hasText: 'sends when done' }).waitFor({ timeout: 10000 });

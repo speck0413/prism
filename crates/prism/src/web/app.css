@@ -414,9 +414,13 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-attrow { padding: var(--ui-space-1) var(--ui-space-1) 0; gap: var(--ui-space-2); }
 .app-chip { position: relative; border-radius: 14px; }
 .app-filesize { white-space: nowrap; color: var(--ui-text-secondary); }
-.app-chip.up { border-left: 3px solid var(--ui-status-running-fg); }
+/* Converting (yellow) and failed (red) chips get a straight 3 px stripe inside the left edge, like
+   the project cards: a thick border would follow the chip's round corner and read as a "(". */
+.app-chip.up::before, .app-chip.failed::before { content: ''; position: absolute; left: 2px; top: 8px; bottom: 8px; width: 3px; border-radius: 2px; background: var(--ui-status-running-solid); }
+.app-chip.failed::before { background: var(--ui-status-error-solid); }
+.app-chip.up, .app-chip.failed { padding-left: 8px; }
 .app-chip.up .app-chipstate { white-space: normal; }
-.app-chip.failed { border-left-width: 3px; max-width: 100%; }
+.app-chip.failed { max-width: 100%; }
 @media (pointer: coarse) {
   .app-chip .app-ref-x, .app-chip-open, .app-chip .ui-btn { min-height: 44px !important; min-width: 44px; }
 }
