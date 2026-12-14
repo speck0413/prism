@@ -1848,7 +1848,7 @@ impl Worker {
         let text = if text.trim_start().starts_with('/') {
             text
         } else {
-            modes::with_device(Some(&self.ws), opts.device.as_ref(), &text)
+            modes::with_device(Some(&self.ws), self.mode.mode, opts.device.as_ref(), &text)
         };
         let text = text.as_str();
         let mut lines: Vec<String> = Vec::new();

@@ -3124,6 +3124,18 @@ fn a_message_with_device_context_reaches_the_agent_with_a_short_block_and_shows_
     ] {
         assert!(got.contains(line), "{line}: {got}");
     }
+    // An Ask message with nothing picked carries no block.
+    let bare = json!({"width": 390, "height": 664, "standalone": false, "touch": true,
+        "screen": "chat", "picked": ""});
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "what is a cap", "device": bare}),
+    );
+    wait_event(&t, &id, "the second reply", |e| {
+        e["type"] == "text" && e["text"] == "echo what is a cap"
+    });
+    let got = std::fs::read_to_string(t.p("t/live-last")).unwrap();
+    assert!(!got.contains("Device context"), "{got}");
     // A slash command carries none, and a message without a device none either.
     r.call(
         "session.send",

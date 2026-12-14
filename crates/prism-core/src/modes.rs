@@ -311,11 +311,20 @@ fn one_line(s: &str, max: usize) -> String {
 }
 
 /// `text` with the device block after it (from the `device-context` template); without a device,
-/// the text as it is.
-pub fn with_device(ws: Option<&Workspace>, device: Option<&Device>, text: &str) -> String {
+/// the text as it is. The block is for work on the screen: Code and Plan turns, or an element
+/// the person pointed at. A plain Ask question gets none (it only invites remarks about it).
+pub fn with_device(
+    ws: Option<&Workspace>,
+    mode: Mode,
+    device: Option<&Device>,
+    text: &str,
+) -> String {
     let Some(d) = device else {
         return text.to_string();
     };
+    if mode == Mode::Ask && d.picked.trim().is_empty() {
+        return text.to_string();
+    }
     let block = crate::templates::text(
         ws,
         "device-context",
@@ -588,7 +597,7 @@ mod tests {
             screen: "chat".into(),
             picked: "button#send \n  \"Send\"".into(),
         };
-        let sent = with_device(None, Some(&d), "the bar got huge");
+        let sent = with_device(None, Mode::Code, Some(&d), "the bar got huge");
         assert!(
             sent.starts_with("the bar got huge\n\nDevice context"),
             "{sent}"
@@ -606,14 +615,25 @@ mod tests {
         // Nothing picked: no such line. No device: the text as it is.
         let plain = with_device(
             None,
+            Mode::Code,
             Some(&Device {
                 picked: String::new(),
-                ..d
+                ..d.clone()
             }),
             "x",
         );
         assert!(!plain.contains("picked"), "{plain}");
-        assert_eq!(with_device(None, None, "x"), "x");
+        assert_eq!(with_device(None, Mode::Code, None, "x"), "x");
+        // Ask with nothing picked: no block. Ask with a picked element, and Plan: the block.
+        let ask = with_device(None, Mode::Ask, Some(&d), "q");
+        assert!(ask.contains("Device context") && ask.contains("picked element"));
+        let nothing = Device {
+            picked: "  ".into(),
+            ..d.clone()
+        };
+        assert_eq!(with_device(None, Mode::Ask, Some(&nothing), "q"), "q");
+        assert!(with_device(None, Mode::Plan, Some(&nothing), "q").contains("Device context"));
+        assert!(with_device(None, Mode::Code, Some(&nothing), "q").contains("Device context"));
         assert_eq!(split_device("no block here"), "no block here");
     }
 
@@ -638,7 +658,7 @@ mod tests {
             split_attachments(None, &alone),
             (files[..1].to_vec(), String::new())
         );
-        let device = with_device(None, Some(&Device::default()), &alone);
+        let device = with_device(None, Mode::Code, Some(&Device::default()), &alone);
         let (back, shown) = split_attachments(None, &device);
         assert_eq!(back, files[..1]);
         assert_eq!(split_device(&shown), "");
