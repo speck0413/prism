@@ -559,6 +559,14 @@ impl App {
     /// as a tree with its topics (`tree.rs`); chats older than a week sit under a closed
     /// "Earlier". A click reopens a chat, a topic opens the chat on that topic.
     fn sidebar_chats_list(&mut self, ui: &mut Ui, t: &Tokens) {
+        let open = self.tree_project_row(ui, t);
+        if open {
+            ui.indent("project_chats", |ui| self.sidebar_chats_of_project(ui, t));
+        }
+        self.tree_other_projects(ui, t);
+    }
+
+    fn sidebar_chats_of_project(&mut self, ui: &mut Ui, t: &Tokens) {
         let current = self.current_chat_id();
         let saved = self.saved_chats();
         // The chat on screen first when it is not saved yet (a new chat).
@@ -582,7 +590,7 @@ impl App {
                     icon: Icon::ChatBubble,
                     name: format!("Open chat {title}"),
                     menu: false,
-                    held: false,
+                    state: Some(self.chat_row_state(true)),
                 },
             );
             if row.r.clicked() || row.more.clicked() {
@@ -599,7 +607,7 @@ impl App {
         self.ws.is_some() && self.stage() == Stage::Main
     }
 
-    fn pending_choice(&self) -> Option<(Main, &str)> {
+    pub(crate) fn pending_choice(&self) -> Option<(Main, &str)> {
         if self.runs.pending.is_some() {
             Some((Main::Runs, "A run stopped and waits for your choice"))
         } else {

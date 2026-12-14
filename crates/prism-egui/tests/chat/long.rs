@@ -657,3 +657,26 @@ fn an_at_word_with_no_match_says_so() {
     }
     assert!(has(&h, "No topic matches"));
 }
+
+#[test]
+fn project_and_chat_rows_show_running_and_needs_you() {
+    let (_dir, mut h) = chat(2);
+    let state = |h: &Harness<'static, App>| {
+        let rows = h.state().tree_rows();
+        (rows[0].1.clone(), h.state().chat_row_state(true).word())
+    };
+    h.step();
+    assert_eq!(state(&h), ("Idle".to_string(), "Idle"));
+    h.state_mut().chat.working();
+    h.step();
+    assert_eq!(state(&h), ("Running".to_string(), "Running"));
+    // A run's guard stopped it: needs you, red, first.
+    h.state_mut().chat.acts.asks.push(actions::Ask {
+        id: "guard-1".into(),
+        text: "Stopped by a guard".into(),
+        choices: vec![],
+        option: None,
+    });
+    h.step();
+    assert_eq!(state(&h), ("Needs you".to_string(), "Needs you"));
+}

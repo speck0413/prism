@@ -84,6 +84,10 @@ impl DashState {
         self.inflight = false;
         self.last = Some(Instant::now());
     }
+    /// The projects as last listed (empty until the first answer).
+    pub(crate) fn summaries(&self) -> &[Summary] {
+        self.list.as_deref().unwrap_or(&[])
+    }
     fn visible(&self) -> Vec<&Summary> {
         let q = self.query.to_lowercase();
         self.list
@@ -129,6 +133,24 @@ impl App {
             .last
             .is_none_or(|l| l.elapsed() > Duration::from_secs(5));
         if (self.dash.dirty || stale) && !self.dash.inflight {
+            self.spawn_dashboard();
+        }
+        // The cards show relative times and progress from other processes. The
+        // welcome screen has neither; input or a workspace event wakes it.
+        if self.dash.list.as_ref().is_some_and(|list| !list.is_empty()) {
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
+    }
+
+    /// The sidebar's other projects need the list once, without the Dashboard's refresh timer.
+    pub(crate) fn load_dashboard_once(&mut self) {
+        if self.dash.list.is_none() && !self.dash.inflight {
+            self.spawn_dashboard();
+        }
+    }
+
+    fn spawn_dashboard(&mut self) {
+        {
             self.dash.dirty = false;
             self.dash.inflight = true;
             let (registry, signed_in, bus) = (
@@ -162,11 +184,6 @@ impl App {
                 }
                 bus.send(Msg::Dashboard(list));
             });
-        }
-        // The cards show relative times and progress from other processes. The
-        // welcome screen has neither; input or a workspace event wakes it.
-        if self.dash.list.as_ref().is_some_and(|list| !list.is_empty()) {
-            ctx.request_repaint_after(Duration::from_secs(5));
         }
     }
 

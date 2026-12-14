@@ -37,6 +37,8 @@ pub(crate) struct TreeState {
     focus: bool,
     /// The topic just made from the menu, whose name is being typed.
     named_new: Option<String>,
+    /// The project and chat rows the last frame painted: (title, state word).
+    pub(crate) painted: Vec<(String, &'static str)>,
 }
 
 /// An edit of topics or messages on disk.
@@ -117,6 +119,15 @@ fn topic_name(t: &Thread) -> String {
 }
 
 impl App {
+    /// The project and chat rows of the sidebar as last painted: (title, state word), in order.
+    pub fn tree_rows(&self) -> Vec<(String, String)> {
+        self.tree
+            .painted
+            .iter()
+            .map(|(t, s)| (t.clone(), s.to_string()))
+            .collect()
+    }
+
     fn ws_key(&self) -> String {
         self.ws()
             .map(|w| w.root.display().to_string())
@@ -141,6 +152,117 @@ impl App {
             .or_default()
             .insert(chat.to_string(), open);
         self.settings.save(&self.cfg.config_dir);
+    }
+
+    /// The state of the open project: what needs the person first, then what runs, then the
+    /// last known state from the dashboard's list.
+    fn project_row_state(&self) -> RowState {
+        if self.claude_signed_out() || self.pending_choice().is_some() {
+            return RowState::NeedsYou;
+        }
+        if self.chat.held_limit.is_some() {
+            return RowState::Held;
+        }
+        if self.chat.is_busy() || self.runs.started.is_some() || self.runs.answering {
+            return RowState::Running;
+        }
+        let key = self.ws_key();
+        self.dash
+            .summaries()
+            .iter()
+            .find(|s| s.host.is_none() && s.path == key)
+            .map_or(RowState::Idle, |s| RowState::from_dashboard(s.state))
+    }
+
+    /// A chat's state: only the one on screen is known live here.
+    pub(crate) fn chat_row_state(&self, on_screen: bool) -> RowState {
+        if !on_screen {
+            RowState::Idle
+        } else if self.chat.guard_reason().is_some() {
+            RowState::NeedsYou
+        } else if self.chat.held_limit.is_some() {
+            RowState::Held
+        } else if self.chat.is_busy() {
+            RowState::Running
+        } else {
+            RowState::Idle
+        }
+    }
+
+    /// The open project's row, the top of the tree (Project > Chat > Topic, like the web menu).
+    /// Returns whether its chats are shown. Folds and remembers it per project.
+    pub(crate) fn tree_project_row(&mut self, ui: &mut Ui, t: &Tokens) -> bool {
+        let Some(root) = self.ws().map(|w| w.root.clone()) else {
+            return true;
+        };
+        let open = self.tree_open("", true);
+        let name = crate::fmt::folder_name(&root);
+        self.tree.painted.clear();
+        let state = self.project_row_state();
+        self.tree.painted.push((name.clone(), state.word()));
+        let row = tree_row(
+            ui,
+            t,
+            &RowLook {
+                title: &name,
+                when: "",
+                on: false,
+                indent: 0.0,
+                arrow: Some(open),
+                icon: Icon::FolderOpen,
+                name: format!("Project {name}"),
+                menu: false,
+                state: Some(state),
+            },
+        );
+        if row.arrow_clicked || row.r.clicked() {
+            self.set_tree_open("", !open);
+            return !open;
+        }
+        open
+    }
+
+    /// The other projects of this computer, under the open one: a row each with its state;
+    /// a click opens it. Nothing is listed until the dashboard has its list.
+    pub(crate) fn tree_other_projects(&mut self, ui: &mut Ui, t: &Tokens) {
+        self.load_dashboard_once();
+        let here = self.ws_key();
+        let others: Vec<(String, String, RowState)> = self
+            .dash
+            .summaries()
+            .iter()
+            .filter(|s| {
+                s.host.is_none()
+                    && s.path != here
+                    && s.state != prism_core::dashboard::State::Missing
+            })
+            .map(|s| (s.path.clone(), s.name.clone(), RowState::from_dashboard(s.state)))
+            .collect();
+        let mut open: Option<String> = None;
+        for (path, name, state) in &others {
+            self.tree.painted.push((name.clone(), state.word()));
+            let row = tree_row(
+                ui,
+                t,
+                &RowLook {
+                    title: name,
+                    when: "",
+                    on: false,
+                    indent: 0.0,
+                    arrow: Some(false),
+                    icon: Icon::FolderOpen,
+                    name: format!("Open project {name}"),
+                    menu: false,
+                    state: Some(*state),
+                },
+            );
+            if row.arrow_clicked || row.r.clicked() {
+                open = Some(path.clone());
+            }
+        }
+        if let Some(path) = open {
+            self.open_workspace(std::path::Path::new(&path));
+        }
     }
 
     /// The saved chats as a tree (newest first; chats older than a week under a closed
@@ -197,6 +319,9 @@ impl App {
             // Topics are listed only when there is more than one: a single topic repeats the
             // chat's own title. When they are listed, the topic row carries the highlight.
             let on = on_screen && self.main == crate::app::Main::Chat && !(open && several);
+            self.tree
+                .painted
+                .push((name.clone(), self.chat_row_state(on_screen).word()));
             let row = tree_row(
                 ui,
                 t,
@@ -216,7 +341,7 @@ impl App {
                     icon: Icon::ChatBubble,
                     name: format!("Open chat {name}"),
                     menu: true,
-                    held: on_screen && self.chat.held_limit.is_some(),
+                    state: Some(self.chat_row_state(on_screen)),
                 },
             );
             if row.arrow_clicked {
@@ -286,7 +411,7 @@ impl App {
                     icon: Icon::Chat,
                     name: format!("Open topic {label}"),
                     menu: true,
-                    held: false,
+                    state: None,
                 },
             );
             let row_r = row.r.on_hover_text(format!(
@@ -689,8 +814,51 @@ pub(crate) struct RowLook<'a> {
     pub(crate) name: String,
     /// The row has a menu: show its "…".
     pub(crate) menu: bool,
-    /// The chat is held by a usage limit: the icon is the kit's purple hourglass.
-    pub(crate) held: bool,
+    /// The row's state (project and chat rows): a left edge and a dot on the icon, in the
+    /// state's colour. The state's word is in the row's tooltip and accessible name.
+    pub(crate) state: Option<RowState>,
+}
+
+/// What a project or chat row is doing, in the house colours: running yellow, needs you and
+/// failed red, the rest grey (the web menu's rule).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowState {
+    Running,
+    NeedsYou,
+    Failed,
+    /// Held by a usage limit (purple, an hourglass).
+    Held,
+    Idle,
+}
+
+impl RowState {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            RowState::Running => "Running",
+            RowState::NeedsYou => "Needs you",
+            RowState::Failed => "Failed",
+            RowState::Held => "Held by a usage limit",
+            RowState::Idle => "Idle",
+        }
+    }
+    pub(crate) fn from_dashboard(s: prism_core::dashboard::State) -> Self {
+        use prism_core::dashboard::State;
+        match s {
+            State::NeedsYou => RowState::NeedsYou,
+            State::Failed => RowState::Failed,
+            State::Running => RowState::Running,
+            State::Held => RowState::Held,
+            _ => RowState::Idle,
+        }
+    }
+    pub(crate) fn color(self, t: &Tokens) -> egui::Color32 {
+        match self {
+            RowState::Running => t.running.solid,
+            RowState::NeedsYou | RowState::Failed => t.error.solid,
+            RowState::Held => t.usage.solid,
+            RowState::Idle => t.waiting.solid,
+        }
+    }
 }
 
 pub(crate) struct Row {
@@ -753,18 +921,31 @@ pub(crate) fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
     let icon_x = x0 + 18.0 + 8.0;
     icons::paint(
         ui,
-        if look.held {
+        if look.state == Some(RowState::Held) {
             Icon::Hourglass
         } else {
             look.icon
         },
         Rect::from_center_size(Pos2::new(icon_x, rect.center().y), Vec2::splat(14.0)),
-        if look.held {
+        if look.state == Some(RowState::Held) {
             t.usage.fg
         } else {
             t.text_secondary
         },
     );
+    if let Some(state) = look.state {
+        let c = state.color(t);
+        if state != RowState::Idle {
+            // Colour is never the only signal: the edge is the word's twin, the tooltip names it.
+            ui.painter()
+                .rect_filled(Rect::from_min_size(rect.min, Vec2::new(3.0, h)), 0, c);
+        }
+        ui.painter().circle_filled(
+            Pos2::new(icon_x + 6.0, rect.center().y + 5.0),
+            3.5,
+            c,
+        );
+    }
     let time = ui.painter().layout_no_wrap(
         look.when.to_string(),
         FontId::new(12.0, egui::FontFamily::Proportional),
@@ -807,6 +988,10 @@ pub(crate) fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
         t.text_primary,
     );
     let name = look.name.clone();
+    let r = match look.state {
+        Some(state) => r.on_hover_text(state.word()),
+        None => r,
+    };
     r.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name.clone()));
     Row {
         r,

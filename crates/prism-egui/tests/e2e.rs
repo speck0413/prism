@@ -3745,3 +3745,51 @@ fn text_typed_while_a_chat_starts_comes_back_after_the_window_closes() {
         h.state().chat_input_text() == "do not lose me"
     });
 }
+
+// ---------------------------------------------------------------- the sidebar's project level
+
+#[test]
+fn the_sidebar_has_a_project_level_with_state_and_other_projects_open_from_it() {
+    let env = Env::new();
+    let chat = two_topic_chat(&env);
+    env.sign_in();
+    // A second project of this computer, known to the registry.
+    let other = env.path("orchard");
+    std::fs::create_dir_all(&other).unwrap();
+    prism_core::init::init(&other).unwrap();
+    prism_core::registry::Registry::at(&env.path("state"))
+        .touch_at(
+            &prism_core::registry::Entry::local(other.display().to_string()),
+            1000,
+        )
+        .unwrap();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "listed", |h| {
+        has(h, "Open chat let us plan the garden")
+    });
+    wait_until(&mut h, "the other project", |h| {
+        has(h, "Open project orchard")
+    });
+    let rows = h.state().tree_rows();
+    // Project, then its chat, then the other project, each with a state word.
+    assert_eq!(rows[0], ("ws".to_string(), "Idle".to_string()), "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|(t, s)| t == "let us plan the garden" && s == "Idle"),
+        "{rows:?}"
+    );
+    assert!(rows.iter().any(|(t, _)| t == "orchard"), "{rows:?}");
+    assert!(!rows.iter().any(|(t, _)| t.contains(&chat)), "{rows:?}");
+    shot(&mut h, "09-project-level");
+    // Folding the project hides its chats; the choice is remembered.
+    click(&mut h, "Project ws");
+    wait_until(&mut h, "folded", |h| !has(h, "Open chat let us plan the garden"));
+    let saved = std::fs::read_to_string(env.path("config/settings.json")).unwrap();
+    assert!(saved.contains("false"), "{saved}");
+    click(&mut h, "Project ws");
+    wait_until(&mut h, "unfolded", |h| has(h, "Open chat let us plan the garden"));
+    // A click on the other project opens it.
+    click(&mut h, "Open project orchard");
+    wait_until(&mut h, "orchard is open", |h| has(h, "Project orchard"));
+    assert_eq!(h.state().tree_rows()[0].0, "orchard");
+}
