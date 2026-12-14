@@ -1025,10 +1025,14 @@ fn two_terminals_and_a_window_share_one_remote_session() {
         }
     }
     assert!(saw, "the other viewer sees this terminal's message");
-    assert_eq!(
-        h.texts(&h.session_id().unwrap()),
-        ["echo one", "echo from the other window"]
-    );
+    // The other viewer's message shows as soon as it is sent; its answer comes a moment later.
+    let end = std::time::Instant::now() + Duration::from_secs(15);
+    let mut texts = h.texts(&h.session_id().unwrap());
+    while texts.len() < 2 && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+        texts = h.texts(&h.session_id().unwrap());
+    }
+    assert_eq!(texts, ["echo one", "echo from the other window"]);
     h.stop_all();
 }
 
