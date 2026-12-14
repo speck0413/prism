@@ -1,6 +1,7 @@
 //! The `lopdf` benchmark arm: the page text Prism used before docmill, for PDFs only. It stays
 //! only until the attachment benchmark (docs/DESIGN.md, "Attachment arms") has compared it
-//! with docmill; delete this file, the `lopdf` mode and the dependency after that run.
+//! with docmill; delete this file and the `lopdf` mode after that run (the dependency stays: it
+//! also reads a PDF's page count up front, in library.rs).
 use super::{message, words};
 use anyhow::{ensure, Result};
 use std::{fs, path::Path};
