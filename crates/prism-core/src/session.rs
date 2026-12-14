@@ -21,6 +21,9 @@ pub enum Cmd {
     SandboxAnswer(String, bool),
     /// A choice on a remote holder's question.
     Choose(String, String),
+    /// The chat's effort level from its next message on (empty: the model's default), for a
+    /// session whose holder runs on another machine.
+    Effort(String),
     /// A message with routing options for a session that routes on another machine; sessions
     /// that run here treat it as a plain `Send`.
     SendRouted(String, crate::modes::SendOpts),
@@ -58,6 +61,11 @@ impl SessionControl {
 
     pub fn choose(&self, ask: &str, key: &str) -> bool {
         self.tx.send(Cmd::Choose(ask.into(), key.into())).is_ok()
+    }
+
+    /// The effort of a chat that runs on another machine, from its next message on.
+    pub fn set_effort(&self, level: &str) -> bool {
+        self.tx.send(Cmd::Effort(level.into())).is_ok()
     }
 
     /// A message with routing options for a remote session.
@@ -232,7 +240,7 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                 return;
             }
             match mrx.recv() {
-                Ok(Msg::Cmd(Cmd::SandboxAnswer(..) | Cmd::Choose(..))) => {}
+                Ok(Msg::Cmd(Cmd::SandboxAnswer(..) | Cmd::Choose(..) | Cmd::Effort(..))) => {}
                 Ok(Msg::Cmd(Cmd::Send(t) | Cmd::HolderSend(t) | Cmd::SendRouted(t, _))) => {
                     queue.push(t)
                 }

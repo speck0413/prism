@@ -299,6 +299,8 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "session.send" => session_send(c),
         "session.control" => session_control(c),
         "session.model" => session_model(c),
+        "upload.stage" => upload_stage(c),
+        "upload.discard" => upload_discard(c),
         "chats" => chats_list(c),
         "chat.delete" => chat_delete(c),
         "client.note" => client_note(c),
@@ -1136,6 +1138,31 @@ fn require_choices(state: &detached::State) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// A file for the next message, as bytes in `data` (base64): staged exactly as the web's upload
+/// does, and the path to send with the message comes back.
+fn upload_stage(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let name = c.str("name")?;
+    let data = prism_core::rpc::b64_decode(c.str("data")?)
+        .ok_or_else(|| err(ErrorKind::BadParams, "`data` is not base64"))?;
+    let path = prism_core::attachments::stage(&ws, name, &data)
+        .map_err(|e| err(ErrorKind::BadParams, prism_core::attachments::failure(&e)))?;
+    Ok(
+        json!({ "path": path, "name": path.rsplit('/').next().unwrap_or_default(), "size": data.len() }),
+    )
+}
+
+fn upload_discard(c: &Call) -> Res {
+    let ws = c.ws()?;
+    prism_core::attachments::discard(&ws, c.str("file")?).map_err(|_| {
+        err(
+            ErrorKind::NotFound,
+            prism_core::attachments::words("attach_failed"),
+        )
+    })?;
+    Ok(json!({ "ok": true }))
+}
+
 fn session_send(c: &Call) -> Res {
     let mut opts: prism_core::modes::SendOpts =
         serde_json::from_value(c.params.clone()).map_err(|e| {
@@ -1374,6 +1401,30 @@ fn session_control(c: &Call) -> Res {
             } else {
                 paths.command("interrupt").map_err(internal)?;
             }
+            Ok(json!({ "ok": true }))
+        }
+        // The chat's effort from its next message on, in order with the messages (as
+        // `session.model`, keeping the model the chat is pinned to): `level` is one of the
+        // levels, or empty for the model's default.
+        "effort" => {
+            let level = c.str("level")?;
+            if !level.is_empty() && !prism_core::settings::is_level(level) {
+                return Err(err(
+                    ErrorKind::BadParams,
+                    format!(
+                        "`level` is empty, one of {} or a pi thinking level ({})",
+                        prism_core::settings::EFFORTS.join(", "),
+                        prism_core::settings::PI_THINKING.join(", ")
+                    ),
+                ));
+            }
+            sessions::update_old_holder(&ws, &paths);
+            let (_lock, state) = accepting_input(&ws, &paths, &c.received, || c.starting())?;
+            require_choices(&state)?;
+            let model = state.pin.clone().filter(|m| !m.is_empty());
+            paths
+                .set_model(model.as_deref().unwrap_or("auto"), Some(level))
+                .map_err(retry)?;
             Ok(json!({ "ok": true }))
         }
         "stop" => {

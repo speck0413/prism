@@ -2095,6 +2095,103 @@ fn a_model_that_cannot_be_reached_asks_before_anything_is_sent() {
 }
 
 #[test]
+fn a_file_sent_over_the_connection_is_staged_and_goes_with_the_message() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let bytes = b"remote notes".to_vec();
+    let staged = r.call(
+        "upload.stage",
+        json!({"path":p,"name":"note.txt","data":prism_core::rpc::b64_encode(&bytes)}),
+    );
+    let file = staged["path"].as_str().unwrap().to_string();
+    assert!(file.starts_with(".prism/uploads/"), "{staged}");
+    assert_eq!(staged["size"], 12);
+    assert_eq!(std::fs::read(t.proj().join(&file)).unwrap(), bytes);
+    // Not base64 and an empty file are refused in words.
+    for data in ["!!", ""] {
+        assert_eq!(
+            r.fail("upload.stage", json!({"path":p,"name":"a.txt","data":data}))
+                .0,
+            "bad_params"
+        );
+    }
+    // A draft nobody sends is thrown away; a path that is no draft is refused.
+    r.call("upload.discard", json!({"path":p,"file":file}));
+    assert!(!t.proj().join(&file).exists());
+    assert_eq!(
+        r.fail("upload.discard", json!({"path":p,"file":"../x"})).0,
+        "not_found"
+    );
+    // A staged file goes with the message and is claimed into the chat's library.
+    let staged = r.call(
+        "upload.stage",
+        json!({"path":p,"name":"note.txt","data":prism_core::rpc::b64_encode(&bytes)}),
+    );
+    let file = staged["path"].as_str().unwrap();
+    let id = r.call("session.start", json!({"path":p,"chat":"new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call(
+        "session.send",
+        json!({"path":p,"id":id,"files":[file],"text":"read it","cid":"up-1"}),
+    );
+    let user = wait_event(&t, &id, "user", |e| e["type"] == "user");
+    let kept = user["files"][0].as_str().unwrap();
+    assert!(
+        kept.starts_with(".prism/chats/") && kept.ends_with("note.txt"),
+        "{user}"
+    );
+    assert_eq!(std::fs::read(t.proj().join(kept)).unwrap(), bytes);
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    r.close();
+}
+
+#[test]
+fn the_effort_of_a_chat_is_set_in_order_with_its_messages() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path":p,"chat":"new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        r.fail(
+            "session.control",
+            json!({"path":p,"id":id,"cmd":"effort","level":"loud"})
+        )
+        .0,
+        "bad_params"
+    );
+    r.call(
+        "session.control",
+        json!({"path":p,"id":id,"cmd":"effort","level":"high"}),
+    );
+    r.call(
+        "session.send",
+        json!({"path":p,"id":id,"text":"after","cid":"e-1"}),
+    );
+    let inbox = std::fs::read_to_string(t.live_dir(&t.proj(), &id).join("inbox.jsonl")).unwrap();
+    let lines: Vec<Value> = inbox
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let at = |f: &dyn Fn(&Value) -> bool| lines.iter().position(f).unwrap();
+    let set = at(&|l| l["set_model"]["effort"] == "high");
+    assert_eq!(lines[set]["set_model"]["model"], "auto");
+    assert!(set < at(&|l| l["text"] == "after"), "{inbox}");
+    // Empty is the model's default.
+    r.call(
+        "session.control",
+        json!({"path":p,"id":id,"cmd":"effort","level":""}),
+    );
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    r.close();
+}
+
+#[test]
 fn a_draft_is_claimed_once_and_only_by_its_chat() {
     let t = T::new();
     let mut r = Rpc::open(&t);

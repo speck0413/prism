@@ -589,6 +589,22 @@ impl api::Workspace for RemoteWorkspace {
         }
     }
 
+    fn stage_upload(&self, name: &str, data: &[u8]) -> Result<String> {
+        let r = self.shared.rpc(
+            "upload.stage",
+            json!({ "name": name, "data": crate::rpc::b64_encode(data) }),
+        )?;
+        r["path"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("the host did not say where it saved the file"))
+    }
+
+    fn discard_upload(&self, path: &str) -> Result<()> {
+        self.shared.rpc("upload.discard", json!({ "file": path }))?;
+        Ok(())
+    }
+
     fn take_reconnected(&self) -> bool {
         self.shared.reconnected.swap(false, Ordering::SeqCst)
     }
@@ -740,11 +756,15 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
                     match client.call_for("session.control", params.clone(), CALL_LIMIT) {
                         // A choice is tied to one question. Never retry an interrupt
                         // that might have reached the host and stopped its turn.
-                        Err(CallError::Lost) if params["cmd"] == "choose" => {
+                        Err(CallError::Lost)
+                            if params["cmd"] == "choose" || params["cmd"] == "effort" =>
+                        {
                             control = Some(params);
                             lost = true;
                         }
-                        Err(CallError::Rpc(e)) if params["cmd"] == "choose" => {
+                        Err(CallError::Rpc(e))
+                            if params["cmd"] == "choose" || params["cmd"] == "effort" =>
+                        {
                             let _ = w.events.send(Event::Error {
                                 message: client::clean(&e.message),
                             });
@@ -861,6 +881,10 @@ fn take_cmds(
             }
             Ok(Cmd::Choose(ask, key)) => {
                 *control = Some(json!({"cmd":"choose", "ask":ask, "key":key}));
+                return Gone::No;
+            }
+            Ok(Cmd::Effort(level)) => {
+                *control = Some(json!({"cmd":"effort", "level":level}));
                 return Gone::No;
             }
             Ok(Cmd::Close) => return Gone::Detach,

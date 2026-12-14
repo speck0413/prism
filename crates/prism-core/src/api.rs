@@ -197,6 +197,15 @@ pub trait Workspace: Send + Sync {
     fn chat_fresh(&self, _model: Option<&str>) -> Result<Attached> {
         bail!("this workspace chats in-process")
     }
+    /// Stage a file for a message to this workspace's chat on its own computer; the path to send
+    /// with the message (`SendOpts::files`). A local workspace stages with `attachments::stage`.
+    fn stage_upload(&self, _name: &str, _data: &[u8]) -> Result<String> {
+        bail!("this workspace stages files itself")
+    }
+    /// Remove a staged file that will not be sent.
+    fn discard_upload(&self, _path: &str) -> Result<()> {
+        Ok(())
+    }
     /// End a detached session.
     fn stop_session(&self, _id: &str) -> Result<String> {
         bail!("this workspace has no detached sessions to stop here")
