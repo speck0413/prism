@@ -282,6 +282,18 @@ function outside() {
     await page.locator('.app-msg.assistant').filter({ hasText: '(400 pages)' }).last().waitFor({ timeout: 30000 });
     check(true, 'the waiting message went by itself once the conversion ended');
 
+    // Enter while a file is still uploading queues the message like during a conversion: the
+    // chip says it sends when done, and it goes by itself once the file is taken.
+    await page.route('**/api/upload?*name=late.txt*', async (route) => { await new Promise((r) => setTimeout(r, 2500)); await route.continue(); });
+    await page.locator('#file-input').setInputFiles({ name: 'late.txt', mimeType: 'text/plain', buffer: Buffer.from('late file\n') });
+    await msg.fill('read the late file');
+    await msg.press('Enter');
+    await page.locator('#attached .app-chipstate', { hasText: /Uploading… · sends when done/ }).waitFor({ timeout: 2000 });
+    check(!(await page.locator('.ui-toast', { hasText: 'Wait for the upload to finish' }).count()), 'Enter during an upload shows no wait-and-drop toast');
+    await page.locator('.app-msg.user').filter({ hasText: 'read the late file' }).last().waitFor({ timeout: 20000 });
+    check(true, 'the message sent during an upload went by itself once the file was ready');
+    await page.unroute('**/api/upload?*name=late.txt*');
+
     // Outside sites: one that refuses framing gets the plain message; one that allows it shows.
     for (const p of ['deny', 'csp']) {
       await msg.fill(`/open http://localhost:${sitePort}/${p}`);

@@ -1719,10 +1719,9 @@ function submit() {
   const text = box.value.trim();
   const files = chat.attach.filter((a) => a.state === 'done');
   if ((!text && !files.length) || !chat.path) return;
-  if (!text.startsWith('/') && chat.attach.some((a) => a.state === 'uploading')) { toast('Wait for the upload to finish.'); return; }
   if (!text.startsWith('/') && chat.attach.some(a => a.state === 'error')) { toast(chatWords.fix); return; }
   // A message waits for its files' conversions (the chips say so) and goes when they end.
-  if (!text.startsWith('/') && chat.attach.some((a) => a.state === 'converting')) { chat.waiting = true; attachDraw(); return; }
+  if (!text.startsWith('/') && chat.attach.some((a) => a.state === 'uploading' || a.state === 'converting')) { chat.waiting = true; attachDraw(); return; }
   chat.restored = false;
   box.value = '';
   box.style.height = 'auto';
@@ -1767,8 +1766,8 @@ function attachChip(a, remove) {
     h('span', { class: 'app-chipname' }, a.name),
     h('span', { class: 'app-filesize' }, a.file.size < 1024 ? `${a.file.size} B` : a.file.size < 1048576 ? `${Math.ceil(a.file.size / 1024)} KB` : `${(a.file.size / 1048576).toFixed(1)} MB`),
     a.state === 'error' && remove ? h('button', { class: 'ui-btn', type: 'button', onclick: () => uploadOne(a, chat.gen) }, chatWords.retry) : null,
-    a.state === 'uploading' ? h('span', { class: 'app-chipstate' }, 'Uploading…') : null,
-    a.state === 'converting' || a.words ? h('span', { class: 'app-chipstate' }, a.state === 'converting' && chat.waiting && remove ? `${a.words} · ${chatWords.sends}` : a.words) : null,
+    a.state === 'uploading' ? h('span', { class: 'app-chipstate' }, chat.waiting && remove ? `Uploading… · ${chatWords.sends}` : 'Uploading…') : null,
+    a.state === 'converting' || (a.state !== 'uploading' && a.words) ? h('span', { class: 'app-chipstate' }, a.state === 'converting' && chat.waiting && remove ? `${a.words} · ${chatWords.sends}` : a.words) : null,
     a.state === 'error' ? h('span', { class: 'app-chipstate' }, a.error || 'Failed') : null,
     remove ? h('button', { class: 'ui-btn ui-btn-quiet app-ref-x', type: 'button', 'aria-label': `Remove ${a.name}`, onclick: remove }, '×') : null);
 }
@@ -1855,6 +1854,8 @@ async function uploadOne(a, gen) {
     if (gen !== chat.gen) return;
     a.state = 'error';
     a.error = 'Failed';
+    // A message waiting for this file stays in the box; the red chip says what to fix.
+    if (chat.waiting) { chat.waiting = false; updateSend(); }
     toast(e.message && e.message !== 'Failed to fetch' ? e.message : `${a.name} couldn't be uploaded.`);
   }
   if (chat.attach.includes(a)) attachDraw();
@@ -1866,7 +1867,7 @@ function converted(a, j) {
   a.failed = j.state === 'failed';
   a.state = j.state === 'converting' ? 'converting' : 'done';
   if (a.state === 'converting') setTimeout(() => watchConversion(a), 400);
-  else if (chat.waiting && chat.attach.includes(a) && !chat.attach.some((x) => x.state === 'converting')) { chat.waiting = false; submit(); }
+  else if (chat.waiting && chat.attach.includes(a) && !chat.attach.some((x) => x.state === 'uploading' || x.state === 'converting')) { chat.waiting = false; submit(); }
 }
 async function watchConversion(a, cancel) {
   if (a.removed || a.state !== 'converting') return;
