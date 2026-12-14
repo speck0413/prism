@@ -1,9 +1,13 @@
 //! Shared Cargo build script for the two executables. MSVC and lld-link both
 //! accept .res files directly, even on a build host without rc.exe.
+//! It also adds the version resource (FileVersion, ProductVersion) from the package version.
 //! prism.ico is the web app's icon.svg at 16, 24, 32, 48, 64, 128 and 256 px.
 //! It also gives the main thread the 8 MiB stack it has on Linux and macOS: Windows gives 1 MiB,
 //! and a debug build's command-line parser alone takes most of that.
 use std::{env, fs, path::PathBuf};
+
+#[path = "versioninfo.rs"]
+mod versioninfo;
 
 // Win32 RESOURCEHEADER with ordinal type and name, language neutral, DWORD aligned.
 fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
@@ -20,6 +24,7 @@ fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
 
 fn main() {
     println!("cargo:rerun-if-changed=../../packaging/windows/prism.ico");
+    println!("cargo:rerun-if-changed=../../packaging/windows/versioninfo.rs");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
     {
@@ -42,6 +47,20 @@ fn main() {
         group.extend(id.to_le_bytes());
     }
     resource(&mut res, 14, 1, &group); // RT_GROUP_ICON
+    let name = env::var("CARGO_PKG_NAME").unwrap();
+    let description = if name == "prism-gui" {
+        "prism window"
+    } else {
+        "prism command line"
+    };
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    // RT_VERSION
+    resource(
+        &mut res,
+        16,
+        1,
+        &versioninfo::version_info(&name, description, &version),
+    );
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("prism.res");
     fs::write(&path, res).unwrap();
     println!("cargo:rustc-link-arg-bins={}", path.display());
