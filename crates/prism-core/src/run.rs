@@ -1085,8 +1085,9 @@ fn dispatch_budget(
         });
     }
     if crate::autoroute::above_pick(cfg, model) {
-        let today = crate::autoroute::spent_above_pick_today();
         let cap = cfg.route.above_pick_usd_per_day;
+        // A ledger that cannot be read counts as spent up to the cap.
+        let today = crate::autoroute::spent_above_pick_checked().min(cap.max(0.0));
         if !room_for(cfg, model, today) {
             return Err(Outcome::NeedsYou {
                 why: templates::message(

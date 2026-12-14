@@ -749,7 +749,7 @@ pub fn route(
     facts: &Facts,
 ) -> Option<Decision> {
     let rated = rate(ws, cfg, message, recent, facts)?;
-    let spent = spent_above_pick_today();
+    let spent = spent_above_pick_checked();
     let d = decide(Some(ws), cfg, facts, &rated.traits, false, spent);
     Record::of(cfg, "", "", facts, Some(&rated), &d).append(ws);
     Some(d.decision)
@@ -900,37 +900,69 @@ fn today() -> u64 {
 
 /// Count `usd` a turn spent on `model`, a model the picker leaves out (for the daily cap).
 pub fn spend_above_pick(model: &str, usd: f64) {
+    spend_at(&ledger(), model, usd);
+}
+
+/// The append holds the ledger's exclusive lock, so a reader never sees half a line and two
+/// projects' spends never interleave.
+fn spend_at(path: &std::path::Path, model: &str, usd: f64) {
     use std::io::Write;
     if usd <= 0.0 {
         return;
     }
-    let path = ledger();
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
     {
-        let _ = writeln!(
-            f,
-            "{}",
-            serde_json::json!({"day": today(), "model": model, "usd": usd})
-        );
+        if f.lock().is_ok() {
+            let _ = writeln!(
+                f,
+                "{}",
+                serde_json::json!({"day": today(), "model": model, "usd": usd})
+            );
+            let _ = f.unlock();
+        }
     }
 }
 
-/// What Auto spent today (UTC) on models the picker leaves out, over every project.
+/// What Auto spent today (UTC) on models the picker leaves out, over every project. For showing:
+/// a ledger that cannot be read shows 0. A decision uses [`spent_above_pick_checked`].
 pub fn spent_above_pick_today() -> f64 {
+    read_spent(&ledger()).unwrap_or(0.0)
+}
+
+/// The same for the daily cap check: a ledger that cannot be read counts as "over the cap", so
+/// the model is asked about (or held) and never spent on unseen.
+pub fn spent_above_pick_checked() -> f64 {
+    spent_checked_at(&ledger())
+}
+
+fn spent_checked_at(path: &std::path::Path) -> f64 {
+    read_spent(path).unwrap_or(f64::INFINITY)
+}
+
+/// The ledger's total for today, read under its shared lock. A ledger that does not exist yet is 0.
+fn read_spent(path: &std::path::Path) -> std::io::Result<f64> {
+    use std::io::Read;
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0.0),
+        Err(e) => return Err(e),
+    };
+    f.lock_shared()?;
+    let mut text = String::new();
+    f.read_to_string(&mut text)?;
     let day = today();
-    std::fs::read_to_string(ledger())
-        .unwrap_or_default()
+    Ok(text
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .filter(|v| v["day"].as_u64() == Some(day))
         .filter_map(|v| v["usd"].as_f64())
-        .fold(0.0, |a, b| a + b)
+        .fold(0.0, |a, b| a + b))
 }
 
 #[cfg(test)]
@@ -1122,6 +1154,38 @@ mod tests {
         c.route.jump = 1;
         let d = decide(None, &c, &warm, &traits(&["design"]), false, 0.0);
         assert!(matches!(d.decision, Decision::Ask(_)));
+    }
+
+    #[test]
+    fn the_daily_ledger_is_summed_under_lock_and_an_unreadable_one_is_over_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("above-pick.jsonl");
+        assert_eq!(spent_checked_at(&path), 0.0, "no ledger yet: nothing spent");
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..25 {
+                        spend_at(&path, "opus", 0.01);
+                    }
+                });
+            }
+        });
+        assert!((spent_checked_at(&path) - 1.0).abs() < 1e-9);
+        // A ledger that cannot be read must not look like 0: the cap check then stops the model.
+        let broken = dir.path().join("broken");
+        std::fs::create_dir(&broken).unwrap();
+        assert!(spent_checked_at(&broken) >= 1e9);
+        let mut c = cfg("haiku", "sonnet", "opus");
+        c.route.pick = vec!["haiku".into()];
+        let d = decide(
+            None,
+            &c,
+            &facts("haiku", 0, None),
+            &traits(&["multi_defect"]),
+            false,
+            spent_checked_at(&broken),
+        );
+        assert_eq!(d.why, "capped");
     }
 
     #[test]

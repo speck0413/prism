@@ -2323,7 +2323,7 @@ impl Worker {
             &facts,
             &traits,
             escalate,
-            autoroute::spent_above_pick_today(),
+            autoroute::spent_above_pick_checked(),
         );
         self.live.lock().unwrap().compacted = false;
         let (chat, topic) = self
