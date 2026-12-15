@@ -474,6 +474,8 @@ mod tests {
             tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
         let r = d.path();
         sh(r, &["init", "-q"]);
+        // Git for Windows converts line endings by default; these tests compare exact bytes.
+        sh(r, &["config", "core.autocrlf", "false"]);
         sh(r, &["config", "user.name", "Person"]);
         sh(r, &["config", "user.email", "person@example.com"]);
         std::fs::write(r.join("a.txt"), "one\n").unwrap();

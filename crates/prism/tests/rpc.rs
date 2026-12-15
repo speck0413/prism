@@ -36,7 +36,8 @@ impl Rpc {
     }
 
     /// `prism rpc` of the given program, run directly (no ssh): the program that then holds
-    /// the sessions it starts is that file.
+    /// the sessions it starts is that file. Only the Linux-only `mixed_version` tests use it.
+    #[cfg(target_os = "linux")]
     fn open_program(t: &T, program: &std::path::Path) -> Rpc {
         let mut cmd = std::process::Command::new(program);
         cmd.arg("rpc")
