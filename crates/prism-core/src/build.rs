@@ -479,7 +479,9 @@ fn roll_in(ws: &Workspace, plan_id: &str, r: &mut dyn Runner) -> Result<()> {
             Ok(o) => {
                 let mut changed = Vec::new();
                 for e in &o.edits {
-                    if p.edit_card(&e.id, &e.title, &e.acceptance, &e.spec).is_ok() {
+                    if p.edit_unstarted(&e.id, &e.title, &e.acceptance, &e.spec)
+                        .is_ok()
+                    {
                         changed.push(e.id.clone());
                     }
                 }

@@ -2582,11 +2582,40 @@ fn cards_take_the_windows_actions_and_a_split_only_once_agreed() {
     let v = act(&mut r, json!({"act": "archive", "card": "T01", "on": true}));
     assert_eq!(v["plan"]["cards"]["cards"]["T01"]["archived"], true);
     assert_eq!(v["plan"]["cards"]["has_archived"], true);
-    let (kind, _) = r.fail(
-        "cards.act",
-        json!({"path": p, "plan": id, "act": "edit", "card": "T01", "title": "x"}),
+    // A card that is done can be edited, and moving it puts it back to To do.
+    let v = act(
+        &mut r,
+        json!({"act": "edit", "card": "T01", "title": "Tags again", "acceptance": "a", "spec": "b"}),
     );
-    assert_eq!(kind, "bad_params", "a started card is not edited directly");
+    assert_eq!(v["plan"]["cards"]["cards"]["T01"]["title"], "Tags again");
+    assert_eq!(v["plan"]["cards"]["cards"]["T01"]["status"], "done");
+    let v = act(&mut r, json!({"act": "move", "card": "T01", "step": 1}));
+    assert_eq!(v["plan"]["cards"]["cards"]["T01"]["status"], "not_started");
+    // A card that is running cannot be edited or moved, and the reason is in plain words.
+    let f = std::path::Path::new(&p)
+        .join(".prism/plans")
+        .join(&id)
+        .join("plan.json");
+    let mut j: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    j["cards"]["T01"]["status"] = json!("in_progress");
+    std::fs::write(&f, j.to_string()).unwrap();
+    for a in [
+        json!({"act": "edit", "card": "T01", "title": "x"}),
+        json!({"act": "move", "card": "T01", "step": 1}),
+        json!({"act": "move_to", "card": "T01", "area": 1}),
+    ] {
+        let mut a = a;
+        a["path"] = json!(p);
+        a["plan"] = json!(id);
+        let (kind, msg) = r.fail("cards.act", a);
+        assert_eq!(kind, "bad_params");
+        assert_eq!(
+            msg,
+            "This card is running. Stop it first to edit or move it."
+        );
+    }
+    j["cards"]["T01"]["status"] = json!("done");
+    std::fs::write(&f, j.to_string()).unwrap();
     let (kind, _) = r.fail(
         "cards.act",
         json!({"path": p, "plan": id, "act": "fly", "card": "T01"}),

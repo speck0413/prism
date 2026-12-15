@@ -343,6 +343,7 @@ topic_note_moved_in: {{count}} {{what}} moved here from "{{place}}"
 topic_note_deleted: {{count}} {{what}} deleted
 topic_access_self: {{label}} (this topic: messages moved in from elsewhere)
 plan_no_tickets: The interview said it was done, but its ticket list could not be read. Send a message to ask for it again.
+card_running: This card is running. Stop it first to edit or move it.
 card_started: This card has started, so it cannot be edited. Leave a comment instead.
 plan_depth_thorough: Thorough: up to {{n}} rounds of yes/no questions; it stops early when a round finds nothing new.
 plan_depth_quick: Quick: up to {{n}} rounds; the builder decides more on its own.

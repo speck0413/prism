@@ -219,8 +219,33 @@ impl Plan {
         self.card(id).status != Status::NotStarted
     }
 
-    /// Change a card that has not started: the person's direct edit.
+    /// A card that is running right now: it cannot be edited or moved until it is stopped.
+    pub fn running(&self, id: &str) -> bool {
+        self.card(id).status == Status::InProgress
+    }
+
+    /// Why a running card cannot be edited or moved, in plain words.
+    pub fn running_message() -> String {
+        crate::templates::message(None, "card_running", &[])
+    }
+
+    /// Change a card the person chose: any card that is not running (not started, failed,
+    /// stopped or done).
     pub fn edit_card(&mut self, id: &str, title: &str, acceptance: &str, spec: &str) -> Result<()> {
+        if self.running(id) {
+            return Err(anyhow!(Self::running_message()));
+        }
+        self.write_card(id, title, acceptance, spec)
+    }
+
+    /// Change a card that has not started: what a build's own roll-in of comments may do.
+    pub fn edit_unstarted(
+        &mut self,
+        id: &str,
+        title: &str,
+        acceptance: &str,
+        spec: &str,
+    ) -> Result<()> {
         if self.started(id) {
             return Err(anyhow!(crate::templates::message(
                 None,
@@ -228,6 +253,10 @@ impl Plan {
                 &[]
             )));
         }
+        self.write_card(id, title, acceptance, spec)
+    }
+
+    fn write_card(&mut self, id: &str, title: &str, acceptance: &str, spec: &str) -> Result<()> {
         let t = self
             .tickets
             .iter_mut()
@@ -274,9 +303,35 @@ impl Plan {
         self.tickets.iter().position(|t| t.id == id)
     }
 
-    /// Up (-1) or down (+1) among the cards of its area. Only a card not started moves.
+    /// A started card that is moved goes back to To do, set up like a card never started. The
+    /// check of the whole plan runs again after it.
+    fn back_to_todo(&mut self, id: &str) {
+        if !self.started(id) {
+            return;
+        }
+        let c = self.card_mut(id);
+        c.status = Status::NotStarted;
+        c.archived = false;
+        c.commit.clear();
+        c.evidence.clear();
+        c.reason.clear();
+        c.detail.clear();
+        c.waiting_on.clear();
+        self.release_waiting(id);
+        if id != FINAL_ID && self.card(FINAL_ID).status == Status::Done {
+            let check = self.card_mut(FINAL_ID);
+            check.status = Status::NotStarted;
+            check.archived = false;
+            check.commit.clear();
+            check.evidence.clear();
+            check.detail.clear();
+        }
+    }
+
+    /// Up (-1) or down (+1) among the cards of its area. Any card that is not running moves; a
+    /// started one goes back to To do.
     pub fn move_card(&mut self, id: &str, step: i32) -> bool {
-        if self.started(id) {
+        if self.running(id) {
             return false;
         }
         let Some(i) = self.index_of(id) else {
@@ -292,12 +347,13 @@ impl Plan {
             return false;
         }
         self.tickets.swap(i, j as usize);
+        self.back_to_todo(id);
         true
     }
 
     /// Whether the card has a neighbour in its area on that side.
     pub fn can_move(&self, id: &str, step: i32) -> bool {
-        if self.started(id) {
+        if self.running(id) {
             return false;
         }
         let Some(a) = self.ticket(id).map(|t| {
@@ -336,9 +392,10 @@ impl Plan {
         true
     }
 
-    /// Drag: move a card not started into `area`, before the card `before`, or last.
+    /// Drag: move a card that is not running into `area`, before the card `before`, or last.
+    /// A started card goes back to To do.
     pub fn move_to(&mut self, id: &str, area: u32, before: Option<&str>) -> bool {
-        if self.started(id) || before == Some(id) {
+        if self.running(id) || before == Some(id) {
             return false;
         }
         let Some(i) = self.index_of(id) else {
@@ -362,6 +419,7 @@ impl Plan {
         let tid = t.id.clone();
         self.tickets.insert(at, t);
         self.card_mut(&tid).area = (natural != area).then_some(area);
+        self.back_to_todo(&tid);
         true
     }
 
@@ -416,24 +474,8 @@ impl Plan {
             }
             t.acceptance = format!("{} Also: {}", t.acceptance.trim_end(), wrong);
         }
-        let c = self.card_mut(id);
-        c.status = Status::NotStarted;
-        c.archived = false;
-        c.fix_of = wrong;
-        c.commit.clear();
-        c.evidence.clear();
-        c.reason.clear();
-        c.detail.clear();
-        c.waiting_on.clear();
-        self.release_waiting(id);
-        if id != FINAL_ID && self.card(FINAL_ID).status == Status::Done {
-            let check = self.card_mut(FINAL_ID);
-            check.status = Status::NotStarted;
-            check.archived = false;
-            check.commit.clear();
-            check.evidence.clear();
-            check.detail.clear();
-        }
+        self.card_mut(id).fix_of = wrong;
+        self.back_to_todo(id);
         true
     }
 
@@ -893,9 +935,49 @@ mod tests {
         // Dragged back, the override goes away.
         assert!(p.move_to("T01", 1, None));
         assert_eq!(p.card("T01").area, None);
-        p.mark_done("T01");
+        p.card_mut("T01").status = Status::InProgress;
         assert!(!p.move_to("T01", 2, None));
         assert!(!p.move_card("T01", 1));
+        assert!(!p.can_move("T01", 1));
+    }
+
+    #[test]
+    fn edit_and_move_work_on_every_card_that_is_not_running() {
+        let started = |p: &mut Plan, s: Status| {
+            p.card_mut("T01").status = s;
+            p.card_mut("T01").reason = "red".into();
+            p.card_mut("T01").commit = "abc".into();
+        };
+        // Not started, failed, done: edit works and the status stays.
+        for s in [Status::NotStarted, Status::NeedsAttention, Status::Done] {
+            let mut p = plan();
+            started(&mut p, s);
+            p.edit_card("T01", "New", "a", "b").unwrap();
+            assert_eq!(p.tickets[0].title, "New");
+            assert_eq!(p.card("T01").status, s);
+        }
+        // Running: edit and every move are refused with the plain reason.
+        let mut p = plan();
+        started(&mut p, Status::InProgress);
+        let e = p.edit_card("T01", "x", "y", "z").unwrap_err().to_string();
+        assert_eq!(e, "This card is running. Stop it first to edit or move it.");
+        assert!(!p.move_card("T01", 1) && !p.move_to("T01", 2, None) && !p.can_move("T01", 1));
+        assert_eq!(p.tickets[0].title, "title T01");
+        // Failed or done: a move puts the card back to To do, like one never started.
+        for s in [Status::NeedsAttention, Status::Done] {
+            let mut p = plan();
+            started(&mut p, s);
+            p.mark_done(FINAL_ID);
+            assert!(p.move_card("T01", 1));
+            let c = p.card("T01");
+            assert_eq!(c.status, Status::NotStarted);
+            assert!(c.reason.is_empty() && c.commit.is_empty() && c.evidence.is_empty());
+            assert_eq!(p.card(FINAL_ID).status, Status::NotStarted);
+            started(&mut p, s);
+            assert!(p.move_to("T01", 2, None));
+            assert_eq!(p.card("T01").status, Status::NotStarted);
+            assert_eq!(p.card("T01").area, Some(2));
+        }
     }
 
     #[test]
@@ -904,7 +986,7 @@ mod tests {
         p.edit_card("T01", "New title", "see it", "spec").unwrap();
         assert_eq!(p.tickets[0].title, "New title");
         p.mark_done("T01");
-        assert!(p.edit_card("T01", "x", "y", "z").is_err());
+        assert!(p.edit_unstarted("T01", "x", "y", "z").is_err());
         p.comment("T01", "  also on mobile ");
         p.comment("T01", "   ");
         assert_eq!(p.queued("T01"), 1);

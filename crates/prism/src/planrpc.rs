@@ -606,7 +606,14 @@ pub fn act(ws: &Workspace, id: &str, a: &Value) -> Res {
                 need(&p)?;
                 let step = a.get("step").and_then(Value::as_i64).unwrap_or(0) as i32;
                 if !p.move_card(&card, step) {
-                    return Err(err(ErrorKind::BadParams, "that card cannot move that way"));
+                    return Err(err(
+                        ErrorKind::BadParams,
+                        if p.running(&card) {
+                            prism_core::plan::Plan::running_message()
+                        } else {
+                            "that card cannot move that way".into()
+                        },
+                    ));
                 }
                 format!("{card} moved.")
             }
@@ -614,7 +621,14 @@ pub fn act(ws: &Workspace, id: &str, a: &Value) -> Res {
                 need(&p)?;
                 let before = a.get("before").and_then(Value::as_str);
                 if !p.move_to(&card, area, before) {
-                    return Err(err(ErrorKind::BadParams, "that card cannot move there"));
+                    return Err(err(
+                        ErrorKind::BadParams,
+                        if p.running(&card) {
+                            prism_core::plan::Plan::running_message()
+                        } else {
+                            "that card cannot move there".into()
+                        },
+                    ));
                 }
                 format!("{card} moved.")
             }
