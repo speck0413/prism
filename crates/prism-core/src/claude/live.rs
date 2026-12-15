@@ -16,6 +16,12 @@ use std::thread;
 
 pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHandle> {
     let (handle, wiring) = new_session();
+    let mut req = req.clone();
+    // A session that continues (or forks) another already holds the context in its history.
+    if req.spec.resume.is_some() {
+        req.spec.meta.first_input.clear();
+    }
+    let resume = req.spec.resume.clone();
     let mut session = Session {
         cli: ClaudeCli {
             name: cli.name.clone(),
@@ -24,10 +30,10 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
             sandbox: cli.sandbox.clone(),
             profile: cli.profile.clone(),
         },
-        req: req.clone(),
+        req,
         events: wiring.events,
         busy: wiring.busy,
-        session_id: Arc::new(Mutex::new(req.spec.resume.clone())),
+        session_id: Arc::new(Mutex::new(resume)),
         proc: None,
         one_turn: false,
         grants: None,

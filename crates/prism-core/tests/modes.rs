@@ -522,3 +522,27 @@ fn stable_system_across_workspaces_and_sessions_with_context_on_first_input() {
         assert!(!input.lines().nth(1).unwrap().contains(&marker));
     }
 }
+
+#[test]
+fn a_chat_session_that_continues_one_does_not_send_the_context_again() {
+    let env = Env::new();
+    let setup = Setup::load(&env.ws).unwrap();
+    let (_, req) = setup
+        .chat_session(&env.ws, Kind::Ask, None, None, &[])
+        .unwrap();
+    env.run(&setup, &req);
+    assert!(env.input(1).contains("rules:CLAUDE.md"), "{}", env.input(1));
+    // A restart (another effort, model or mode) continues the session: its history already
+    // holds the context.
+    let (_, req) = setup
+        .chat_session(&env.ws, Kind::Code, None, Some("live-1"), &[])
+        .unwrap();
+    env.run(&setup, &req);
+    assert_eq!(flag(&env.argv(2), "--resume"), Some("live-1"));
+    let sent = env.input(2);
+    assert!(
+        !sent.contains("rules:CLAUDE.md") && !sent.contains("<cwd>"),
+        "{sent}"
+    );
+    assert!(sent.contains("hello"), "{sent}");
+}

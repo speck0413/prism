@@ -208,7 +208,6 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
         });
         let can_resume = backend.capabilities().resume;
         let mut session_id = spec.resume.clone();
-        let mut first = true;
         let mut queue: Vec<String> = Vec::new();
         let (mut running, mut closing) = (false, false);
         let mut child = None;
@@ -217,10 +216,10 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
             if !running && !queue.is_empty() {
                 let mut call = spec.clone();
                 call.resume = if can_resume { session_id.clone() } else { None };
-                if (first || call.resume.is_none()) && !call.meta.first_input.is_empty() {
+                // Only a new session is given the context: one it continues already holds it.
+                if call.resume.is_none() && !call.meta.first_input.is_empty() {
                     queue.insert(0, call.meta.first_input.clone());
                 }
-                first = false;
                 let turn = TurnRequest {
                     spec: call,
                     prompt: queue.join("\n\n"),
@@ -390,6 +389,13 @@ mod tests {
     }
 
     fn run(resume: bool) -> (Vec<(String, Option<String>)>, Vec<Delivery>) {
+        run_with(resume, request())
+    }
+
+    fn run_with(
+        resume: bool,
+        req: SessionRequest,
+    ) -> (Vec<(String, Option<String>)>, Vec<Delivery>) {
         let (g1_tx, g1) = mpsc::channel();
         let (g2_tx, g2) = mpsc::channel();
         let mock = Arc::new(Mock {
@@ -398,7 +404,7 @@ mod tests {
             resume,
         });
         let backend: Arc<dyn Backend> = mock.clone();
-        let h = start(&backend, &request()).unwrap();
+        let h = start(&backend, &req).unwrap();
         let mut deliveries = vec![h.send("a").unwrap()];
         // Wait until turn 1 has started, then queue two more while it runs.
         while mock.prompts.lock().unwrap().is_empty() {
@@ -439,5 +445,21 @@ mod tests {
     fn no_resume_when_the_backend_cannot() {
         let (prompts, _) = run(false);
         assert_eq!(prompts[1].1, None);
+    }
+
+    #[test]
+    fn the_context_goes_only_with_a_new_sessions_first_message() {
+        let mut req = request();
+        req.spec.meta.first_input = "CTX".into();
+        let (prompts, _) = run_with(true, req.clone());
+        assert_eq!(prompts[0].0, "CTX\n\na");
+        assert_eq!(prompts[1].0, "b\n\nc");
+        // A session that continues one already has the context: a restart sends no second copy.
+        req.spec.resume = Some("old".into());
+        let (prompts, _) = run_with(true, req.clone());
+        assert_eq!(prompts[0], ("a".to_string(), Some("old".to_string())));
+        // A backend that cannot continue a session starts a new one every turn.
+        let (prompts, _) = run_with(false, req);
+        assert_eq!(prompts[1].0, "CTX\n\nb\n\nc");
     }
 }
