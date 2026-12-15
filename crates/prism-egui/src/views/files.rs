@@ -881,7 +881,7 @@ impl App {
             });
             if let Some(f) = v.file.as_ref().filter(|f| can_open && is_html(f)) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if quiet_button(ui, "Open in browser").clicked() {
+                    if quiet_button(ui, "Open in your browser").clicked() {
                         open_it = Some(f.clone());
                     }
                 });

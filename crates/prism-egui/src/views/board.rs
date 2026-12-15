@@ -263,7 +263,7 @@ impl App {
             if !card.evidence.is_empty() {
                 help(ui, &format!("Evidence: {}", card.evidence));
             }
-            let not_started = card.status == prism_core::cards::Status::NotStarted;
+            let running = card.status == prism_core::cards::Status::InProgress;
             let building = self.plan.cards.build.is_some();
             ui.horizontal(|ui| {
                 if button_enabled(
@@ -275,11 +275,14 @@ impl App {
                 {
                     self.board_build(&plan_id, &id, &tk.title);
                 }
-                if button_enabled(ui, "Move up", not_started && p.can_move(&id, -1)).clicked() {
+                if button_enabled(ui, "Move up", !running && p.can_move(&id, -1)).clicked() {
                     self.board_move(&plan_id, &id, -1);
                 }
-                if button_enabled(ui, "Move down", not_started && p.can_move(&id, 1)).clicked() {
+                if button_enabled(ui, "Move down", !running && p.can_move(&id, 1)).clicked() {
                     self.board_move(&plan_id, &id, 1);
+                }
+                if running {
+                    help(ui, &prism_core::plan::Plan::running_message());
                 }
                 if quiet_button(ui, "Edit in the plan").clicked() {
                     self.plan.plan = Some(p.clone());

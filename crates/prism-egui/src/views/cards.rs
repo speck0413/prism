@@ -460,7 +460,7 @@ impl App {
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
         let more_rect = Rect::from_min_max(Pos2::new(rect.max.x - 24.0, rect.min.y), rect.max);
         let more = ui.interact(more_rect, r.id.with("more"), Sense::click());
-        let can_drag = status == Status::NotStarted && !card.dropped;
+        let can_drag = status != Status::InProgress && !card.dropped;
         let grip_rect = Rect::from_min_size(
             Pos2::new(rect.min.x + 8.0, rect.min.y),
             Vec2::new(20.0, rect.height()),
@@ -1031,7 +1031,7 @@ impl App {
                         if part == Part::Body {
                             help(
                                 ui,
-                                "This card has not started, so you can change it directly.",
+                                "Change the card here. A card that is already built or failed keeps its status until it is moved or reopened.",
                             );
                             field(ui, "Title", title, "");
                             label_text(ui, "What a tester checks");
@@ -1589,6 +1589,7 @@ fn card_menu(
     let c = p.card(id);
     let s = c.status;
     let not_started = s == Status::NotStarted;
+    let running = s == Status::InProgress;
     let title = tk.title.clone();
     if item(ui, Icon::NoteAdd, "Comment", true, "") {
         acts.push(Act::Dialog(Dlg::Comment {
@@ -1598,7 +1599,7 @@ fn card_menu(
         }));
         ui.close();
     }
-    if not_started {
+    if !running {
         if item(ui, Icon::Edit, "Edit", true, "") {
             acts.push(Act::Dialog(Dlg::Edit {
                 id: id.to_string(),
@@ -1614,7 +1615,7 @@ fn card_menu(
             Icon::Edit,
             "Edit",
             false,
-            "This card has started. Use Comment to change it.",
+            &prism_core::plan::Plan::running_message(),
         );
     }
     if s == Status::Done {
@@ -1682,26 +1683,6 @@ fn card_menu(
         }
         if item(
             ui,
-            Icon::ArrowUp,
-            "Move up",
-            p.can_move(id, -1),
-            "It is first in its area.",
-        ) {
-            acts.push(Act::Move(id.to_string(), -1));
-            ui.close();
-        }
-        if item(
-            ui,
-            Icon::ArrowDown,
-            "Move down",
-            p.can_move(id, 1),
-            "It is last in its area.",
-        ) {
-            acts.push(Act::Move(id.to_string(), 1));
-            ui.close();
-        }
-        if item(
-            ui,
             Icon::Hourglass,
             if c.held { "Take off hold" } else { "Hold" },
             !c.dropped,
@@ -1739,6 +1720,43 @@ fn card_menu(
             acts.push(Act::MarkDone(id.to_string()));
             ui.close();
         }
+    }
+    if !running {
+        if item(
+            ui,
+            Icon::ArrowUp,
+            "Move up",
+            p.can_move(id, -1),
+            "It is first in its area.",
+        ) {
+            acts.push(Act::Move(id.to_string(), -1));
+            ui.close();
+        }
+        if item(
+            ui,
+            Icon::ArrowDown,
+            "Move down",
+            p.can_move(id, 1),
+            "It is last in its area.",
+        ) {
+            acts.push(Act::Move(id.to_string(), 1));
+            ui.close();
+        }
+    } else {
+        item(
+            ui,
+            Icon::ArrowUp,
+            "Move up",
+            false,
+            &prism_core::plan::Plan::running_message(),
+        );
+        item(
+            ui,
+            Icon::ArrowDown,
+            "Move down",
+            false,
+            &prism_core::plan::Plan::running_message(),
+        );
     }
     if item(ui, Icon::Add, "Add card here", true, "") {
         acts.push(Act::Dialog(Dlg::Add {

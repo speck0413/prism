@@ -2320,7 +2320,7 @@ fn a_done_card_shows_evidence_disabled_reopens_and_archives() {
     wait_until(&mut h, "done chip", |h| has(h, "Done"));
     click_secondary(&mut h, "Card Tags");
     assert!(has(&h, "Show evidence") && has(&h, "Reopen") && has(&h, "Archive"));
-    assert!(!has(&h, "Edit") || h.query_by_label_contains("has started").is_some());
+    assert!(has(&h, "Edit"), "a done card can be edited");
     click(&mut h, "Reopen");
     type_into(&mut h, "What is wrong", "tags have no colour");
     click(&mut h, "Reopen as a fix");
@@ -2427,10 +2427,73 @@ fn dragging_the_grip_moves_a_card_not_started() {
     h.event(button(to, false));
     h.run_ok();
     wait_until(&mut h, "moved", |_| card_ids(&env) == ["T02", "T03", "T01"]);
-    // A card that is done has no grip and cannot be dragged.
+    // A card that is done can still be dragged: it goes back to To do.
     click_secondary(&mut h, "Card Sidebar");
     click(&mut h, "Mark done (I did it myself)");
-    wait_until(&mut h, "done", |h| !has(h, "Drag Sidebar"));
+    wait_until(&mut h, "done", |_| {
+        plan_of(&env).card("T02").status == prism_core::cards::Status::Done
+    });
+    assert!(has(&h, "Drag Sidebar"));
+}
+
+#[test]
+fn edit_and_move_work_on_a_done_card_and_a_running_card_says_why_it_cannot() {
+    let env = Env::new();
+    let mut h = finished_plan(&env);
+    click_secondary(&mut h, "Card Tags");
+    click(&mut h, "Mark done (I did it myself)");
+    wait_until(&mut h, "done", |_| {
+        plan_of(&env).card("T01").status == prism_core::cards::Status::Done
+    });
+    // Edit on a done card changes it and leaves it done.
+    click_secondary(&mut h, "Card Tags");
+    click(&mut h, "Edit");
+    click(&mut h, "Title");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_ok();
+    type_into_focused(&mut h, "Tags again");
+    click(&mut h, "Save changes");
+    wait_until(&mut h, "renamed", |_| {
+        plan_of(&env).tickets[0].title == "Tags again"
+    });
+    assert_eq!(
+        plan_of(&env).card("T01").status,
+        prism_core::cards::Status::Done
+    );
+    // Move on a done card puts it back to To do.
+    click_secondary(&mut h, "Card Tags again");
+    click(&mut h, "Move down");
+    wait_until(&mut h, "moved", |_| card_ids(&env)[0] == "T02");
+    assert_eq!(
+        plan_of(&env).card("T01").status,
+        prism_core::cards::Status::NotStarted
+    );
+    // A running card: Edit and Move are off and the reason is on screen.
+    let _fake = FakeBuild::new(30_000);
+    click(&mut h, "Build");
+    let running = |p: &prism_core::plan::Plan| {
+        p.tickets
+            .iter()
+            .find(|t| {
+                ["T01", "T02", "T03"].contains(&t.id.as_str())
+                    && p.card(&t.id).status == prism_core::cards::Status::InProgress
+            })
+            .map(|t| t.title.clone())
+    };
+    wait_until(&mut h, "a card runs", |_| running(&plan_of(&env)).is_some());
+    let run = running(&plan_of(&env)).unwrap();
+    click_secondary(&mut h, &format!("Card {run}"));
+    assert!(has(&h, "Comment"), "the menu opened");
+    assert!(has(&h, "Edit"), "Edit is listed, disabled");
+    assert!(
+        h.query_all_by_label_contains("This card is running. Stop it first to edit or move it.")
+            .count()
+            >= 3,
+        "Edit, Move up and Move down each say why"
+    );
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    click(&mut h, "Stop now");
 }
 
 // ---- Build the plan -------------------------------------------------------------------------
@@ -3961,6 +4024,7 @@ fn the_files_screen_browses_opens_a_file_and_shows_what_changed() {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
     std::fs::write(root.join("notes.md"), "plant tulips\n").unwrap();
+    std::fs::write(root.join("page.html"), "<h1>hi</h1>\n").unwrap();
     std::fs::write(root.join(".gitignore"), ".prism/\n").unwrap();
     git_in(&root, &["init", "-q"]);
     git_in(&root, &["add", "-A"]);
@@ -3985,8 +4049,20 @@ fn the_files_screen_browses_opens_a_file_and_shows_what_changed() {
         h.query_by_label_contains("println!").is_some()
     });
     shot(&mut h, "10-files-viewer");
+    assert!(
+        h.query_by_label("Open in your browser").is_none(),
+        "only an HTML file offers the browser"
+    );
     click(&mut h, "Back");
     wait_until(&mut h, "the tree again", |h| has(h, "Folder src"));
+    // An HTML file opens in the system browser, and the button says so.
+    click(&mut h, "File page.html");
+    wait_until(&mut h, "the html text", |h| {
+        h.query_by_label_contains("<h1>").is_some()
+    });
+    assert!(has(&h, "Open in your browser"));
+    click(&mut h, "Back");
+    wait_until(&mut h, "the tree after html", |h| has(h, "Folder src"));
     // Search by name.
     type_into(&mut h, "Search files by name", "notes");
     wait_until(&mut h, "the hit", |h| {
