@@ -84,7 +84,14 @@ let page;
     const demo = page.getByRole('button', { name: /^Open project demo/ });
     await demo.waitFor();
     await page.getByRole('button', { name: /^Open project other/ }).waitFor();
-    check(await page.getByRole('button', { name: 'Idle 4' }).isVisible(), 'filter chips count the projects');
+    // A project registered outside the server root and the home folder is listed like the others
+    // (the root only limits where Add a project browses).
+    await page.getByRole('button', { name: /^Open project faraway/ }).waitFor();
+    // Every registered project is listed (the other runs' folders are registered too), so the chip
+    // counts the four under the root and more.
+    const idle = await page.getByRole('button', { name: /^Idle \d+$/ }).innerText();
+    check(Number(idle.replace(/\D/g, '')) >= 5, `filter chips count the projects, the one outside the root too (${idle})`);
+    check(await page.locator('.app-unlisted').count() === 0, 'nothing is said to be hidden');
     for (const t of ['Chat', 'Runs', 'Files', 'Plan']) {
       check(await page.locator('.ui-bottombar').getByRole('button', { name: t }).isVisible(), `bottom tab ${t}`);
     }

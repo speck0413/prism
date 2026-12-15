@@ -35,7 +35,7 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
-mkdir -p "$work"/{bin,t,state,cache/prism,aroot/acts,aroot/garden,mroot/ms,iroot/acts,root/demo,root/other,root/build,root/stuck,proot/notify,home/shop,home/.hidden}
+mkdir -p "$work"/{bin,t,state,cache/prism,aroot/acts,aroot/garden,mroot/ms,iroot/acts,root/demo,root/other,root/build,root/stuck,outside/faraway,proot/notify,home/shop,home/.hidden}
 cp "$repo/crates/prism-core/tests/fixtures/remote/claude" "$work/bin/claude"
 chmod +x "$work/bin/claude"
 # A fake pi for models of your own: it notes its arguments in the project's scratch folder
@@ -104,6 +104,7 @@ echo in > "$FAKE_CODEX_STATE"; : > "$FAKE_CODEX_LOG"
 PATH=$(printf '%s' "$PATH" | tr ':' '\n' | while read -r d; do [ -e "$d/claude" ] || printf '%s:' "$d"; done)
 export PATH="${PATH%:}"
 for p in demo other build stuck; do (cd "$work/root/$p" && "$PRISM_BIN" init >/dev/null); done
+(cd "$work/outside/faraway" && "$PRISM_BIN" init >/dev/null)
 (cd "$work/proot/notify" && "$PRISM_BIN" init >/dev/null)
 (cd "$work/aroot/acts" && "$PRISM_BIN" init >/dev/null)
 (cd "$work/aroot/garden" && "$PRISM_BIN" init >/dev/null)

@@ -587,7 +587,6 @@ async function loadProjects() {
     const r = await (await fetch('/api/projects', { cache: 'no-store' })).json();
     app.projects = r.projects || [];
     app.root = r.root;
-    app.unlisted = r.unlisted || [];
     app.window = r.context_window || app.window;
   } catch (e) {
     return;
@@ -662,7 +661,6 @@ function renderHome() {
     class: 'ui-input app-search', type: 'search', placeholder: 'Search projects', 'aria-label': 'Search projects', value: app.search,
     oninput: (e) => { app.search = e.target.value; renderHome(); $('.app-search').focus(); },
   });
-  const unlisted = (app.unlisted || []).length ? h('p', { class: 'app-empty app-unlisted' }, chatWords.unlisted.replace('{{n}}', String(app.unlisted.length))) : null;
   let body;
   if (!app.loaded) body = h('div', { class: 'app-cards' }, h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
   else if (!all.length) {
@@ -680,7 +678,7 @@ function renderHome() {
   const pos = focused ? document.activeElement.selectionStart : null;
   const add = h('button', { class: 'ui-btn app-addproject', type: 'button', onclick: addProjectSheet }, icon('plus'), 'Add a project');
   setKids(view, h('div', { class: 'app-tools' }, h('div', { class: 'app-toolrow' }, all.length > 1 ? search : null, all.length ? add : null),
-    h('div', { class: 'app-chips', role: 'group', 'aria-label': 'Filter' }, chips)), body, unlisted);
+    h('div', { class: 'app-chips', role: 'group', 'aria-label': 'Filter' }, chips)), body);
   if (focused) { const s = $('.app-search'); s.focus(); s.setSelectionRange(pos, pos); }
 }
 
@@ -3942,6 +3940,8 @@ function remoteControls(svc, v) {
     h('button', { class: 'ui-btn', type: 'button', disabled: !running, onclick: () => act('stop') }, 'Stop'),
     h('button', { class: 'ui-btn', type: 'button', onclick: () => act('restart') }, 'Restart'));
 }
+// Said in Settings > Remote access and in the README: Safari has no web share target (WebKit bug 194593).
+const SHARE_NOTE = "Sharing a file or link to Prism from another app works on Android in Chrome, but not on an iPhone, because Safari does not support it (WebKit bug 194593).";
 function remoteAddress(label, text) {
   if (!text) return null;
   return h('div', { class: 'app-addr' }, h('span', { class: 'ui-label' }, label),
@@ -4050,7 +4050,8 @@ function remoteSection() {
     if (s.web_recipe === 'tailscale' && d.tailscale_problem) fields.push(errorBox(d.tailscale_problem));
     fields.push(remotePort('web_port', s.web_port));
     body.push(h('div', { class: 'app-fields' }, fields));
-    body.push(remoteAddress('Address to open', d.web.address), remoteStatus('web', d.web), remoteControls('web', d.web));
+    body.push(remoteAddress('Address to open', d.web.address), remoteStatus('web', d.web), remoteControls('web', d.web),
+      h('p', { class: 'ui-secondary app-share-note', 'data-share-note': '1' }, SHARE_NOTE));
     if (d.pairing) body.push(...remotePairing(d));
   }
   body.push(...remoteCommands(d), ...controlWays(d));

@@ -193,12 +193,12 @@ fn serves_the_page_its_files_and_the_projects() {
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["app"], "{v}");
+    assert!(names.contains(&"app"), "{v}");
     assert!(v["context_window"].as_u64().unwrap() > 0);
 }
 
 #[test]
-fn the_project_list_has_the_registered_projects_in_the_home_folder_and_names_the_others() {
+fn the_project_list_lists_every_registered_project_wherever_it_is() {
     use prism_core::registry::{Entry, Registry};
     let mut t = T::new();
     let outside = tempfile::tempdir().unwrap();
@@ -227,20 +227,10 @@ fn the_project_list_has_the_registered_projects_in_the_home_folder_and_names_the
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    names.sort();
-    assert_eq!(names, ["app", "mine"], "{v}");
-    let far = outside.path().join("far").canonicalize().unwrap();
-    let unlisted: Vec<&str> = v["unlisted"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p.as_str().unwrap())
-        .collect();
-    assert!(
-        unlisted.contains(&far.display().to_string().as_str()),
-        "{v}"
-    );
-    assert!(!unlisted.iter().any(|p| p.ends_with("/mine")), "{v}");
+    for want in ["app", "far", "mine"] {
+        assert!(names.contains(&want), "{want} is listed: {v}");
+    }
+    assert!(v.get("unlisted").is_none(), "{v}");
 }
 
 #[test]

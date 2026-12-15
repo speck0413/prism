@@ -119,7 +119,6 @@ harness_again: Check again
 harness_sign_in: Install Claude Code, then come back and check again.
 web_projects_empty: The web app looks in the server's project folder and its subfolders. You can also add a project from another folder.
 web_projects_where: Where Prism looks
-web_projects_unlisted: Not shown: {{n}} registered on this computer but outside the server root and the home folder, so this web app does not list them. Restart the server with --root set to a folder that holds them.
 setup_model_missing: {{missing}} Nothing was saved. Install {{name}} from {{url}}
 check_fix_install: How to install
 check_signed_in: You are signed in to Claude.

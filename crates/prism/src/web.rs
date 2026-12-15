@@ -428,7 +428,6 @@ fn chat_words() -> Value {
         "install": &*prism_core::checkup::INSTALL_GUIDE,
         "empty": words("web_projects_empty"),
         "where": words("web_projects_where"),
-        "unlisted": words("web_projects_unlisted"),
     })
 }
 
@@ -1111,27 +1110,17 @@ fn shared_folders(root: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Splits the registered local projects into the ones inside `shared` and the ones outside it
-/// (kept off the page on purpose; the page says so).
-fn split_registered(paths: Vec<PathBuf>, shared: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    paths.into_iter().partition(|p| {
-        let c = p.canonicalize().unwrap_or_else(|_| p.clone());
-        shared.iter().any(|s| c.starts_with(s))
-    })
-}
-
-/// The projects the dashboard lists: the registered projects on this computer inside the root or
-/// the home folder, the root itself and its direct subfolders when they are set up. Registered
-/// projects elsewhere are named in `unlisted`, so the page can say why they are not shown.
+/// The projects the dashboard lists: every registered project on this computer, wherever it is
+/// (`--root` only limits where "Add a project" browses), the root itself and its direct
+/// subfolders when they are set up.
 fn projects(root: &Path) -> Value {
     let listed = crate::projrpc::Listed::load();
-    let registered: Vec<PathBuf> = Registry::user()
+    let mut paths: Vec<PathBuf> = Registry::user()
         .list()
         .into_iter()
         .filter(|e| !e.is_remote())
         .map(|e| PathBuf::from(e.path))
         .collect();
-    let (mut paths, outside) = split_registered(registered, &shared_folders(root));
     // Added from the page (Add a project), also from outside the root.
     paths.extend(listed.added.iter().map(PathBuf::from));
     if root.join(".prism").is_dir() {
@@ -1164,7 +1153,6 @@ fn projects(root: &Path) -> Value {
     json!({
         "projects": list,
         "root": root.display().to_string(),
-        "unlisted": outside.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "context_window": prism_core::compaction::DEFAULT_WINDOW,
     })
 }
@@ -1172,22 +1160,6 @@ fn projects(root: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn registered_projects_outside_the_shared_folders_are_named_not_listed() {
-        let t = tempfile::tempdir().unwrap();
-        let root = t.path().join("root");
-        let home = t.path().join("home");
-        let away = t.path().join("away");
-        for d in [&root, &home, &away] {
-            std::fs::create_dir_all(d.join("p")).unwrap();
-        }
-        let shared = vec![root.canonicalize().unwrap(), home.canonicalize().unwrap()];
-        let all = vec![root.join("p"), home.join("p"), away.join("p")];
-        let (inside, outside) = split_registered(all, &shared);
-        assert_eq!(inside, vec![root.join("p"), home.join("p")]);
-        assert_eq!(outside, vec![away.join("p")]);
-    }
 
     #[test]
     fn the_web_app_gets_the_builtin_install_links_and_the_servers_project_folder() {

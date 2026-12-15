@@ -100,6 +100,7 @@ function check(cond, what) {
     check(await web.isChecked(), 'the Web app switch is on');
     check(await page.getByRole('button', { name: 'By IP' }).getAttribute('aria-pressed') === 'true', 'By IP is the recipe');
     await sec.locator('.app-addr-text', { hasText: url }).waitFor();
+    check(await sec.locator('[data-share-note]').innerText().then((t) => /not on an iPhone/.test(t) && /Android/.test(t)), 'Remote access says sharing to Prism does not work on iPhone');
     check(await sec.locator('[data-remote-status=web]').innerText().then((t) => t.includes('Running, serving this page')), 'the status line says it runs here');
     check(await sec.locator('[data-browser="iPhone · Safari"]').isVisible(), 'this phone is listed as a paired browser');
     const sizes = await sec.locator('.app-sec-body button.ui-btn').evaluateAll((bs) => bs.filter((b) => b.offsetParent).map((b) => b.getBoundingClientRect().height));
