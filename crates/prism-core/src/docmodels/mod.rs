@@ -80,6 +80,13 @@ impl Role {
         }
     }
 
+    /// The role's file under a models folder, with the system's own separators.
+    pub fn file_in(self, root: &Path) -> PathBuf {
+        self.rel()
+            .split('/')
+            .fold(root.to_path_buf(), |p, part| p.join(part))
+    }
+
     /// Whether this build of docmill can use the role at all.
     pub fn usable(self) -> bool {
         matches!(self, Role::OcrDetection | Role::OcrRecognition) || docmill::LEARNED_LAYOUT
@@ -465,7 +472,7 @@ pub struct Found {
 /// A default file in `root` counts when it has the pinned size (a cheap check at every
 /// conversion; the SHA-256 is checked when it is downloaded and when a package is built).
 fn default_in(root: &Path, role: Role) -> Option<PathBuf> {
-    let p = root.join(role.rel());
+    let p = role.file_in(root);
     let size = std::fs::metadata(&p).ok().filter(|m| m.is_file())?.len();
     (size == pinned(role).size).then_some(p)
 }
@@ -686,7 +693,7 @@ pub fn plan(places: &Places, customs: &[(Role, Custom)], roles: &[Role]) -> Vec<
                     Some(Plan {
                         role,
                         url: pin.url(),
-                        dest: places.cache.join(role.rel()),
+                        dest: role.file_in(&places.cache),
                         sha256: Some(pin.sha256.to_string()),
                     })
                 }

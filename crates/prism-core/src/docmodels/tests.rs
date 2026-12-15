@@ -11,7 +11,7 @@ fn put(path: &Path, bytes: &[u8]) {
 
 /// A file of the pinned size, so it counts as the default (its content is not checked here).
 fn default_file(root: &Path, role: Role) -> PathBuf {
-    let p = root.join(role.rel());
+    let p = role.file_in(root);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     let f = std::fs::File::create(&p).unwrap();
     f.set_len(pinned(role).size).unwrap();
@@ -23,6 +23,25 @@ fn places(d: &Path) -> Places {
         bundled: vec![d.join("exe/models")],
         cache: d.join("cache"),
     }
+}
+
+#[test]
+fn model_paths_use_the_systems_separators() {
+    // Settings shows these paths; on Windows "models\\tableformer/fast/..." looked broken.
+    let root = Path::new("models");
+    let want: PathBuf = [root, Path::new("tableformer"), Path::new("fast")]
+        .iter()
+        .collect::<PathBuf>()
+        .join("tableformer_fast.safetensors");
+    assert_eq!(Role::Table.file_in(root), want);
+    assert_eq!(
+        Role::Table
+            .file_in(root)
+            .to_string_lossy()
+            .matches('/')
+            .count(),
+        if cfg!(windows) { 0 } else { 3 }
+    );
 }
 
 #[test]
@@ -76,7 +95,7 @@ fn a_role_is_found_in_the_custom_choice_then_the_bundled_folder_then_the_cache()
 fn a_file_of_the_wrong_size_is_not_the_default() {
     let d = tmp();
     let p = places(d.path());
-    put(&p.cache.join(Role::Layout.rel()), b"truncated");
+    put(&Role::Layout.file_in(&p.cache), b"truncated");
     assert_eq!(find(&p, None, Role::Layout).from, Origin::Missing);
 }
 
@@ -208,7 +227,7 @@ fn a_missing_default_is_planned_from_its_pinned_source_and_a_custom_hf_model_wit
     if Role::Table.usable() {
         let table = plans.iter().find(|x| x.role == Role::Table).unwrap();
         assert_eq!(table.sha256.as_deref(), Some(pinned(Role::Table).sha256));
-        assert_eq!(table.dest, p.cache.join(Role::Table.rel()));
+        assert_eq!(table.dest, Role::Table.file_in(&p.cache));
     }
     assert!(
         !plans.iter().any(|x| x.role == Role::OcrDetection),
@@ -266,7 +285,7 @@ mod net {
         Plan {
             role: Role::OcrDetection,
             url: format!("http://127.0.0.1:{port}/org/model/resolve/abc/det.onnx"),
-            dest: d.join("cache").join(Role::OcrDetection.rel()),
+            dest: Role::OcrDetection.file_in(&d.join("cache")),
             sha256: sha.map(|b| {
                 Sha256::digest(b)
                     .iter()
