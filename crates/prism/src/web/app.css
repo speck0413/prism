@@ -721,6 +721,10 @@ dialog#add-project { height: min(640px, calc(100dvh - 64px)); }
 .app-thinking > summary::-webkit-details-marker { display: none; }
 .app-thinking > summary::after { content: '›'; font-size: 18px; line-height: 1; transition: transform 0.15s; }
 .app-thinking[open] > summary::after { transform: rotate(90deg); }
+/* A closed details takes only its summary's row. The browser hides the rest of a closed one itself,
+   but iOS Safari has kept the open height of that hidden part (a blank gap under a folded
+   "Thinking"); taking it out of the layout is the same in every engine. */
+.app-activity:not([open]) > :not(summary), .app-thinking:not([open]) > :not(summary), .app-tool:not([open]) > :not(summary) { display: none; }
 .app-thinking .app-icon-wrap svg { width: 16px; height: 16px; }
 .app-thinktext { padding: 0 var(--ui-space-2) var(--ui-space-2) 28px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ui-text-secondary); font: var(--ui-type-dense); font-style: italic; }
 .app-toolrow { display: flex; align-items: center; gap: var(--ui-space-2); min-height: 32px; padding: 0 var(--ui-space-1); color: var(--ui-text-secondary); }

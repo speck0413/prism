@@ -957,6 +957,42 @@ let page;
     await shot(page, 'chat-thinking-done');
     check(await log.locator('details.app-thinking').count() === thinkingBefore + 1, 'a turn without thinking shows none');
 
+    // A finished turn's activity group: every collapsed thinking or tool row takes its one row, not
+    // the room it would take open (WebKit kept the open height of closed details in a flex column).
+    const think = (n, t) => ({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: t, signature: 's' }], usage: {} } });
+    const longThought = Array.from({ length: 40 }, (_, i) => `Line ${i} of a long thought about the project layout.`).join('\n');
+    const toolSteps = [];
+    ['Bash', 'Read', 'Bash', 'Grep'].forEach((name, i) => {
+      toolSteps.push({ type: 'assistant', message: { content: [{ type: 'tool_use', id: `g${i}`, name, input: name === 'Bash' ? { command: `echo ${i}` } : name === 'Read' ? { file_path: readme } : { pattern: 'x' } }], usage: {} } });
+      toolSteps.push({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: `g${i}`, is_error: false, content: Array.from({ length: 30 }, (_, k) => `out ${k}`).join('\n') }] } });
+    });
+    fs.writeFileSync(`${D}/tools.gap`, lines([think(0, longThought), toolSteps[0], toolSteps[1], think(1, longThought), ...toolSteps.slice(2)]));
+    await box.fill('gap');
+    await box.press('Enter');
+    await log.getByText('done gap').waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor();
+    const gg = log.locator('details.app-activity').last();
+    await gg.locator('summary.app-actsum').click();
+    const rowsOf = () => gg.evaluate((g) => [...g.querySelectorAll('.app-actbody > details')].map((d) => ({ open: d.open, h: d.getBoundingClientRect().height, s: d.querySelector('summary').getBoundingClientRect().height })));
+    const body = () => gg.locator('.app-actbody').evaluate((b) => { const c = getComputedStyle(b); return { h: b.getBoundingClientRect().height, sum: [...b.children].reduce((a, k) => a + k.getBoundingClientRect().height, 0), pad: parseFloat(c.paddingTop) + parseFloat(c.paddingBottom) + parseFloat(c.rowGap) * Math.max(0, b.children.length - 1) }; });
+    const r0 = await rowsOf();
+    check(r0.length >= 4 && r0.every((r) => !r.open), `the finished turn's rows start collapsed (${r0.length})`);
+    check(r0.every((r) => r.h < r.s + 6), `each collapsed row is one row high (${r0.map((r) => Math.round(r.h) + '/' + Math.round(r.s)).join(' ')})`);
+    // The hidden part of a closed details is out of the layout, not just clipped (iOS Safari kept its open height).
+    const hiddenKids = await gg.evaluate((g) => [...g.querySelectorAll('details:not([open])')].flatMap((d) => [...d.children].filter((c) => c.tagName !== 'SUMMARY').map((c) => getComputedStyle(c).display)));
+    check(hiddenKids.length >= 4 && hiddenKids.every((x) => x === 'none'), `the body of a closed row is out of the layout (${hiddenKids.length} bodies)`);
+    const b0 = await body();
+    check(Math.abs(b0.h - (b0.sum + b0.pad)) < 8, `the group is as tall as its rows (${Math.round(b0.h)} vs ${Math.round(b0.sum + b0.pad)})`);
+    await shot(page, 'chat-activity-collapsed');
+    const first = gg.locator('.app-actbody > details').first();
+    await first.locator('summary').click();
+    const r1 = (await rowsOf())[0];
+    check(r1.open && r1.h > r1.s + 100, `an opened thinking row shows its text (${Math.round(r1.h)})`);
+    await first.locator('summary').click();
+    const r2 = (await rowsOf())[0];
+    const b2 = await body();
+    check(!r2.open && r2.h < r2.s + 6 && Math.abs(b2.h - b0.h) < 4, `collapsing it gives the room back (${Math.round(r2.h)}, group ${Math.round(b2.h)} vs ${Math.round(b0.h)})`);
+
     // A usage limit: the chat is held, in the kit's purple (never the red of an error), with its
     // reset words, in the header, the menu and the dashboard; the next message ends the hold.
     const resetsAt = Math.floor(Date.now() / 1000) + 3 * 3600;
