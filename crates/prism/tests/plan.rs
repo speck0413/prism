@@ -161,7 +161,8 @@ fn flow(local: bool) {
     let p2 = std::fs::read_to_string(dir.join("t/prompt.2")).unwrap();
     assert!(p2.contains("where we stopped"), "{p2}");
     if local {
-        // pi cannot resume a session: the conversation so far travels with the message.
+        // This fake pi keeps no session to continue: the conversation so far travels with the
+        // message.
         assert!(
             p3.contains("a notes app") && p3.contains("[1] A tag is written"),
             "{p3}"

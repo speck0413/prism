@@ -3138,6 +3138,82 @@ fn a_switch_from_haiku_to_a_pi_model_starts_fresh_on_pi_and_says_so() {
     r.close();
 }
 
+/// The value after `flag` in pi call `n`'s arguments.
+fn pi_flag(t: &T, n: usize, flag: &str) -> Option<String> {
+    let a = pi_argv(t, n);
+    a.iter().position(|x| x == flag).map(|i| a[i + 1].clone())
+}
+
+#[test]
+fn pi_turns_of_a_topic_continue_one_pi_session_and_a_lost_one_hands_over_the_messages() {
+    let t = pi_project(false);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let start = |r: &mut Rpc, chat: &str| {
+        r.call(
+            "session.start",
+            json!({"path": p, "chat": chat, "model": "qwen4"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let send = |r: &mut Rpc, id: &str, text: &str, n: usize| {
+        r.call("session.send", json!({"path": p, "id": id, "text": text}));
+        poll("the pi call", || {
+            (!tfile(&t, &format!("pi-argv.{n}")).is_empty()).then_some(())
+        });
+        t.wait_status(&t.proj(), id, "idle");
+    };
+    let id = start(&mut r, "new");
+    send(&mut r, &id, "one", 1);
+    let sessions = t.p("state/pi-sessions");
+    assert_eq!(
+        pi_flag(&t, 1, "--session-dir"),
+        Some(sessions.display().to_string())
+    );
+    assert_eq!(pi_flag(&t, 1, "--session"), None, "a new session");
+    // The next message continues pi's own session: the file of the id pi reported.
+    send(&mut r, &id, "two", 2);
+    let file = sessions.join("0_pi-1.jsonl").display().to_string();
+    assert_eq!(pi_flag(&t, 2, "--session").as_deref(), Some(file.as_str()));
+    assert!(!tfile(&t, "pi-stdin.2").contains("Earlier in this conversation"));
+    // The chat closed and opened again still continues it.
+    let chat = r.call("chats", json!({"path": p}))["chats"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    let id = start(&mut r, &chat);
+    send(&mut r, &id, "three", 3);
+    assert_eq!(pi_flag(&t, 3, "--session").as_deref(), Some(file.as_str()));
+    // A session pi no longer has: a new one, handed the topic's latest messages.
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    std::fs::remove_file(&file).unwrap();
+    let id = start(&mut r, &chat);
+    send(&mut r, &id, "four", 4);
+    assert_eq!(pi_flag(&t, 4, "--session"), None);
+    let prompt = tfile(&t, "pi-stdin.4");
+    assert!(
+        prompt.contains("[Earlier in this conversation]")
+            && prompt.contains("User: one\n\nAssistant: pi says hi")
+            && prompt.contains("User: three\n\nAssistant: pi says hi")
+            && prompt.ends_with("[New message]\nfour"),
+        "{prompt}"
+    );
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
 // ---- tiered fallback in a chat: the holder asks before it moves to the next harness ----
 
 /// A fake `agy` (stream-json in and out): logs its arguments and stdin, answers "agy says hi".

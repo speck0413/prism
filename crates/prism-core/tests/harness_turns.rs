@@ -80,7 +80,9 @@ fn chat_and_run_through_discovered_routes() {
         let ws = Workspace::at(tmp.path());
         prism_core::init::init(tmp.path()).unwrap();
         let bin = tmp.path().join(h);
-        fs::write(&bin,format!("#!/bin/sh\n{SERVE}echo \"$* $CODEX_HOME\" >> args\nmsg=$(cat)\necho '{start}'\ncase $msg in *wait*) exec sleep 15;; esac\necho '{finish}'\n")).unwrap();
+        // pi keeps the session it starts in the folder it is given (a resumed call names its file).
+        let keep = r#"p=; for a; do [ "$p" = --session-dir ] && mkdir -p "$a" && : > "$a/0_s1.jsonl"; p=$a; done"#;
+        fs::write(&bin,format!("#!/bin/sh\n{SERVE}{keep}\necho \"$* $CODEX_HOME\" >> args\nmsg=$(cat)\necho '{start}'\ncase $msg in *wait*) exec sleep 15;; esac\necho '{finish}'\n")).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         std::env::set_var(format!("PRISM_{}_BIN", h.to_uppercase()), &bin);
         let mut cfg = Config::default();

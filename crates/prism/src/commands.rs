@@ -1443,7 +1443,8 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
                 chat.limits = Default::default();
             }
             let backend = chat.rl.setup.backend(Some(&chat.backend))?;
-            if !backend.capabilities().resume {
+            let sid = chat.sid.lock().unwrap().clone();
+            if !backend.capabilities().resume || !backend.can_continue(&sid, None) {
                 // A stateless backend needs the request again to know what to finish.
                 chat.succeeded.store(false, Ordering::SeqCst);
                 if resume {

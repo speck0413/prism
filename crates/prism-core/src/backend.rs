@@ -141,6 +141,13 @@ pub trait Backend: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     /// Start one turn; events stream over the handle, and one dispatch record is written.
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle>;
+    /// Whether `session` can be continued (up to message `at`, when given); only asked when the
+    /// backend can resume at all. A backend that keeps its sessions where they can be lost says
+    /// no when the session is gone, so the caller starts fresh and hands over the conversation.
+    fn can_continue(&self, session: &str, at: Option<&str>) -> bool {
+        let _ = (session, at);
+        true
+    }
     /// Start a live session. Only called when `live_input` is true; use
     /// [`crate::session::start`], which falls back to queued turns for other backends.
     fn start_session(&self, req: &SessionRequest) -> Result<SessionHandle> {
@@ -282,6 +289,9 @@ impl Backend for Slotted {
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
         let (inner, req) = (self.inner.clone(), req.clone());
         crate::reach::in_turn(&self.key, self.inner.name(), move || inner.start_turn(&req))
+    }
+    fn can_continue(&self, session: &str, at: Option<&str>) -> bool {
+        self.inner.can_continue(session, at)
     }
     fn provider(&self) -> Option<&str> {
         self.inner.provider()
@@ -460,12 +470,15 @@ pub fn provider_of(config: &Config, name: &str) -> Option<&'static str> {
     provider_for_kind(&kind_of(config, name))
 }
 
-/// A backend that keeps no session (pi) cannot continue one: the call starts a new conversation
-/// instead, and the caller points its first message at the earlier messages. Every client (the
-/// holder, the desktop app, the terminal) decides it here, before [`preflight`]. True when a
-/// session id was dropped.
+/// A session the backend cannot continue (it keeps none, or the one named is gone): the call
+/// starts a new conversation instead, and the caller hands its first message the earlier
+/// messages. Every client (the holder, the desktop app, the terminal) decides it here, before
+/// [`preflight`]. True when a session id was dropped.
 pub fn drop_unresumable(backend: &dyn Backend, spec: &mut CallSpec) -> bool {
-    if spec.resume.is_none() || backend.capabilities().resume {
+    let Some(id) = spec.resume.as_deref() else {
+        return false;
+    };
+    if backend.capabilities().resume && backend.can_continue(id, spec.resume_at.as_deref()) {
         return false;
     }
     spec.resume = None;

@@ -433,7 +433,7 @@ wins over both, and when it is set the preferences folder is its `prefs` subfold
 A model can be another agent, so a cheap local model is a name away.
 `haiku`, `sonnet` and `opus` need no entry. Any other name comes from a `[models.<name>]` table,
 and a model setting (an agent file, `[route]`, `model`) that names one runs on that
-entry's backend; the dispatch record's `backend` is the entry's name. A rung that cannot resume (pi) starts every attempt afresh.
+entry's backend; the dispatch record's `backend` is the entry's name. A rung that cannot resume starts every attempt afresh.
 
 **`backend = "claude"` with a `base_url`** runs the same Claude Code CLI, with the same hooks, write
 guard, sandbox settings and tools, against a server that speaks Anthropic's `/v1/messages`. The call
@@ -448,7 +448,9 @@ variables. Claude Code's own prompt is large (about 20k tokens) and assumes a 20
 small local models handle badly: that is what the pi backend is for.
 
 **`backend = "pi"`** runs `pi --mode json` headless in the workspace: the task prompt on stdin,
-`--no-session`, no extensions, skills, MCP or project context files, the prism's system prompt,
+its sessions kept in `<state>/pi-sessions` (`--session-dir`; a resumed call names the session's
+file with `--session`, a fork `--fork`, never a bare id, which could make pi ask on stdin), no
+extensions, skills, MCP or project context files, the prism's system prompt,
 and pi's own tool names for the call's tools. Either `base_url` (an OpenAI-compatible server; the
 prism writes a one-provider pi configuration under `.prism/tmp/pi/<name>/` and points
 `PI_CODING_AGENT_DIR` at it, so nothing of the user's pi setup leaks in) or `provider` (a provider of
@@ -1432,8 +1434,8 @@ and `msg` (the backend's id of the turn's last assistant message: Claude's strea
 - **How the session continues.** Claude: the next session forks the turn before N with
   `--resume <session> --resume-session-at <msg> --fork-session --session-id <new>` (verified on
   claude 2.1.341; `--resume-session-at` is a hidden flag, the old session stays as it was); the
-  structured ids only, never prose. Anything else (pi chats are stateless per turn: `--no-session`,
-  or no message id): a fresh session whose next message carries the topic's latest messages, as many as fit in a
+  structured ids only, never prose. Anything else (pi cannot stop at a message, or no message
+  id): a fresh session whose next message carries the topic's latest messages, as many as fit in a
   tenth of the model's window, and says where the older ones are (`earlier-messages.md`).
 - **Branch from here.** `Editor::branch_chat` makes a new chat (`<name> (branch)`) with the topic's
   messages up to N and their answers and a note line; the original is untouched. The new thread's

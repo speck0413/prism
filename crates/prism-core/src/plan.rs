@@ -8,7 +8,7 @@
 //! is shown as plain text.
 //!
 //! A plan is saved after every message in `.prism/plans/<id>/plan.json`, so it can be stopped
-//! and resumed; backends that cannot resume a session get the whole conversation each turn.
+//! and resumed; a backend that cannot continue the session gets the whole conversation instead.
 
 use crate::templates;
 use crate::workspace::Workspace;
@@ -1594,7 +1594,12 @@ fn ask(
     }
     // The backend a model of your own brings (a local model on pi) is the one that runs it.
     let backend = setup.backend(Some(&req.spec.backend)).unwrap_or(backend);
-    let resume = resume && backend.capabilities().resume;
+    // One it cannot continue (pi's session is gone) gets the whole conversation instead.
+    let resume =
+        resume && backend.capabilities().resume && backend.can_continue(&plan.session, None);
+    if !resume {
+        req.spec.resume = None;
+    }
     // Prism counts its own numbered lines and says so: the agent cannot see how big the spec has
     // grown, and a new app's spec has a size it should stay in.
     let message = if plan.mode == Mode::New && !plan.lines.is_empty() && !message.is_empty() {

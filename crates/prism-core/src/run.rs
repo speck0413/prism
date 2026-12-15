@@ -1057,8 +1057,11 @@ fn run_locked(
                     fixing_review = true;
                     let backend =
                         crate::backend::name_for(cfg, Some(&rung.model), agent.backend.as_deref());
+                    let backend = setup.backend(Some(backend))?;
+                    // One it cannot continue (pi's session is gone) starts fresh with the task.
                     if !state.session_id.is_empty()
-                        && setup.backend(Some(backend))?.capabilities().resume
+                        && backend.capabilities().resume
+                        && backend.can_continue(&state.session_id, None)
                     {
                         resume = Some((state.session_id.clone(), state.session_model.clone()));
                     }

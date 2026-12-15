@@ -100,13 +100,30 @@ impl PiCli {
         crate::settings::Levels::of_entry("pi", &e.base_url, &e.thinking_format)
     }
 
-    /// The arguments of `pi` (the prompt is sent on stdin).
+    /// The arguments of `pi` (the prompt is sent on stdin). pi keeps its sessions in
+    /// [`sessions_dir`]; a call that resumes names the session's file (an id alone could make pi
+    /// ask on stdin), forked for a call that must leave it as it was.
     fn args(&self, spec: &crate::backend::CallSpec) -> Vec<String> {
+        self.args_in(spec, &sessions_dir())
+    }
+
+    fn args_in(&self, spec: &crate::backend::CallSpec, dir: &std::path::Path) -> Vec<String> {
         let s = |v: &str| v.to_string();
         let mut a = vec![
             s("--mode"),
             s("json"),
-            s("--no-session"),
+            s("--session-dir"),
+            dir.display().to_string(),
+        ];
+        if let Some(file) = spec.resume.as_deref().and_then(|id| session_file(dir, id)) {
+            let flag = if spec.fork_session {
+                "--fork"
+            } else {
+                "--session"
+            };
+            a.extend([s(flag), file.display().to_string()]);
+        }
+        a.extend([
             s("--offline"),
             s("--no-context-files"),
             s("--no-extensions"),
@@ -122,7 +139,7 @@ impl PiCli {
             },
             s("--model"),
             spec.model.clone(),
-        ];
+        ]);
         let thinking = self.thinking(spec);
         if !thinking.is_empty() {
             a.extend([s("--thinking"), thinking]);
@@ -240,8 +257,14 @@ impl Backend for PiCli {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             cost: true,
+            resume: true,
             ..Capabilities::default()
         }
+    }
+
+    /// pi continues a session it still has, and only as a whole: it cannot stop at a message.
+    fn can_continue(&self, session: &str, at: Option<&str>) -> bool {
+        at.is_none() && session_file(&sessions_dir(), session).is_some()
     }
 
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
@@ -259,6 +282,10 @@ impl Backend for PiCli {
         let call_tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
         let mut writable = self.profile_dirs();
         writable.push(call_tmp.dir().to_path_buf());
+        let sessions = sessions_dir();
+        std::fs::create_dir_all(&sessions)
+            .with_context(|| format!("creating {}", sessions.display()))?;
+        writable.push(sessions);
         let mut sandbox = AgentSandbox::resolve(&cfg, &spec.ws, &spec.hide, &writable)
             .map_err(anyhow::Error::new)?;
         if spec.meta.read_only {
@@ -390,6 +417,29 @@ fn npm_shim_script(text: &str) -> Option<String> {
         })
         .rfind(|rest| rest.ends_with(".js") || rest.ends_with(".mjs") || rest.ends_with(".cjs"))
         .map(String::from)
+}
+
+/// The folder pi keeps the prism's sessions in, one file each (`<time>_<id>.jsonl`): in the
+/// prism's own state folder, so they outlive the call's scratch folder and a restart.
+pub fn sessions_dir() -> std::path::PathBuf {
+    crate::registry::state_dir().join("pi-sessions")
+}
+
+/// The file of session `id` in `dir`.
+fn session_file(dir: &std::path::Path, id: &str) -> Option<std::path::PathBuf> {
+    if id.is_empty() {
+        return None;
+    }
+    let end = format!("_{id}.jsonl");
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(&end))
+        })
 }
 
 /// What the stream so far adds up to; one process, one reader thread, so one of these per call.
@@ -618,16 +668,8 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn pi_gets_the_model_and_its_thinking_level_but_never_an_effort_flag() {
-        let mut entry = crate::config::ModelEntry {
-            backend: "pi".into(),
-            base_url: "http://127.0.0.1:1/v1".into(),
-            ..Default::default()
-        };
-        entry.thinking = "high".into();
-        let pi = PiCli::new("qwen4", &entry, &Default::default());
-        let spec = crate::backend::CallSpec {
+    fn spec() -> crate::backend::CallSpec {
+        crate::backend::CallSpec {
             ws: crate::workspace::Workspace::at("/w"),
             backend: "qwen4".into(),
             model: "qwen4-35b".into(),
@@ -656,7 +698,19 @@ mod tests {
             hide: vec![],
             // No level chosen: the entry's own thinking.
             effort: String::new(),
+        }
+    }
+
+    #[test]
+    fn pi_gets_the_model_and_its_thinking_level_but_never_an_effort_flag() {
+        let mut entry = crate::config::ModelEntry {
+            backend: "pi".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            ..Default::default()
         };
+        entry.thinking = "high".into();
+        let pi = PiCli::new("qwen4", &entry, &Default::default());
+        let spec = spec();
         let a = pi.args(&spec);
         let at = |a: &[String], f: &str| {
             a.iter()
@@ -698,6 +752,43 @@ mod tests {
             let a = onoff.args(&chosen);
             assert_eq!(a[at(&a, "--thinking") + 1], sent, "{level}");
         }
+    }
+
+    #[test]
+    fn pi_continues_the_session_file_of_the_id_it_reported() {
+        let entry = crate::config::ModelEntry {
+            backend: "pi".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            ..Default::default()
+        };
+        let pi = PiCli::new("qwen4", &entry, &Default::default());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("2026-12-15T10-00-00-000Z_s1.jsonl");
+        std::fs::write(&file, "").unwrap();
+        let mut spec = spec();
+        let flag = |a: &[String], f: &str| a.iter().position(|x| x == f).map(|i| a[i + 1].clone());
+        // A new conversation: kept in the folder, no session named.
+        let a = pi.args_in(&spec, dir.path());
+        assert_eq!(
+            flag(&a, "--session-dir"),
+            Some(dir.path().display().to_string())
+        );
+        assert_eq!(flag(&a, "--session"), None);
+        assert!(!a.iter().any(|x| x == "--no-session"), "{a:?}");
+        // The next turn names the session's file (an id alone could make pi ask on stdin).
+        spec.resume = Some("s1".into());
+        let a = pi.args_in(&spec, dir.path());
+        assert_eq!(flag(&a, "--session"), Some(file.display().to_string()));
+        // A call that must leave it as it was forks it.
+        spec.fork_session = true;
+        let a = pi.args_in(&spec, dir.path());
+        assert_eq!(flag(&a, "--fork"), Some(file.display().to_string()));
+        assert_eq!(flag(&a, "--session"), None);
+        // A session that is gone: a new one.
+        spec.fork_session = false;
+        spec.resume = Some("gone".into());
+        let a = pi.args_in(&spec, dir.path());
+        assert_eq!(flag(&a, "--session"), None);
     }
 
     fn run(lines: &[&str]) -> Vec<Event> {
