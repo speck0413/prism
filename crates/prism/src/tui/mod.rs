@@ -12,6 +12,7 @@ mod chats;
 mod commands;
 mod context_view;
 mod dashboard;
+mod docmodels_view;
 mod frame;
 mod remote;
 mod remote_view;

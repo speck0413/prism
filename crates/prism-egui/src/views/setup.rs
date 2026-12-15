@@ -30,6 +30,8 @@ pub enum Section {
     Folders,
     /// This computer's web app and remote control (needs no project).
     Remote,
+    /// The models that read attached documents on this computer (needs no project).
+    DocModels,
     Options,
 }
 
@@ -49,6 +51,7 @@ impl Section {
         }
         v.push(Section::Folders);
         v.push(Section::Remote);
+        v.push(Section::DocModels);
         v.push(Section::Options);
         v
     }
@@ -64,6 +67,7 @@ impl Section {
             Section::Models => "Model versions",
             Section::Folders => "Folders",
             Section::Remote => "Remote access",
+            Section::DocModels => "Document models",
             Section::Options => "Options",
         }
     }
@@ -79,6 +83,7 @@ impl Section {
             Section::Models => Icon::Memory,
             Section::Folders => Icon::FolderOpen,
             Section::Remote => Icon::Cloud,
+            Section::DocModels => Icon::File,
             Section::Options => Icon::Settings,
         }
     }
@@ -94,6 +99,7 @@ impl Section {
             Section::Models => "A family name such as \"haiku\" always follows the newest model of that family. Pinning fixes it to one exact model.",
             Section::Folders => "The sandbox lets the agent change files only in this project. Here you can let it change another folder too, for one turn, this session, or always for this project.",
             Section::Remote => "This computer's own settings: whether it serves the web app for your phone and remote control, and how they are reached.",
+            Section::DocModels => "The models that read scanned pages, page layout and tables in attached documents, on this computer. Prism downloads them only when you press Download.",
             Section::Options => "How Prism looks and what it shows.",
         }
     }
@@ -172,6 +178,9 @@ pub struct SetupState {
     skill_name: String,
     skill_desc: String,
     ext_name: String,
+    /// Document models: the role whose custom model is being typed, and the text.
+    pub(crate) docm_edit: Option<prism_core::docmodels::Role>,
+    pub(crate) docm_draft: String,
 }
 
 impl App {
@@ -504,6 +513,9 @@ impl App {
             if self.setup.section == Section::Remote {
                 self.remote_page(ui);
             }
+            if self.setup.section == Section::DocModels {
+                self.doc_models_section(ui);
+            }
             return;
         };
         // Copy what the forms need so the forms can borrow `self` mutably.
@@ -592,6 +604,12 @@ impl App {
                         ]
                         .iter()
                         .any(|k| k.contains(q.as_str())),
+                        Section::DocModels => [
+                            "document", "ocr", "scan", "layout", "table", "model", "download",
+                            "hugging",
+                        ]
+                        .iter()
+                        .any(|k| k.contains(q.as_str()) || q.contains(k)),
                         Section::Options => [
                             "theme",
                             "dark",
@@ -645,6 +663,7 @@ impl App {
                             Section::Models => self.models_section(ui, &default_model),
                             Section::Folders => self.folders_section(ui),
                             Section::Remote => self.remote_section(ui),
+                            Section::DocModels => self.doc_models_section(ui),
                             Section::Options => self.appearance_section(ui),
                         }
                     });

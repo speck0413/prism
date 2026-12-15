@@ -5,6 +5,7 @@ pub mod commitfirst;
 pub mod connect;
 pub mod context;
 pub mod dashboard;
+pub mod docmodels;
 pub mod files;
 pub mod first_run;
 pub mod models;

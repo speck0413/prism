@@ -1576,6 +1576,33 @@ fn a_sandbox_that_cannot_start_shows_a_red_card_and_r_runs_it_without_once() {
 // ---------------------------------------------------------------- remote access
 
 #[test]
+fn document_models_show_each_role_and_take_your_own_file() {
+    let mut t = T::new();
+    let mine = t.path("my-layout.safetensors");
+    std::fs::write(&mine, b"mine").unwrap();
+    t.key(KeyCode::F(4));
+    t.app.select_section(Section::DocModels);
+    t.assert_frame("Text detection (OCR): Missing");
+    t.assert_frame("Page layout: Missing");
+    t.assert_frame("Table structure: Missing");
+    t.assert_frame("Download all missing");
+    t.assert_frame("348 MB · Enter");
+    t.assert_frame("Enter download  c your own model");
+    t.shot("document-models");
+    t.app.setup.focus("layout");
+    t.key(KeyCode::Char('c'));
+    t.type_text(&mine.display().to_string());
+    t.key(KeyCode::Enter);
+    t.assert_frame("Page layout: Your model");
+    t.assert_frame("no checksum");
+    let prefs = std::fs::read_to_string(t.path("state/prefs/prism.toml")).unwrap();
+    assert!(prefs.contains("[documents]"), "{prefs}");
+    t.app.setup.focus("layout");
+    t.key(KeyCode::Char('u'));
+    t.assert_frame("Page layout: Missing");
+}
+
+#[test]
 fn remote_access_starts_stops_and_changes_the_recipe_here() {
     let mut t = T::new();
     let port = {

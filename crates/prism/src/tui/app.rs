@@ -161,6 +161,8 @@ pub enum Section {
     Options,
     /// This computer's web app, and how another computer controls this one.
     Remote,
+    /// The models that read attached documents on this computer.
+    DocModels,
 }
 
 /// Something the terminal loop must do for the app because it needs the whole terminal.

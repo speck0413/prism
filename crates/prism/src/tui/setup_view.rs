@@ -16,7 +16,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 /// The order of the ribbon and of the desktop app: Memory first.
-const SECTIONS: [(Section, &str); 9] = [
+const SECTIONS: [(Section, &str); 10] = [
     (Section::Checkup, "Check setup"),
     (Section::Memory, "Rules we keep"),
     (Section::Mcp, "MCP servers"),
@@ -25,6 +25,7 @@ const SECTIONS: [(Section, &str); 9] = [
     (Section::Extensions, "Extensions"),
     (Section::Models, "Models"),
     (Section::Remote, "Remote access"),
+    (Section::DocModels, "Document models"),
     (Section::Options, "Options"),
 ];
 
@@ -43,6 +44,7 @@ fn about(s: Section) -> &'static str {
             "A family name such as \"haiku\" follows the newest model; pinning fixes one."
         }
         Section::Remote => "This computer's own: the phone web app, and controlling this computer from another one.",
+        Section::DocModels => "The models that read scanned pages, layout and tables, on this computer; downloaded only when you press Enter.",
         Section::Options => "How Prism looks and what it shows.",
     }
 }
@@ -130,6 +132,12 @@ impl SetupState {
         self.confirm = Some(key.to_string());
     }
 
+    /// Ask for a line of text for `key` (a Remote access port, a document model).
+    pub(super) fn ask_text(&mut self, key: &str) {
+        self.prompt_key = Some(key.to_string());
+        self.prompt = Some(Input::default());
+    }
+
     pub(super) fn ask_port(&mut self, key: &str) {
         self.prompt_key = Some(key.to_string());
         self.prompt = Some(Input::default());
@@ -137,6 +145,11 @@ impl SetupState {
 
     /// The rows of the selected list from the last settings.
     fn rebuild(&mut self) {
+        if self.section == Section::DocModels {
+            self.rows = super::docmodels_view::rows(&prism_core::docmodels::status());
+            self.sel = self.sel.min(self.rows.len().saturating_sub(1));
+            return;
+        }
         if self.section == Section::Remote {
             self.rows = self
                 .remote
@@ -209,7 +222,7 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
     match section {
         // Built from prism_core::checkup by the app (it needs the folder); Remote access from
         // the overview.
-        Section::Checkup | Section::Remote => Vec::new(),
+        Section::Checkup | Section::Remote | Section::DocModels => Vec::new(),
         Section::Mcp => st
             .mcp
             .iter()
@@ -365,6 +378,7 @@ fn section_name(s: Section) -> &'static str {
         Section::Models => "models",
         Section::Options => "options",
         Section::Remote => "remote",
+        Section::DocModels => "docmodels",
     }
 }
 
@@ -378,6 +392,7 @@ fn add_hint(s: Section) -> Option<&'static str> {
         Section::Memory => "Remember: a one-line fact",
         Section::Checkup => "Check command (for example: npm test)",
         Section::Remote => "Port (a number from 1024 to 65535), Enter saves, Esc cancels",
+        Section::DocModels => super::docmodels_view::HINT,
         Section::Models | Section::Options => return None,
     })
 }
@@ -394,6 +409,7 @@ impl App {
                     let text = input.take();
                     self.setup.prompt = None;
                     match self.setup.prompt_key.take() {
+                        Some(key) if key.starts_with("docm:") => self.docmodels_set(&key, &text),
                         Some(key) => self.remote_port(&key, &text),
                         None => self.setup_add(text.trim()),
                     }
@@ -416,6 +432,9 @@ impl App {
             return;
         }
         if self.setup.section == Section::Remote && self.remote_key(k.code) {
+            return;
+        }
+        if self.setup.section == Section::DocModels && self.docmodels_key(k.code) {
             return;
         }
         let s = &mut self.setup;
@@ -609,6 +628,10 @@ impl App {
     }
 
     pub(super) fn draw_setup(&mut self, f: &mut Frame, area: Rect) {
+        // A download moves on its own: its rows are read at every frame.
+        if self.setup.section == Section::DocModels && self.setup.prompt.is_none() {
+            self.setup.rebuild_rows();
+        }
         let th = self.theme;
         let show_models = self.setup.show_models();
         let s = &self.setup;
@@ -721,7 +744,7 @@ impl App {
             .map(|r| r.label.chars().count())
             .max()
             .unwrap_or(18)
-            .clamp(18, 30.min((w / 2).max(18)));
+            .clamp(18, 40.min((w / 2).max(18)));
         for (i, r) in s.rows.iter().enumerate().skip(skip).take(h) {
             let style = if i == s.sel { th.selected() } else { th.text() };
             let text = if r.key == "theme" {
@@ -739,7 +762,7 @@ impl App {
                 // The options are sentences ("Workflow: Full review"), not names: they keep it all.
                 let lw = if s.section == Section::Options {
                     r.label.chars().count().max(18)
-                } else if s.section == Section::Remote {
+                } else if matches!(s.section, Section::Remote | Section::DocModels) {
                     // Addresses and codes are values to read in full; the help column lines up after them.
                     remote_w
                 } else {
@@ -762,6 +785,7 @@ impl App {
             Section::Models => "↑↓ item  p pin  u unpin  R reload all",
             Section::Options => "↑↓ item  Enter or Space toggle  R reload all",
             Section::Remote => super::remote_view::KEYS,
+            Section::DocModels => super::docmodels_view::KEYS,
             _ => "↑↓ item  a add  d remove  R reload all",
         };
         let foot = rows[1];

@@ -4117,3 +4117,51 @@ fn a_build_on_uncommitted_changes_asks_first_and_stops_again_for_an_edit_made_wh
         "My changes before Prism's work\nlater.md"
     );
 }
+
+#[test]
+fn settings_document_models_show_each_role_and_take_a_custom_file() {
+    let env = Env::new();
+    env.init_workspace();
+    env.sign_in();
+    // An empty model cache, not this computer's; no models beside the test program.
+    std::env::set_var("PRISM_MODELS_CACHE", env.path("models-cache"));
+    let mine = env.path("my-table.safetensors");
+    std::fs::write(&mine, b"mine").unwrap();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::K);
+    h.run_ok();
+    h.event(egui::Event::Text("Settings: Document models".into()));
+    h.run_ok();
+    click(&mut h, "Run command Settings: Document models");
+    wait_until(&mut h, "the roles", |h| has(h, "Table structure"));
+    for role in [
+        "Text detection (OCR)",
+        "Text recognition (OCR)",
+        "Page layout",
+    ] {
+        assert!(has(&h, role), "{role}");
+    }
+    assert!(has(&h, "Missing"));
+    assert!(has(&h, "Download the missing models (348 MB)"));
+    assert!(
+        has(&h, "Download Page layout"),
+        "each missing role offers its download"
+    );
+    shot(&mut h, "settings-document-models");
+    click(&mut h, "Use my own model for Table structure");
+    h.run_ok();
+    type_into(
+        &mut h,
+        "Custom model for Table structure",
+        &mine.display().to_string(),
+    );
+    click(&mut h, "Save");
+    wait_until(&mut h, "the custom file", |h| has(h, "Your model"));
+    assert!(has(&h, "Your own model, used as given (no checksum)."));
+    let text = std::fs::read_to_string(prism_core::userprefs::user_file()).unwrap();
+    assert!(text.contains("[documents]"), "{text}");
+    click(&mut h, "Use the default for Table structure");
+    wait_until(&mut h, "back to the default", |h| !has(h, "Your model"));
+    std::env::remove_var("PRISM_MODELS_CACHE");
+}

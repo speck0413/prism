@@ -102,6 +102,13 @@ pub const CMDS: &[CmdDef] = &[
         "",
     ),
     d(
+        Cmd::Section(Section::DocModels),
+        Ribbon::Settings,
+        0,
+        "Document models",
+        "",
+    ),
+    d(
         Cmd::Section(Section::Options),
         Ribbon::Settings,
         0,
