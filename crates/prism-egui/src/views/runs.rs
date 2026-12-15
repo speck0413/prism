@@ -326,6 +326,10 @@ impl App {
         if request.is_empty() || self.runs.started.is_some() {
             return;
         }
+        // The person's uncommitted changes are committed first (or the run is cancelled).
+        if !self.clean_to_start(crate::views::commitfirst::Start::Run) {
+            return;
+        }
         let check = Some(self.runs.check.trim().to_string()).filter(|c| !c.is_empty());
         self.log(format!("starting a run: {request}"));
         self.run_begins();
@@ -790,6 +794,7 @@ impl App {
         }
         let t = *theme::current(ui.ctx());
         // Needs you first, then the run box.
+        self.commit_first_card(ui, &t, crate::views::commitfirst::Start::Run);
         self.needs_you_card(ui, &t);
         self.run_box(ui, &t);
         if self.runs.history.records.is_empty() {

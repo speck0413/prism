@@ -265,6 +265,8 @@ pub struct App {
     /// The sidebar's chat tree: what is open inline under a row.
     pub(crate) tree: crate::tree::TreeState,
     pub(crate) runs: RunsState,
+    /// A run or build that did not start on uncommitted changes, until committed or cancelled.
+    pub(crate) commit_first: Option<crate::views::commitfirst::CommitFirst>,
     pub(crate) plan: PlanState,
     pub(crate) board: crate::views::board::BoardState,
     pub(crate) files: crate::views::files::FilesState,
@@ -341,6 +343,7 @@ impl App {
             chat: ChatState::default(),
             tree: Default::default(),
             runs: RunsState::default(),
+            commit_first: None,
             plan: PlanState::default(),
             board: Default::default(),
             files: Default::default(),

@@ -1,6 +1,7 @@
 pub mod board;
 pub mod cards;
 pub mod chat;
+pub mod commitfirst;
 pub mod connect;
 pub mod context;
 pub mod dashboard;

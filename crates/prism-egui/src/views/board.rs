@@ -88,6 +88,7 @@ impl App {
         if let Some(n) = &self.board.notice {
             help(ui, n);
         }
+        self.commit_first_card(ui, &t, crate::views::commitfirst::Start::Build);
         // The groups: every plan, or one.
         if b.groups.len() > 1 {
             let mut opts = vec![("All".to_string(), "Group: all".to_string())];

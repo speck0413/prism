@@ -55,6 +55,9 @@ pub(crate) enum Dlg {
     },
 }
 
+/// Starts a build's error that is the uncommitted-files refusal (the files follow, one a line).
+const UNCOMMITTED_MARK: &str = "\u{1}uncommitted\n";
+
 #[derive(Default)]
 pub struct CardsState {
     /// The conversation shows instead of the cards.
@@ -203,6 +206,7 @@ impl App {
             help(ui, &n);
         }
         ui.add_space(4.0);
+        self.commit_first_card(ui, t, crate::views::commitfirst::Start::Build);
         self.build_sync(ui.ctx());
         if ui.input(|i| i.smooth_scroll_delta != Vec2::ZERO) {
             self.plan.cards.scrolled = Some(std::time::Instant::now());
@@ -731,6 +735,10 @@ impl App {
         let Some(id) = self.plan.plan.as_ref().map(|p| p.id.clone()) else {
             return;
         };
+        // The person's uncommitted changes are committed first (or the build is cancelled).
+        if !self.clean_to_start(crate::views::commitfirst::Start::Build) {
+            return;
+        }
         let ctl = prism_core::build::Ctl::new();
         self.plan.cards.build = Some(ctl.clone());
         self.plan.cards.notice = None;
@@ -742,16 +750,32 @@ impl App {
                 let mut runner = prism_core::build::make_runner(&ws)?;
                 prism_core::build::build(&ws, &id, &mut *runner, &ctl, over)
             })();
-            bus.send(Msg::Plan(
-                0,
-                PlanMsg::BuildEnded(r.map_err(|e| format!("{e:#}"))),
-            ));
+            // Stopped before a card on files nobody committed: the card asks to commit them.
+            let r = r.map_err(|e| match prism_core::gitguard::refusal(&e) {
+                Some(u) => format!("{UNCOMMITTED_MARK}{}", u.files.join("\n")),
+                None => format!("{e:#}"),
+            });
+            bus.send(Msg::Plan(0, PlanMsg::BuildEnded(r)));
         });
     }
 
     pub(crate) fn on_build_ended(&mut self, r: Result<prism_core::build::End, String>) {
         use prism_core::build::End;
         self.plan.cards.build = None;
+        if let Err(e) = &r {
+            if let Some(files) = e.strip_prefix(UNCOMMITTED_MARK) {
+                let files = files.lines().map(String::from).collect();
+                self.commit_first = Some(crate::views::commitfirst::CommitFirst::new(
+                    crate::views::commitfirst::Start::Build,
+                    files,
+                ));
+                self.plan.cards.notice = Some(
+                    "The build stopped before the next card: some files have changes nobody committed."
+                        .into(),
+                );
+                return;
+            }
+        }
         self.plan.cards.notice = Some(match r {
             Ok(End::Finished) => "The build is finished: every card is done.".to_string(),
             Ok(End::Stopped) => "The build is stopped. Resume build carries on from the first card that is not done.".to_string(),

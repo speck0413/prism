@@ -3925,3 +3925,195 @@ fn a_long_run_history_folds_its_oldest_calls_and_the_totals_fold_away() {
             .is_none()
     });
 }
+
+// ---- Uncommitted changes: nothing starts on them ------------------------------------------
+
+/// Commit the project as it is now (Prism's folder left out), so later edits are the person's.
+fn commit_project(root: &std::path::Path) {
+    std::fs::write(root.join(".gitignore"), ".prism/\n").unwrap();
+    git_in(root, &["init", "-q"]);
+    git_in(root, &["config", "user.name", "Person"]);
+    git_in(root, &["config", "user.email", "person@example.com"]);
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-q", "-m", "start"]);
+}
+
+fn last_commit(root: &std::path::Path) -> String {
+    let o = std::process::Command::new("git")
+        .args(["log", "-1", "--format=%s", "--name-only"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    text.lines()
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_run_on_uncommitted_changes_asks_to_commit_them_first_then_starts() {
+    let env = Env::new();
+    env.init_workspace();
+    let path = env.ws().config_path();
+    let cfg = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        path,
+        cfg.replace("fail_if_unavailable = true", "fail_if_unavailable = false"),
+    )
+    .unwrap();
+    let root = env.ws_root();
+    commit_project(&root);
+    std::fs::write(root.join("notes.md"), "my notes\n").unwrap();
+    let mut h = open_prepared(&env);
+    click(&mut h, "Runs");
+    wait_until(&mut h, "run box", |h| has(h, "Start a run"));
+    std::fs::write(env.path("t/hook.1"), "touch built").unwrap();
+    type_into(&mut h, "Check command for this run", "test -f built");
+    type_into(&mut h, "What the run should do", "make it build");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "the card", |h| has(h, "Commit my changes first"));
+    assert!(has(&h, "Commit first") && has(&h, "The run did not start"));
+    assert!(has(&h, "notes.md"), "the card names the file");
+    assert!(has(&h, "Cancel"));
+    assert!(!env.path("t/prompt.1").exists(), "no agent was called");
+    shot_both(&mut h, "runs-commit-first");
+    click(&mut h, "Cancel");
+    wait_until(&mut h, "the card is gone", |h| {
+        !has(h, "Commit my changes first")
+    });
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.md")).unwrap(),
+        "my notes\n"
+    );
+    assert!(!env.path("t/prompt.1").exists());
+    // Start again, then commit first: one commit of exactly that file, and the run goes on.
+    click(&mut h, "Start");
+    wait_until(&mut h, "the card again", |h| {
+        has(h, "Commit my changes first")
+    });
+    click(&mut h, "Commit my changes first");
+    wait_until(&mut h, "done", |h| {
+        h.query_by_label_contains("Done: the check passed.")
+            .is_some()
+    });
+    assert_eq!(
+        last_commit(&root),
+        "My changes before Prism's work\nnotes.md"
+    );
+}
+
+/// The window's runner: ScriptRunner's cards, with the real refusal between cards; T01's run
+/// leaves a file of the person's behind (saved while it ran).
+struct PersonEdits {
+    inner: prism_core::build::ScriptRunner,
+    root: std::path::PathBuf,
+}
+
+impl prism_core::build::Runner for PersonEdits {
+    fn prepare(&mut self, branch: &str) -> anyhow::Result<()> {
+        prism_core::gitguard::require_clean(&self.root)?;
+        self.inner.prepare(branch)
+    }
+    fn run(
+        &mut self,
+        card: &prism_core::plan::Ticket,
+        ctl: &prism_core::build::Ctl,
+        lock: &prism_core::runstate::RunLock,
+    ) -> anyhow::Result<prism_core::build::Verdict> {
+        if card.id == "T01" && !self.root.join("later.md").exists() {
+            std::fs::write(self.root.join("later.md"), "saved while it ran\n").unwrap();
+        }
+        self.inner.run(card, ctl, lock)
+    }
+    fn changed_lines(&mut self) -> anyhow::Result<u64> {
+        self.inner.changed_lines()
+    }
+    fn commit(
+        &mut self,
+        card: &prism_core::plan::Ticket,
+    ) -> anyhow::Result<prism_core::build::Commit> {
+        self.inner.commit(card)
+    }
+    fn discard(&mut self) -> anyhow::Result<()> {
+        self.inner.discard()
+    }
+    fn split(
+        &mut self,
+        plan: &mut prism_core::plan::Plan,
+        id: &str,
+    ) -> anyhow::Result<Vec<prism_core::plan::Ticket>> {
+        self.inner.split(plan, id)
+    }
+    fn roll_in(
+        &mut self,
+        plan: &mut prism_core::plan::Plan,
+        said: &str,
+    ) -> anyhow::Result<prism_core::build::RollIn> {
+        self.inner.roll_in(plan, said)
+    }
+    fn require_clean(&mut self) -> anyhow::Result<()> {
+        prism_core::gitguard::require_clean(&self.root)
+    }
+}
+
+#[test]
+fn a_build_on_uncommitted_changes_asks_first_and_stops_again_for_an_edit_made_while_it_ran() {
+    use prism_core::cards::Status;
+    let env = Env::new();
+    let root = env.ws_root();
+    let r2 = root.clone();
+    prism_core::build::set_runner_factory(Some(std::sync::Arc::new(move |_ws| {
+        Ok(Box::new(PersonEdits {
+            inner: prism_core::build::ScriptRunner::default(),
+            root: r2.clone(),
+        }))
+    })));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            prism_core::build::set_runner_factory(None);
+        }
+    }
+    let _reset = Reset;
+    let mut h = finished_plan(&env);
+    wait_until(&mut h, "idle", |h| !h.state().plan_busy());
+    commit_project(&root);
+    std::fs::write(root.join("notes.md"), "my notes\n").unwrap();
+    click(&mut h, "Build");
+    wait_until(&mut h, "the card", |h| has(h, "Commit my changes first"));
+    assert!(has(&h, "The build did not start") && has(&h, "notes.md"));
+    assert_eq!(plan_of(&env).card("T01").status, Status::NotStarted);
+    shot_both(&mut h, "build-commit-first");
+    click(&mut h, "Cancel");
+    wait_until(&mut h, "gone", |h| !has(h, "Commit my changes first"));
+    assert!(plan_of(&env)
+        .build_order()
+        .iter()
+        .all(|t| plan_of(&env).card(&t.id).status == Status::NotStarted));
+    click(&mut h, "Build");
+    wait_until(&mut h, "the card again", |h| {
+        has(h, "Commit my changes first")
+    });
+    click(&mut h, "Commit my changes first");
+    // The build runs; a file saved while T01 ran stops it before the next card, with the card.
+    wait_until(&mut h, "stopped on the person's file", |h| {
+        has(h, "later.md") && has(h, "Commit my changes first")
+    });
+    assert_eq!(
+        last_commit(&root),
+        "My changes before Prism's work\nnotes.md"
+    );
+    assert!(h
+        .query_by_label_contains("some files have changes nobody committed")
+        .is_some());
+    click(&mut h, "Commit my changes first");
+    wait_until(&mut h, "finished", |h| {
+        h.query_by_label_contains("The build is finished").is_some()
+    });
+    assert_eq!(
+        last_commit(&root),
+        "My changes before Prism's work\nlater.md"
+    );
+}
