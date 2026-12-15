@@ -747,3 +747,32 @@ fn reopening_the_chat_on_screen_leaves_no_copy_away() {
     assert!(app.away.is_empty(), "the same chat is not kept twice");
     assert_eq!(app.current_chat_id(), Some(id));
 }
+
+#[test]
+fn a_web_link_says_it_opens_in_your_browser() {
+    use egui_kittest::kittest::NodeT;
+    let (_dir, mut h) = chat(2);
+    h.state_mut().chat.items.push(Item::Assistant {
+        text: "The [report](https://example.com/report.html) or [mail us](mailto:a@example.com)."
+            .into(),
+        when: "10:16".into(),
+    });
+    h.state_mut().chat.jump_latest = true;
+    let hover = |h: &mut Harness<'static, App>, link: &str| {
+        for _ in 0..6 {
+            h.step();
+        }
+        h.get_by_label(link).hover();
+        // Tooltips wait a moment before they show.
+        for _ in 0..60 {
+            h.step();
+        }
+        h.query_by_label_contains("Open in your browser").map(|n| {
+            let n = n.accesskit_node();
+            n.label().or(n.value()).unwrap_or_default().to_string()
+        })
+    };
+    let said = hover(&mut h, "Link report").expect("the plain label");
+    assert!(said.contains("https://example.com/report.html"), "{said}");
+    assert_eq!(hover(&mut h, "Link mail us"), None);
+}

@@ -455,6 +455,17 @@ fn format_for(s: &Span, t: &Tokens, size: f32, heading: bool) -> TextFormat {
     f
 }
 
+/// What a link says where it is clicked: a web page opens in the system browser and says so in
+/// plain words, with the address under it.
+fn link_hover(url: &str) -> String {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        format!("Open in your browser\n{url}")
+    } else {
+        url.to_string()
+    }
+}
+
 /// A paragraph of spans. Without links it is one wrapped label; with links each run is its own
 /// widget so a link can be clicked.
 fn inline(
@@ -494,7 +505,7 @@ fn inline(
                                 .selectable(true)
                                 .sense(egui::Sense::click()),
                         )
-                        .on_hover_text(url.as_str());
+                        .on_hover_text(link_hover(url));
                     let name = format!("Link {}", s.text);
                     r.widget_info(move || {
                         egui::WidgetInfo::labeled(egui::WidgetType::Link, true, name.clone())
