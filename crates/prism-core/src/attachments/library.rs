@@ -20,47 +20,12 @@ pub const FILE: &str = "library.docs";
 /// Environment variable naming a folder of conversions made elsewhere (the benchmark's Docling
 /// output): `<dir>/<original name>.md` is used instead of converting.
 pub const PRECONVERTED_ENV: &str = "PRISM_ATTACH_PRECONVERTED";
-/// docmill reads the OCR models from `$DOCMILL_MODELS/ppocr/`.
-const MODELS_ENV: &str = "DOCMILL_MODELS";
-const OCR_FILES: [&str; 2] = ["PP-OCRv6_det_small.onnx", "PP-OCRv6_rec_small.onnx"];
-
 /// The formats docmill converts.
 pub fn supported(kind: &str) -> bool {
     matches!(
         kind,
         "pdf" | "docx" | "pptx" | "xlsx" | "csv" | "tsv" | "html" | "htm" | "md" | "markdown"
     )
-}
-
-/// Point docmill at the OCR models shipped beside the executable (`ppocr/`, or
-/// `../share/prism/ppocr/` for a system package) unless `$DOCMILL_MODELS` is set. Call it first
-/// thing in `main`, before any thread starts.
-pub fn init_ocr() {
-    if std::env::var_os(MODELS_ENV).is_some() {
-        return;
-    }
-    let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(Path::to_path_buf))
-    else {
-        return;
-    };
-    for root in [dir.clone(), dir.join("../share/prism")] {
-        if has_models(&root) {
-            std::env::set_var(MODELS_ENV, root);
-            return;
-        }
-    }
-}
-
-fn has_models(root: &Path) -> bool {
-    OCR_FILES
-        .iter()
-        .all(|f| root.join("ppocr").join(f).is_file())
-}
-
-fn ocr_available() -> bool {
-    std::env::var_os(MODELS_ENV).is_some_and(|d| has_models(Path::new(&d)))
 }
 
 /// The plain-words reason a conversion failed.
@@ -86,7 +51,9 @@ pub fn reason(e: &docmill_library::Error) -> String {
     }
 }
 
+/// The conversion options; also points docmill at the document models found now.
 fn options(cancel: Option<Arc<AtomicBool>>, progress: Option<docmill::Progress>) -> AddOptions {
+    crate::docmodels::apply();
     AddOptions {
         max_bytes: Some(MAX),
         max_pages: Some(MAX_PAGES),
@@ -246,6 +213,7 @@ pub(super) fn markdown(
         progress,
         ..Default::default()
     };
+    crate::docmodels::apply();
     let doc = docmill::convert_bytes(&bytes, Path::new(&name), &opts)
         .map_err(|e| anyhow!(reason(&e.into())))?;
     let (md, index) = doc.markdown_with_index();
@@ -374,7 +342,7 @@ fn convert_draft(
         .add_bytes(&bytes, &name, &options(cancel, Some(progress)))
         .map_err(|e| anyhow!(reason(&e)))?;
     // Without the models docmill leaves a marker item on each page it found no text on.
-    let unread = !ocr_available()
+    let unread = !crate::docmodels::ocr_ready()
         && lib
             .markdown(doc.id)
             .is_ok_and(|md| md.contains("has no text layer]"));

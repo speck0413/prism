@@ -31,6 +31,7 @@ pub mod design;
 pub mod detached;
 pub mod discovery;
 pub mod dispatch;
+pub mod docmodels;
 pub mod edit;
 pub mod engine;
 pub mod events;

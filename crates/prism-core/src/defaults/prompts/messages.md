@@ -231,7 +231,7 @@ attach_password: This PDF needs a password. Save a copy without one and attach t
 attach_pages: This file has more than {{max}} pages, the most one attachment takes.
 attach_complex: This file is too complex to convert. The original is kept.
 attach_unconverted: The file could not be converted. The original is kept.
-attach_ocr_missing: scanned pages could not be read: OCR models missing
+attach_ocr_missing: scanned pages could not be read: OCR models missing. Settings › Document models can download them.
 docs_no_library: No document library here. Pass --library with a chat's library.docs file.
 docs_no_doc: There is no document {{doc}} in this library. `prism docs list` shows them.
 docs_range: That page, line range, table or figure is not in the document.

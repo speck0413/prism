@@ -170,12 +170,15 @@ fn scanned_pages_say_when_the_ocr_models_are_missing() {
     if std::env::var_os("DOCMILL_MODELS").is_some() {
         return; // the models are present; nothing is missing
     }
+    // An empty model cache, not this computer's.
+    let cache = tempfile::tempdir().unwrap();
+    std::env::set_var("PRISM_MODELS_CACHE", cache.path());
     let (_t, ws) = workspace();
     let f = stage(&ws, "scan.pdf", &pdf(2, (2, "<scan>"))).unwrap();
     assert_eq!(
         wait_ready(&ws, &f),
         Status::Ready {
-            note: "scanned pages could not be read: OCR models missing".into()
+            note: "scanned pages could not be read: OCR models missing. Settings › Document models can download them.".into()
         }
     );
     let f = stage(&ws, "text.pdf", &pdf(2, (0, ""))).unwrap();

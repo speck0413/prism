@@ -743,7 +743,6 @@ fn main() -> Result<()> {
     prism_core::sandbox::launch::run_if_asked();
     prism_core::pi::search::run_if_asked();
     prism_core::compat::adopt_legacy_env();
-    prism_core::attachments::library::init_ocr();
     match Cli::parse().command {
         None => tui::run_or_help(|| Ok(Cli::command().print_help()?)),
         Some(Command::Init { verbose }) => commands::init(verbose),

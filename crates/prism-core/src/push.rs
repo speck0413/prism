@@ -891,7 +891,7 @@ fn post(ep: &Endpoint, headers: &[(&str, String)], body: &[u8]) -> Result<u16> {
 /// TLS 1.3 only (Apple, Google and Mozilla's push services all speak it). ring has
 /// no post-quantum key exchange, which is why rustls marks its provider deprecated.
 #[allow(deprecated)]
-fn client_config() -> Result<Arc<rustls::ClientConfig>> {
+pub(crate) fn client_config() -> Result<Arc<rustls::ClientConfig>> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let c = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
