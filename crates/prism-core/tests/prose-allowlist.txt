@@ -84,3 +84,6 @@ crates/prism/src/commands.rs :: API key (Enter for none
 # `prism setup harnesses` talks to the person at a terminal.
 crates/prism/src/commands.rs :: Set them with: prism setup harnesses
 crates/prism/src/commands.rs :: Claude only: no other harness is checked
+# `/effort` in line chat answers the person at the terminal.
+crates/prism/src/commands.rs :: Effort: {now}. This model takes
+crates/prism/src/commands.rs :: Effort: {now}. Choose with

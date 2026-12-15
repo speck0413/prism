@@ -2504,10 +2504,16 @@ fn an_idle_long_chat_is_compacted_in_the_background_inside_its_cache_window() {
     looks(&mut t, 46);
     t.assert_frame("This conversation was idle, so it was shortened");
     assert!(t.app.chat.idle_done);
-    t.wait("the compaction", |a| !a.chat_busy());
+    // The busy flag can read idle before the compaction's own turn has begun or its end has been
+    // taken in: wait for the state itself, the fake's record of the command and the end of it.
+    let log = t.path("t/order.log");
+    t.wait("the compaction", |a| {
+        !a.chat_busy()
+            && !a.chat.acts.compacting
+            && std::fs::read_to_string(&log).is_ok_and(|o| o.contains("recv:/compact"))
+    });
     let order = std::fs::read_to_string(t.path("t/order.log")).unwrap();
     assert!(order.contains("recv:/compact"), "{order}");
-    assert!(!t.app.chat.acts.compacting);
     looks(&mut t, 47);
     let order = std::fs::read_to_string(t.path("t/order.log")).unwrap();
     assert_eq!(order.matches("recv:/compact").count(), 1, "{order}");
