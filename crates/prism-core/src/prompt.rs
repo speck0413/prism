@@ -207,6 +207,8 @@ mod tests {
         let t = tools(&["Read", "Bash"]);
         let out = render(TEMPLATE, &parts(&t, ""));
         assert!(out.contains("$TMPDIR"), "{out}");
+        // $TMPDIR is often a short folder outside the project (see `tmp.rs`).
+        assert!(!out.contains("inside the project"), "{out}");
         for word in ["heredoc", "redirect", "echo $?"] {
             assert!(!out.contains(word), "{word}: {out}");
         }

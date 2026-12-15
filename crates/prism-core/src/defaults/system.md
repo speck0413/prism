@@ -9,7 +9,7 @@ You are a coding agent in prism.
 <rules>
 {{#bash}}
 - Use bash for file operations like ls, rg, find
-- Scratch files go in $TMPDIR (inside the project), not /tmp.
+- Scratch files go in $TMPDIR, not /tmp.
 - Create files over 100 KB with the Write tool: a shell command longer than 128 KB fails.
 {{/bash}}
 - Be concise in your responses
