@@ -15,6 +15,11 @@ static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Runs one turn of `h` carrying a picture; returns (argument line, standard input).
 fn turn(h: &str, key: &str, resume: bool) -> (String, String, String) {
+    turn_with(h, key, resume, false)
+}
+
+/// As `turn`; `doc` also attaches a document, so the `prism docs` instructions are in the prompt.
+fn turn_with(h: &str, key: &str, resume: bool, doc: bool) -> (String, String, String) {
     let tmp = tempfile::tempdir().unwrap();
     std::env::set_var("HOME", tmp.path());
     for k in [
@@ -30,12 +35,22 @@ fn turn(h: &str, key: &str, resume: bool) -> (String, String, String) {
     prism_core::init::init(tmp.path()).unwrap();
     let draft = stage(&ws, "shot.png", b"png-bytes").unwrap();
     let saved = claim(&ws, "chat1", &draft).unwrap();
-    let prompt = modes::with_attachments(Some(&ws), std::slice::from_ref(&saved), "ask");
+    let mut saved = vec![saved];
+    if doc {
+        let d = stage(
+            &ws,
+            "spec.docx",
+            include_bytes!("fixtures/attachments/spec.docx"),
+        )
+        .unwrap();
+        saved.push(claim(&ws, "chat1", &d).unwrap());
+    }
+    let prompt = modes::with_attachments(Some(&ws), &saved, "ask");
     let bin = tmp.path().join(h);
     // The fake answers `serve` like OpenCode's server, else notes its arguments and input.
     fs::write(
         &bin,
-        "#!/bin/sh\nif [ \"$1\" = serve ]; then echo \"server listening on http://127.0.0.1:4096\"; exec sleep 20; fi\necho \"$*\" > args\ncat > stdin\necho '{\"type\":\"turn.completed\",\"usage\":{}}'\n",
+        "#!/bin/sh\nif [ \"$1\" = serve ]; then echo \"server listening on http://127.0.0.1:4096\"; exec sleep 20; fi\necho \"$*\" > args\ncat > stdin\necho '{\"type\":\"turn.completed\",\"usage\":{}}'\necho '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\",\"usage\":{}}}'\n",
     )
     .unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -103,6 +118,22 @@ fn opencode_gets_the_picture_as_a_file_flag() {
         "{args}"
     );
     assert!(stdin.contains("attached to this message"), "{stdin}");
+}
+
+#[test]
+fn agy_is_told_it_cannot_see_pictures_and_gets_the_docs_commands() {
+    // agy's print mode has no image flag (`agy --help`), so a picture is named as unseen.
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let (args, stdin, _) = turn_with("agy", "agy", false, true);
+    assert!(
+        !args.contains("--image") && !args.contains("--file"),
+        "{args}"
+    );
+    assert!(stdin.contains("cannot see images"), "{stdin}");
+    assert!(
+        stdin.contains("prism docs search") || stdin.contains(" docs search"),
+        "{stdin}"
+    );
 }
 
 #[test]
