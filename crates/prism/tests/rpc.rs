@@ -30,9 +30,24 @@ impl Rpc {
     }
 
     fn open_with(t: &T, command: &str) -> Rpc {
-        let c = t.cmd(&t.ws(), &[]);
         let mut cmd = std::process::Command::new(t.p("bin/ssh"));
         cmd.args(["-o", "BatchMode=yes", "fakehost", command]);
+        Self::spawn(t, cmd)
+    }
+
+    /// `prism rpc` of the given program, run directly (no ssh): the program that then holds
+    /// the sessions it starts is that file.
+    fn open_program(t: &T, program: &std::path::Path) -> Rpc {
+        let mut cmd = std::process::Command::new(program);
+        cmd.arg("rpc")
+            .env("HOME", t.p("rhome"))
+            .env("XDG_CONFIG_HOME", t.p("rhome/.config"))
+            .env("XDG_STATE_HOME", t.p("rhome/.state"));
+        Self::spawn(t, cmd)
+    }
+
+    fn spawn(t: &T, mut cmd: std::process::Command) -> Rpc {
+        let c = t.cmd(&t.ws(), &[]);
         for (k, v) in c.get_envs() {
             if let Some(v) = v {
                 cmd.env(k, v);
@@ -4547,4 +4562,257 @@ fn an_imports_planning_document_is_a_file_of_the_project() {
         "the document is copied for the agent"
     );
     r.close();
+}
+
+/// The release check for upgrades: chats held by an older real Prism (`PRISM_OLD_BIN`, a built
+/// older `prism`) while this build is installed over it. Not part of the normal suite, which
+/// never builds old versions: `PRISM_OLD_BIN=/path/to/old/prism cargo test -p prism --test rpc
+/// -- --ignored mixed_version`. Linux only (a replaced program shows as deleted in /proc).
+#[cfg(target_os = "linux")]
+mod mixed_version {
+    use super::*;
+
+    fn old_bin() -> std::path::PathBuf {
+        std::path::PathBuf::from(
+            std::env::var_os("PRISM_OLD_BIN").expect("PRISM_OLD_BIN names an older prism binary"),
+        )
+    }
+
+    /// The old program installed where the host runs prism from.
+    fn install_old(t: &T) -> std::path::PathBuf {
+        let at = t.p("rbin/prism");
+        std::fs::remove_file(&at).unwrap();
+        std::fs::copy(old_bin(), &at).unwrap();
+        at
+    }
+
+    /// An update: this build renamed over the installed program.
+    fn upgrade(t: &T, at: &std::path::Path) {
+        let next = t.p("rbin/prism.next");
+        std::fs::copy(env!("CARGO_BIN_EXE_prism"), &next).unwrap();
+        std::fs::rename(&next, at).unwrap();
+    }
+
+    fn start_chat_held_by_old(t: &T, at: &std::path::Path) -> (Rpc, String, String) {
+        let mut old = Rpc::open_program(t, at);
+        let h = old.call("hello", json!({"protocol": 1}));
+        eprintln!("old rpc says version {}", h["version"]);
+        let id = old.call(
+            "session.start",
+            json!({"path": path(t), "routed": true, "chat": "new"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        t.wait_status(&t.proj(), &id, "idle");
+        old.call(
+            "session.send",
+            json!({"path": path(t), "id": id, "text": "one"}),
+        );
+        t.wait_text(&t.proj(), &id, "echo one");
+        t.wait_status(&t.proj(), &id, "idle");
+        let chat = t.state(&t.proj(), &id)["chat"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (old, id, chat)
+    }
+
+    #[test]
+    #[ignore = "needs PRISM_OLD_BIN"]
+    fn a_chat_held_by_an_older_prism_is_listed_attached_and_written_to_by_this_one() {
+        let t = T::new();
+        let at = install_old(&t);
+        let (old, id, chat) = start_chat_held_by_old(&t, &at);
+        let held = t.state(&t.proj(), &id);
+        let mut r = Rpc::open_program(&t, std::path::Path::new(env!("CARGO_BIN_EXE_prism")));
+        let p = path(&t);
+        let chats = r.call("chats", json!({"path": p}));
+        eprintln!("chats: {chats}");
+        assert!(chats.to_string().contains(&chat), "{chats}");
+        r.send("session.attach", json!({"path": p, "id": id}));
+        r.events_until("echo one");
+        r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
+        r.events_until("echo two");
+        // A choice from this build is in the old holder's inbox as a line it knows.
+        let m = r.call(
+            "session.model",
+            json!({"path": p, "id": id, "model": "opus", "effort": "high"}),
+        );
+        assert_eq!(m["ok"], true);
+        r.call(
+            "session.send",
+            json!({"path": p, "id": id, "text": "three"}),
+        );
+        r.events_until("echo three");
+        let texts = t.texts(&t.proj(), &id);
+        assert!(!texts.iter().any(|x| x.contains("opus")), "{texts:?}");
+        let last = argv(&t, t.fake_calls());
+        let has = |a: &str, v: &str| last.windows(2).any(|w| w[0] == a && w[1] == v);
+        assert!(
+            has("--model", "opus") && has("--effort", "high"),
+            "{last:?}"
+        );
+        let now = t.state(&t.proj(), &id);
+        assert_eq!(now["pid"], held["pid"], "the old holder still holds it");
+        r.call(
+            "session.control",
+            json!({"path": p, "id": id, "cmd": "stop"}),
+        );
+        t.wait_status(&t.proj(), &id, "stopped");
+        r.close();
+        old.close();
+    }
+
+    #[test]
+    #[ignore = "needs PRISM_OLD_BIN"]
+    fn an_older_holder_hands_the_chat_to_this_build_after_an_upgrade() {
+        let t = T::new();
+        let at = install_old(&t);
+        let (old, id, chat) = start_chat_held_by_old(&t, &at);
+        let before = t.state(&t.proj(), &id);
+        let mut r = Rpc::open_program(&t, std::path::Path::new(env!("CARGO_BIN_EXE_prism")));
+        let p = path(&t);
+        r.send("session.attach", json!({"path": p, "id": id}));
+        r.events_until("echo one");
+        upgrade(&t, &at);
+        let after = poll("the new holder", || {
+            let s = t.state(&t.proj(), &id);
+            (s["pid"] != before["pid"] && s["build"] != before["build"] && s["status"] == "idle")
+                .then_some(s)
+        });
+        assert_eq!(after["chat"], chat.as_str(), "{after}");
+        r.call(
+            "session.send",
+            json!({"path": p, "id": id, "text": "three"}),
+        );
+        r.events_until("echo three");
+        assert!(
+            argv(&t, 2).iter().any(|x| x == "--resume"),
+            "{:?}",
+            argv(&t, 2)
+        );
+        let texts = t.texts(&t.proj(), &id);
+        assert_eq!(
+            texts.iter().filter(|x| *x == "echo one").count(),
+            1,
+            "{texts:?}"
+        );
+        r.call(
+            "session.control",
+            json!({"path": p, "id": id, "cmd": "stop"}),
+        );
+        t.wait_status(&t.proj(), &id, "stopped");
+        r.close();
+        old.close();
+    }
+
+    #[test]
+    #[ignore = "needs PRISM_OLD_BIN"]
+    fn an_upgrade_during_a_turn_waits_for_the_turn_and_loses_nothing() {
+        let t = T::new();
+        let at = install_old(&t);
+        let (old, id, chat) = start_chat_held_by_old(&t, &at);
+        let before = t.state(&t.proj(), &id);
+        let mut r = Rpc::open_program(&t, std::path::Path::new(env!("CARGO_BIN_EXE_prism")));
+        let p = path(&t);
+        r.send("session.attach", json!({"path": p, "id": id}));
+        r.call("session.send", json!({"path": p, "id": id, "text": "slow"}));
+        t.wait_status(&t.proj(), &id, "working");
+        upgrade(&t, &at);
+        // Still the old holder while it works; the fake claude takes the next line into the turn.
+        r.call(
+            "session.send",
+            json!({"path": p, "id": id, "text": "after"}),
+        );
+        r.events_until("handled slow and after");
+        let after = poll("the new holder", || {
+            let s = t.state(&t.proj(), &id);
+            (s["pid"] != before["pid"] && s["build"] != before["build"] && s["status"] == "idle")
+                .then_some(s)
+        });
+        assert_eq!(after["chat"], chat.as_str(), "{after}");
+        r.call("session.send", json!({"path": p, "id": id, "text": "last"}));
+        r.events_until("echo last");
+        let texts = t.texts(&t.proj(), &id);
+        for x in ["echo one", "handled slow and after", "echo last"] {
+            assert_eq!(
+                texts.iter().filter(|y| *y == x).count(),
+                1,
+                "{x}: {texts:?}"
+            );
+        }
+        r.call(
+            "session.control",
+            json!({"path": p, "id": id, "cmd": "stop"}),
+        );
+        t.wait_status(&t.proj(), &id, "stopped");
+        r.close();
+        old.close();
+    }
+
+    #[test]
+    #[ignore = "needs PRISM_OLD_BIN"]
+    fn a_chat_stopped_on_an_older_prism_opens_again_on_this_one() {
+        let t = T::new();
+        let at = install_old(&t);
+        let (old, id, chat) = start_chat_held_by_old(&t, &at);
+        let mut r = Rpc::open_program(&t, std::path::Path::new(env!("CARGO_BIN_EXE_prism")));
+        let p = path(&t);
+        let out = t.ok_in(&t.proj(), &["session", "list"]);
+        assert!(out.contains(&id), "{out}");
+        t.ok_in(&t.proj(), &["session", "stop", &id]);
+        t.wait_status(&t.proj(), &id, "stopped");
+        upgrade(&t, &at);
+        let next = r.call("session.start", json!({"path": p, "chat": chat}));
+        let id2 = next["id"].as_str().unwrap().to_string();
+        t.wait_status(&t.proj(), &id2, "idle");
+        r.call(
+            "session.send",
+            json!({"path": p, "id": id2, "text": "four"}),
+        );
+        t.wait_text(&t.proj(), &id2, "echo four");
+        assert!(
+            argv(&t, 2).iter().any(|x| x == "--resume"),
+            "{:?}",
+            argv(&t, 2)
+        );
+        r.call(
+            "session.control",
+            json!({"path": p, "id": id2, "cmd": "stop"}),
+        );
+        t.wait_status(&t.proj(), &id2, "stopped");
+        r.close();
+        old.close();
+    }
+
+    #[test]
+    #[ignore = "needs PRISM_OLD_BIN"]
+    fn a_chat_whose_older_holder_died_is_reopened_by_this_build() {
+        let t = T::new();
+        let at = install_old(&t);
+        let (old, id, chat) = start_chat_held_by_old(&t, &at);
+        let pid = t.state(&t.proj(), &id)["pid"].as_u64().unwrap();
+        upgrade(&t, &at);
+        crash_holder(pid);
+        let mut r = Rpc::open_program(&t, std::path::Path::new(env!("CARGO_BIN_EXE_prism")));
+        let p = path(&t);
+        let (kind, msg) = r.fail("session.send", json!({"path": p, "id": id, "text": "x"}));
+        eprintln!("send to dead old holder: {kind}: {msg}");
+        let next = r.call("session.start", json!({"path": p, "chat": chat}));
+        let id2 = next["id"].as_str().unwrap().to_string();
+        t.wait_status(&t.proj(), &id2, "idle");
+        r.call(
+            "session.send",
+            json!({"path": p, "id": id2, "text": "five"}),
+        );
+        t.wait_text(&t.proj(), &id2, "echo five");
+        r.call(
+            "session.control",
+            json!({"path": p, "id": id2, "cmd": "stop"}),
+        );
+        t.wait_status(&t.proj(), &id2, "stopped");
+        r.close();
+        old.close();
+    }
 }
