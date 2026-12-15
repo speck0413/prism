@@ -53,13 +53,12 @@ fn crlf_files_render_load_and_hash_like_lf_files() {
     );
 
     // The system prompt and the agents.
-    let tools = vec!["Read".to_string(), "Bash".to_string()];
-    let p = prompt::render_lean(&crlf, &tools).unwrap();
+    let p = prompt::render_lean(&crlf).unwrap();
     // Only the working folder differs between the two workspaces.
     let root = |w: &Workspace, t: String| t.replace(&w.root.display().to_string(), "<root>");
     assert_eq!(
         root(&crlf, p.clone()),
-        root(&lf, prompt::render_lean(&lf, &tools).unwrap())
+        root(&lf, prompt::render_lean(&lf).unwrap())
     );
     assert!(!p.contains('\r'));
     assert_eq!(agents::list(&lf).unwrap(), agents::list(&crlf).unwrap());

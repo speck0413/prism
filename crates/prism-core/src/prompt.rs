@@ -69,10 +69,11 @@ pub fn workspace_context(ws: &Workspace, config: &Config, lean: bool) -> Result<
     Ok(text.trim().to_string())
 }
 
-/// The prompt of a chat turn with its own tools: no subagents, and rules and memory left in the
-/// manifest instead of inlined.
-pub fn render_lean(ws: &Workspace, tools: &[String]) -> Result<String> {
-    render_with(ws, tools, false)
+/// The prompt of a chat turn: no subagents, and rules and memory left in the manifest instead of
+/// inlined. It names no tools: a chat's tools change with its mode while a resumed session keeps
+/// its first system prompt, so the mode's note says what the tools are (see `modes`).
+pub fn render_lean(ws: &Workspace) -> Result<String> {
+    render_with(ws, &[], false)
 }
 
 fn render_with(ws: &Workspace, tools: &[String], has_agents: bool) -> Result<String> {

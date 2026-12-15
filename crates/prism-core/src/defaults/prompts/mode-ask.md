@@ -1,0 +1,1 @@
+Mode: Ask. This conversation is read-only now{{#tools}} (your tools: {{tools}}){{/tools}}: you can read and search files but not change them. If the person asks for a change, tell them to switch to Code mode. Nothing will ask them to approve a write.

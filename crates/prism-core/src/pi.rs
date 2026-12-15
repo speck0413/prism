@@ -50,7 +50,7 @@ impl PiCli {
     }
 
     /// pi's own tool names for the tools the call is given; unknown ones are left out.
-    fn tools(spec_tools: &[String]) -> Vec<&'static str> {
+    pub(crate) fn tools(spec_tools: &[String]) -> Vec<&'static str> {
         let mut out: Vec<&'static str> = Vec::new();
         for t in spec_tools {
             let name = match t.as_str() {

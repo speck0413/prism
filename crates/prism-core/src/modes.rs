@@ -528,14 +528,8 @@ impl Setup {
             req.spec.allow = crate::profile::effective_allow(ws, &self.config, Some(a), &extra);
         }
         req.spec.effort = self.config.chat.effort.clone();
+        req.spec.meta.mode_note = mode_note(ws, kind, &self.config, &req.spec.backend, &tools);
         let mut notes = String::new();
-        if research {
-            let note = crate::templates::text(Some(ws), "mode-research", &[]);
-            if !note.trim().is_empty() {
-                notes.push('\n');
-                notes.push_str(note.trim_end());
-            }
-        }
         let note = crate::templates::entry(Some(ws), "messages", "chat_rule_note", &[]);
         if !note.trim().is_empty() {
             notes.push('\n');
@@ -551,7 +545,7 @@ impl Setup {
         } else {
             req.spec.meta.first_input = crate::prompt::workspace_context(ws, &self.config, true)?;
         }
-        let prompt = format!("{}{notes}", crate::prompt::render_lean(ws, &tools)?);
+        let prompt = format!("{}{notes}", crate::prompt::render_lean(ws)?);
         req.spec.system_prompt = prompt;
         let profile = Profile {
             kind,
@@ -562,6 +556,46 @@ impl Setup {
         };
         Ok((profile, req))
     }
+}
+
+/// What a chat turn of `kind` may do, for the first message of its session: Ask and research
+/// are read-only, Code changes files. The tools are named in the harness's own words where Prism
+/// knows them (Claude Code, pi), else not at all.
+fn mode_note(
+    ws: &Workspace,
+    kind: Kind,
+    config: &crate::config::Config,
+    backend: &str,
+    tools: &[String],
+) -> String {
+    let names: Vec<String> = match crate::backend::kind_of(config, backend).as_str() {
+        "claude-cli" => tools.to_vec(),
+        "pi" => crate::pi::PiCli::tools(tools)
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let shell = if tools.iter().any(|t| t == "Bash") {
+        "yes"
+    } else {
+        ""
+    };
+    let vars = [("tools", names.join(", ")), ("shell", shell.to_string())];
+    let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let mut note = match kind {
+        Kind::Code => crate::templates::text(Some(ws), "mode-code", &vars),
+        _ => crate::templates::text(Some(ws), "mode-ask", &vars),
+    }
+    .trim()
+    .to_string();
+    if kind == Kind::Research {
+        let data = crate::templates::text(Some(ws), "mode-research", &[]);
+        if !data.trim().is_empty() {
+            note = format!("{note}\n{}", data.trim());
+        }
+    }
+    note
 }
 
 /// What a chat session remembers between runs: the profile it last used.
@@ -603,6 +637,34 @@ pub fn recall(ws: &Workspace, session_id: &str) -> Option<Saved> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_mode_note_names_the_tools_in_the_harness_own_words() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = super::Workspace::at(t.path());
+        let cfg = crate::config::Config::parse(
+            "[models.qwen4]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"q\"\n\
+             [models.oc]\nbackend = \"opencode\"\nprovider = \"x\"\nmodel = \"y\"\n",
+        )
+        .unwrap();
+        let ask: Vec<String> = ["Read", "Grep", "Glob", "Bash"].map(String::from).to_vec();
+        let pi = super::mode_note(&ws, super::Kind::Ask, &cfg, "qwen4", &ask);
+        assert!(
+            pi.contains("(your tools: read, grep, find, ls, bash)"),
+            "{pi}"
+        );
+        let claude = super::mode_note(&ws, super::Kind::Ask, &cfg, "claude", &ask);
+        assert!(
+            claude.contains("(your tools: Read, Grep, Glob, Bash)"),
+            "{claude}"
+        );
+        // A harness whose tool names Prism does not know: none are named.
+        let oc = super::mode_note(&ws, super::Kind::Ask, &cfg, "oc", &ask);
+        assert!(
+            oc.starts_with("Mode: Ask.") && !oc.contains("tools"),
+            "{oc}"
+        );
+    }
+
     #[test]
     fn a_device_block_follows_the_message_and_comes_off_again() {
         let d = Device {

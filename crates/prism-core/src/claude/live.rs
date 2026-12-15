@@ -239,12 +239,21 @@ impl Session {
     }
 
     fn send(&mut self, text: &str, card: bool) {
-        let prefix = &self.req.spec.meta.first_input;
         let body = crate::attachments::for_backend(&self.req.spec.ws, text, true);
-        let input = if prefix.is_empty() || text == "/compact" {
+        let input = if text == "/compact" {
             body
         } else {
-            format!("{prefix}\n\n{body}")
+            let meta = &self.req.spec.meta;
+            [
+                meta.first_input.as_str(),
+                meta.mode_note.as_str(),
+                body.as_str(),
+            ]
+            .iter()
+            .filter(|p| !p.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n\n")
         };
         let line = serde_json::json!({
             "type": "user",
@@ -254,6 +263,7 @@ impl Session {
         if self.write(&line) {
             if text != "/compact" {
                 self.req.spec.meta.first_input.clear();
+                self.req.spec.meta.mode_note.clear();
             }
             return;
         }
@@ -289,6 +299,7 @@ impl Session {
             self.fail("could not write to the claude process".into());
         } else if text != "/compact" {
             self.req.spec.meta.first_input.clear();
+            self.req.spec.meta.mode_note.clear();
         }
     }
 

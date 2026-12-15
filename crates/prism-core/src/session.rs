@@ -208,6 +208,7 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
         });
         let can_resume = backend.capabilities().resume;
         let mut session_id = spec.resume.clone();
+        let mut first = true;
         let mut queue: Vec<String> = Vec::new();
         let (mut running, mut closing) = (false, false);
         let mut child = None;
@@ -217,9 +218,17 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                 let mut call = spec.clone();
                 call.resume = if can_resume { session_id.clone() } else { None };
                 // Only a new session is given the context: one it continues already holds it.
+                // The mode's note goes with the first message of this session handle (a mode
+                // change starts another).
+                let mut head = Vec::new();
                 if call.resume.is_none() && !call.meta.first_input.is_empty() {
-                    queue.insert(0, call.meta.first_input.clone());
+                    head.push(call.meta.first_input.clone());
                 }
+                if (first || call.resume.is_none()) && !call.meta.mode_note.is_empty() {
+                    head.push(call.meta.mode_note.clone());
+                }
+                first = false;
+                queue.splice(0..0, head);
                 let turn = TurnRequest {
                     spec: call,
                     prompt: queue.join("\n\n"),
