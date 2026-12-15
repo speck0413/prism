@@ -82,6 +82,7 @@ pub mod shell;
 pub mod shim;
 pub mod skills;
 pub mod slash;
+pub mod statefile;
 pub mod stats;
 pub mod stop;
 pub mod stream;

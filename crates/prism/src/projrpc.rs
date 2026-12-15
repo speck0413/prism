@@ -33,19 +33,13 @@ fn listed_file() -> PathBuf {
 impl Listed {
     /// For showing: a list that cannot be read is empty.
     pub fn load() -> Self {
-        Self::read().unwrap_or_default()
+        Self::read_from(&listed_file()).unwrap_or_default()
     }
 
-    /// For changing and saving: a list that exists and cannot be read is an error, so saving
-    /// never writes an empty list over it.
-    pub fn read() -> anyhow::Result<Self> {
-        Self::read_from(&listed_file())
-    }
-
+    /// A list that exists and cannot be read or parsed is an error, never an empty list, so
+    /// saving never writes an empty list over it.
     fn read_from(file: &Path) -> anyhow::Result<Self> {
-        let v: Value = registry::read_retrying(file)?
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or(Value::Null);
+        let v: Value = prism_core::statefile::read_json(file)?.unwrap_or(Value::Null);
         let list = |k: &str| -> Vec<String> {
             v[k].as_array()
                 .map(|a| {
@@ -61,24 +55,29 @@ impl Listed {
         })
     }
 
-    fn save(&self) -> anyhow::Result<()> {
-        let f = listed_file();
-        if let Some(d) = f.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        // One temporary file per writer, so saving at once never writes the same one.
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let tmp = f.with_extension(format!(
-            "json.{}.{}.tmp",
-            std::process::id(),
-            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::write(
-            &tmp,
-            serde_json::to_string_pretty(&json!({ "added": self.added, "hidden": self.hidden }))?
-                + "\n",
-        )?;
-        registry::rename_retrying(&tmp, &f)
+    /// Read, change and save the list under its lock, so two clients changing it at once never
+    /// lose a change. With `fixing` (a person adding a project), a list that cannot be parsed is
+    /// copied aside and started again; the sentence that says so, when that happened.
+    fn update_at(
+        file: &Path,
+        fixing: bool,
+        f: impl FnOnce(&mut Self),
+    ) -> anyhow::Result<Option<String>> {
+        use prism_core::statefile;
+        statefile::locked(file, || {
+            let (mut l, note) = match Self::read_from(file) {
+                Ok(l) => (l, None),
+                Err(e) if fixing && statefile::unreadable(&e).is_some() => {
+                    let copy = statefile::keep_copy(file)?;
+                    (Self::default(), Some(statefile::kept_note(file, &copy)))
+                }
+                Err(e) => return Err(e),
+            };
+            f(&mut l);
+            let v = json!({ "added": l.added, "hidden": l.hidden });
+            statefile::write(file, &statefile::encode(&v, true)?)?;
+            Ok(note)
+        })
     }
 }
 
@@ -186,18 +185,30 @@ pub fn dirs(path: Option<&str>, roots: &[PathBuf]) -> Res {
 pub fn add(path: &str, roots: &[PathBuf]) -> Res {
     let p = inside(path, &allowed(roots))?;
     let shown = p.display().to_string();
-    registry::record_local(&p);
-    let mut l = Listed::read().map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
-    l.hidden.retain(|h| *h != shown);
-    if !l.added.contains(&shown) {
-        l.added.push(shown.clone());
+    let mut notes: Vec<String> = Vec::new();
+    let fail = |e: anyhow::Error| err(ErrorKind::Internal, format!("{e:#}"));
+    notes.extend(
+        Registry::user()
+            .touch_fixing(&Entry::local(shown.clone()))
+            .map_err(fail)?,
+    );
+    notes.extend(
+        Listed::update_at(&listed_file(), true, |l| {
+            l.hidden.retain(|h| *h != shown);
+            if !l.added.contains(&shown) {
+                l.added.push(shown.clone());
+            }
+        })
+        .map_err(fail)?,
+    );
+    for n in &notes {
+        eprintln!("{n}");
     }
-    l.save()
-        .map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
     Ok(json!({
         "path": shown,
         "name": Entry::local(shown.clone()).name(),
         "initialised": p.join(".prism/prism.toml").is_file(),
+        "note": notes.join(" "),
     }))
 }
 
@@ -213,16 +224,18 @@ pub fn remove(path: &str) -> Res {
         .forget_path(&p.display().to_string())
         .map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?
         .is_some();
-    let mut l = Listed::read().map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
-    let added = l.added.len();
-    l.added
-        .retain(|a| *a != shown && *a != p.display().to_string());
-    if !l.hidden.contains(&shown) {
-        l.hidden.push(shown);
-    }
-    let was = was || l.added.len() != added;
-    l.save()
-        .map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
+    let mut dropped = false;
+    Listed::update_at(&listed_file(), false, |l| {
+        let added = l.added.len();
+        l.added
+            .retain(|a| *a != shown && *a != p.display().to_string());
+        if !l.hidden.contains(&shown) {
+            l.hidden.push(shown);
+        }
+        dropped = l.added.len() != added;
+    })
+    .map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
+    let was = was || dropped;
     Ok(json!({ "removed": was }))
 }
 
@@ -408,5 +421,48 @@ mod tests {
         assert!(Listed::read_from(&f).is_err());
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(Listed::read_from(&f).unwrap().added, ["/a"]);
+    }
+
+    #[test]
+    fn a_list_that_does_not_parse_is_kept_until_a_person_adds_a_project() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("web-projects.json");
+        let torn = r#"{"added":["/x/one","/x/two"],"hidden":["/x/gone"],"#;
+        std::fs::write(&f, torn).unwrap();
+        assert!(Listed::read_from(&f).is_err());
+        assert!(Listed::update_at(&f, false, |l| l.hidden.push("/y".into())).is_err());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), torn, "left as it was");
+        let note = Listed::update_at(&f, true, |l| l.added.push("/z".into()))
+            .unwrap()
+            .unwrap();
+        assert!(note.contains("kept a copy"), "{note}");
+        assert_eq!(Listed::read_from(&f).unwrap().added, ["/z"]);
+        let kept = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().contains(".unreadable-"))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(kept.path()).unwrap(), torn);
+    }
+
+    #[test]
+    fn changes_made_at_once_are_all_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("web-projects.json");
+        let hs: Vec<_> = (0..8)
+            .map(|t| {
+                let f = f.clone();
+                std::thread::spawn(move || {
+                    for i in 0..10 {
+                        Listed::update_at(&f, false, |l| l.added.push(format!("/{t}/{i}")))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(Listed::read_from(&f).unwrap().added.len(), 80);
     }
 }

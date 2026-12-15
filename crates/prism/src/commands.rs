@@ -2316,7 +2316,12 @@ fn print_row(r: &Row) {
 /// `prism dashboard [--json]`: a summary of every workspace in the user's registry.
 pub fn dashboard(json: bool) -> Result<()> {
     use prism_core::dashboard::{self, Context, State};
-    let entries = prism_core::registry::Registry::user().list();
+    let entries = prism_core::registry::Registry::user()
+        .load()
+        .unwrap_or_else(|e| {
+            eprintln!("{e:#}");
+            Vec::new()
+        });
     let probe = crate::remote::SshProbe;
     let cx = Context {
         remote: Some(&probe),

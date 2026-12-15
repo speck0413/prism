@@ -69,28 +69,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     done
 }
 
-/// Run `f` holding an exclusive lock (`<file>.lock`, an OS file lock: released when the process
-/// dies), so that read-modify-write cycles of one state file never interleave, in this process or
-/// across processes.
-pub(crate) fn locked<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
-    }
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".lock");
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_file_name(name))
-        .with_context(|| format!("locking {}", path.display()))?;
-    lock.lock()
-        .with_context(|| format!("locking {}", path.display()))?;
-    let out = f();
-    let _ = lock.unlock();
-    out
-}
+pub(crate) use crate::statefile::locked;
 
 /// A JSON state file: absent is empty; present but unreadable or unparseable is an error, never
 /// silently replaced.

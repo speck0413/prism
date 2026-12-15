@@ -5,64 +5,11 @@
 //! the dashboard reads it.
 
 use crate::detached::now;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "workspaces.json";
-
-/// How often, and how long apart, a read or a rename that a concurrent save made fail is tried
-/// again (about two seconds in all).
-const RETRIES: u32 = 100;
-const RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
-
-/// The text of a state file. `None` when it is missing or is not text. Any other failure is an
-/// error, never "empty": a caller that saves what it read would otherwise wipe the file. On
-/// Windows a read can fail for a moment while another process renames a new file over it, so it
-/// is tried again for about two seconds first.
-pub fn read_retrying(file: &Path) -> Result<Option<String>> {
-    let mut tries = 0;
-    loop {
-        match std::fs::read_to_string(file) {
-            Ok(t) => return Ok(Some(t)),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
-                ) =>
-            {
-                return Ok(None)
-            }
-            Err(e) if tries >= RETRIES => {
-                return Err(e).with_context(|| format!("reading {}", file.display()))
-            }
-            Err(_) => {
-                tries += 1;
-                std::thread::sleep(RETRY_WAIT);
-            }
-        }
-    }
-}
-
-/// Rename `tmp` over `dest`. On Windows that fails for a moment (sharing violation, access
-/// denied) while someone else reads or renames `dest`, so it is tried again first. A temporary
-/// file that could not be moved is removed.
-pub fn rename_retrying(tmp: &Path, dest: &Path) -> Result<()> {
-    let mut tries = 0;
-    loop {
-        match std::fs::rename(tmp, dest) {
-            Ok(()) => return Ok(()),
-            Err(_) if tries < RETRIES => {
-                tries += 1;
-                std::thread::sleep(RETRY_WAIT);
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(tmp);
-                return Err(e).with_context(|| format!("writing {}", dest.display()));
-            }
-        }
-    }
-}
 
 /// One known workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,12 +149,12 @@ impl Registry {
         self.load().unwrap_or_default()
     }
 
-    /// Like `list`, but a file that exists and cannot be read is an error, never an empty list:
-    /// saving that empty list back would wipe the registry. On Windows a read can fail for a
-    /// moment while another process renames a new registry over the file, so it is retried.
+    /// Like `list`, but a file that exists and cannot be read or parsed is an error, never an
+    /// empty list: saving that empty list back would wipe the registry. On Windows a read can
+    /// fail for a moment while another process renames a new registry over the file, so it is
+    /// retried.
     pub fn load(&self) -> Result<Vec<Entry>> {
-        let text = read_retrying(&self.file)?.unwrap_or_default();
-        let mut v: Vec<Entry> = serde_json::from_str(&text).unwrap_or_default();
+        let mut v: Vec<Entry> = crate::statefile::read_json_or_default(&self.file)?;
         // Entries saved with the long form of a Windows path read as the short one.
         for e in v.iter_mut().filter(|e| e.host.is_none()) {
             e.path = plain_path(&e.path);
@@ -223,32 +170,46 @@ impl Registry {
     }
 
     fn save(&self, entries: &[Entry]) -> Result<()> {
-        if let Some(dir) = self.file.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        // One temporary file per writer: processes saving at once must not write the same one.
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let tmp = self.file.with_extension(format!(
-            "json.{}.{}.tmp",
-            std::process::id(),
-            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::write(&tmp, serde_json::to_string_pretty(entries)? + "\n")?;
-        rename_retrying(&tmp, &self.file)
+        crate::statefile::write(&self.file, &crate::statefile::encode(&entries, true)?)
+    }
+
+    /// Load, change and save under the registry's lock, so processes that record a workspace at
+    /// the same moment never lose each other's entry. A registry that cannot be read or parsed
+    /// is an error and is left as it is.
+    fn update<R>(&self, f: impl FnOnce(&mut Vec<Entry>) -> R) -> Result<R> {
+        crate::statefile::locked(&self.file, || {
+            let mut all = self.load()?;
+            let out = f(&mut all);
+            self.save(&all)?;
+            Ok(out)
+        })
     }
 
     /// Record that `entry` was opened at `at` (unix seconds): added, or its time moved up.
     pub fn touch_at(&self, entry: &Entry, at: u64) -> Result<()> {
-        let mut all = self.load()?;
-        let key = entry.key();
-        match all.iter_mut().find(|e| e.key() == key) {
-            Some(e) => e.last_opened = at,
-            None => all.push(Entry {
-                last_opened: at,
-                ..entry.clone()
-            }),
-        }
-        self.save(&all)
+        self.update(|all| put(all, entry, at))
+    }
+
+    /// `touch`, for when a person adds a workspace themselves: a registry that cannot be parsed
+    /// is copied aside (`workspaces.json.unreadable-<time>`) and a new one started with this
+    /// workspace. The sentence that tells them so, when that happened.
+    pub fn touch_fixing(&self, entry: &Entry) -> Result<Option<String>> {
+        crate::statefile::locked(&self.file, || {
+            let (mut all, note) = match self.load() {
+                Ok(all) => (all, None),
+                Err(e) if crate::statefile::unreadable(&e).is_some() => {
+                    let copy = crate::statefile::keep_copy(&self.file)?;
+                    (
+                        Vec::new(),
+                        Some(crate::statefile::kept_note(&self.file, &copy)),
+                    )
+                }
+                Err(e) => return Err(e),
+            };
+            put(&mut all, entry, now());
+            self.save(&all)?;
+            Ok(note)
+        })
     }
 
     pub fn touch(&self, entry: &Entry) -> Result<()> {
@@ -258,17 +219,17 @@ impl Registry {
     /// Remove an entry by key; true when it was there. A local workspace gets back the file
     /// labels Prism's Windows sandbox gave it.
     pub fn forget(&self, key: &str) -> Result<bool> {
-        let mut all = self.load()?;
-        let before = all.len();
-        for e in all.iter().filter(|e| e.key() == key && e.host.is_none()) {
-            let ws = crate::workspace::Workspace::at(std::path::Path::new(&e.path));
-            if let Err(why) = crate::sandbox::release(&ws) {
-                eprintln!("warning: {why}");
+        self.update(|all| {
+            let before = all.len();
+            for e in all.iter().filter(|e| e.key() == key && e.host.is_none()) {
+                let ws = crate::workspace::Workspace::at(std::path::Path::new(&e.path));
+                if let Err(why) = crate::sandbox::release(&ws) {
+                    eprintln!("warning: {why}");
+                }
             }
-        }
-        all.retain(|e| e.key() != key);
-        self.save(&all)?;
-        Ok(all.len() != before)
+            all.retain(|e| e.key() != key);
+            all.len() != before
+        })
     }
 
     /// Forget the local entry for `path` (as typed: a trailing slash or a different spelling of
@@ -301,6 +262,18 @@ impl Registry {
             self.forget(&e.key())?;
         }
         Ok(gone)
+    }
+}
+
+/// Add `entry` opened at `at`, or move its time up.
+fn put(all: &mut Vec<Entry>, entry: &Entry, at: u64) {
+    let key = entry.key();
+    match all.iter_mut().find(|e| e.key() == key) {
+        Some(e) => e.last_opened = at,
+        None => all.push(Entry {
+            last_opened: at,
+            ..entry.clone()
+        }),
     }
 }
 
@@ -463,12 +436,64 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_file_reads_as_empty_and_is_replaced_by_the_next_write() {
+    fn a_registry_that_does_not_parse_is_kept_until_a_person_adds_a_project() {
         let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join(FILE), "not json").unwrap();
         let r = Registry::at(d.path());
-        assert!(r.list().is_empty());
-        r.touch_at(&Entry::local("/a"), 1).unwrap();
+        for i in 0..5 {
+            r.touch_at(&Entry::local(format!("/proj/{i}")), 100 + i)
+                .unwrap();
+        }
+        // Cut short, as a torn write or a synced copy would leave it.
+        let file = d.path().join(FILE);
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, &text[..text.len() / 2]).unwrap();
+        assert!(r.list().is_empty(), "nothing to show");
+        assert!(r.load().is_err());
+        // Opening a project (every command does) leaves the file as it is.
+        assert!(r.touch_at(&Entry::local("/proj/new"), 200).is_err());
+        assert!(r.forget("/proj/1").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            text[..text.len() / 2]
+        );
+        // A person adding a project: the old file is kept beside it, and they are told.
+        let note = r.touch_fixing(&Entry::local("/proj/new")).unwrap().unwrap();
+        assert!(note.contains("kept a copy"), "{note}");
+        let copies: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("workspaces.json.unreadable-")
+            })
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(copies[0].path()).unwrap(),
+            text[..text.len() / 2]
+        );
         assert_eq!(r.list().len(), 1);
+        assert_eq!(r.touch_fixing(&Entry::local("/b")).unwrap(), None);
+    }
+
+    #[test]
+    fn workspaces_recorded_at_the_same_moment_are_all_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let hs: Vec<_> = (0..16)
+            .map(|t| {
+                let dir = d.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let r = Registry::at(&dir);
+                    for i in 0..10 {
+                        r.touch(&Entry::local(format!("/p/{t}/{i}"))).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(Registry::at(d.path()).list().len(), 160);
     }
 }
