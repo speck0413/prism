@@ -608,6 +608,45 @@ mod tests {
         assert_eq!(sorted.len(), names.len(), "duplicate template names");
     }
 
+    /// The variable names a template's text uses (`{{name}}`, `{{#name}}`, `{{^name}}`).
+    fn names_in(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("{{") {
+            let after = &rest[at + 2..];
+            let Some(end) = after.find("}}") else { break };
+            let name = after[..end].trim_start_matches(['#', '^', '/']);
+            if !name.is_empty() && !out.iter().any(|n| n == name) {
+                out.push(name.to_string());
+            }
+            rest = &after[end + 2..];
+        }
+        out
+    }
+
+    #[test]
+    fn every_template_renders_with_no_braces_left_with_and_without_its_variables() {
+        let mut bodies: Vec<(String, String)> = Vec::new();
+        for (name, text) in DEFAULTS.iter().chain(OWNER) {
+            let t = Template::parse(text);
+            bodies.push((name.to_string(), t.body.clone()));
+            for (k, v) in &t.meta {
+                bodies.push((format!("{name}:{k}"), v.clone()));
+            }
+        }
+        for (name, body) in bodies {
+            let names = names_in(&body);
+            for value in ["x", ""] {
+                let vars: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), value)).collect();
+                let out = render_text(&body, &vars);
+                assert!(
+                    !out.contains("{{") && !out.contains("}}"),
+                    "{name} with {value:?} leaves braces:\n{out}"
+                );
+            }
+        }
+    }
+
     /// Every `.rs` file under `crates/*/src`, as text, outside this file.
     fn sources() -> String {
         fn walk(dir: &std::path::Path, out: &mut String) {
