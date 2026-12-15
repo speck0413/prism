@@ -127,18 +127,20 @@ async function boardCardSheet(k, c) {
   const line = (key, v) => (v && String(v).trim() ? h('p', {}, h('span', { class: 'app-cardkey' }, `${key}: `), v) : null);
   const running = p.build && p.build.running;
   const notStarted = card.status === 'not_started';
+  const run = card.status === 'in_progress';
   const btn = (label, enabled, f, primary) => h('button', { class: 'ui-btn' + (primary ? ' ui-btn-primary' : ''), type: 'button', disabled: !enabled, onclick: () => { d.close(); f(); } }, label);
   const body = h('div', { class: 'app-sheet-list app-carddetail' },
     h('p', {}, h('span', { class: 'ui-chip', 'data-status': BOARD_STATUS[c.key] }, c.label), ' ', h('span', { class: 'ui-secondary' }, p.idea ? shortText(p.idea, 60) : '')),
     line('A tester', card.acceptance), line('Builds', card.spec), card.est_lines ? line('Size', `about ${card.est_lines} changed lines`) : null,
     card.status === 'needs_you' ? h('p', { class: 'app-cardneed' }, `Needs you: ${card.reason}`) : null,
     card.status === 'done' ? [line('Evidence', card.evidence), line('Commit', card.commit)] : null,
+    run ? h('p', { class: 'ui-secondary app-runwhy' }, 'This card is running. Stop it first to edit or move it.') : null,
     !notStarted ? null : h('p', { class: 'ui-secondary' }, running ? 'A build of this plan is running; this card waits its turn.' : 'Build runs this card next, then the plan\'s other cards.'));
   const foot = h('div', { class: 'app-actions app-board-actions' },
     btn('Build', card.status !== 'done' && !(running && card.status === 'in_progress'), () => boardAct(k.plan, { act: card.status === 'needs_you' ? 'retry' : 'build_card', card: k.id }), true),
-    btn('Move up', notStarted && card.can_up, () => boardAct(k.plan, { act: 'move', card: k.id, step: -1 }, `${k.id} moved up.`)),
-    btn('Move down', notStarted && card.can_down, () => boardAct(k.plan, { act: 'move', card: k.id, step: 1 }, `${k.id} moved down.`)),
-    btn('Edit', notStarted, () => boardEdit(k.plan, card)),
+    btn('Move up', !run && card.can_up, () => boardAct(k.plan, { act: 'move', card: k.id, step: -1 }, `${k.id} moved up.`)),
+    btn('Move down', !run && card.can_down, () => boardAct(k.plan, { act: 'move', card: k.id, step: 1 }, `${k.id} moved down.`)),
+    btn('Edit', !run, () => boardEdit(k.plan, card)),
     btn('Open in the plan', true, async () => { show('plan'); await resumePlan(k.plan); }));
   const d = sheet('board-card', `${k.id} ${k.title}`, body, [foot]);
 }

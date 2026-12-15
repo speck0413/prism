@@ -5512,7 +5512,7 @@ function cardRow(k, a) {
   const st = k.dropped || k.held ? 'waiting' : CARD_STATUS[k.status];
   const open = plan.cardOpen.has(k.id) || k.status === 'needs_you';
   const word = k.dropped ? 'Dropped' : k.held ? 'On hold' : k.status_label;
-  const drag = k.status === 'not_started' && !k.dropped && wide();
+  const drag = k.status !== 'in_progress' && !k.dropped && wide();
   const grip = drag ? h('span', { class: 'app-grip', draggable: 'true', 'aria-label': `Drag ${k.id}`, title: 'Drag to move',
     ondragstart: (e) => { plan.drag = k.id; e.dataTransfer.setData('text/plain', k.id); e.dataTransfer.effectAllowed = 'move'; },
     ondragend: () => { plan.drag = null; for (const x of document.querySelectorAll('.drop-before,.drop-after')) x.classList.remove('drop-before', 'drop-after'); } }, '⠿') : null;
@@ -5591,15 +5591,17 @@ function menuSheet(id, title, rows) {
     !enabled && why ? h('span', { class: 'app-choice-cap app-menuwhy' }, why) : null))));
   return d;
 }
+const RUNNING_WHY = 'This card is running. Stop it first to edit or move it.';
 function cardSheet(k, a) {
   const c = plan.cur.cards;
   const s = k.status;
   const ns = s === 'not_started';
+  const run = s === 'in_progress';
   const label = `${k.id} ${k.title}`;
   const building = plan.cur.build.running;
   menuSheet('card-menu', label, [
     ['Comment', true, '', () => textSheet('comment', `Comment on ${label}`, 'Say what you want changed or kept in mind. It waits and is read at the next natural break in the work; it never interrupts.', 'Your comment', 'Leave comment', (text) => cardAct({ act: 'comment', card: k.id, text, label }))],
-    ns ? ['Edit', true, '', () => editSheet(k)] : ['Edit', false, 'This card has started. Use Comment to change it.', null],
+    run ? ['Edit', false, RUNNING_WHY, null] : ['Edit', true, '', () => editSheet(k)],
     s === 'done' ? ['Show evidence', true, '', () => { plan.cardOpen.add(k.id); planBody(); $(`#card-${k.id}`).scrollIntoView({ block: 'center' }); }] : null,
     s === 'done' ? ['Reopen', true, '', () => reopenSheet(k)] : null,
     s === 'done' ? [k.archived ? 'Bring back from the archive' : 'Archive', true, '', () => cardAct({ act: 'archive', card: k.id, on: !k.archived })] : null,
@@ -5609,8 +5611,8 @@ function cardSheet(k, a) {
     s === 'needs_you' ? ['Hold', true, '', () => cardAct({ act: 'hold', card: k.id, on: true })] : null,
     s === 'needs_you' ? ['Stop', true, '', () => cardAct({ act: 'stop_card', card: k.id })] : null,
     ns ? ['Do next', !k.next && !k.dropped, 'This card is already next.', () => cardAct({ act: 'do_next', card: k.id })] : null,
-    ns ? ['Move up', k.can_up, 'It is first in its area.', () => cardAct({ act: 'move', card: k.id, step: -1 })] : null,
-    ns ? ['Move down', k.can_down, 'It is last in its area.', () => cardAct({ act: 'move', card: k.id, step: 1 })] : null,
+    run ? ['Move up', false, RUNNING_WHY, null] : ['Move up', k.can_up, 'It is first in its area.', () => cardAct({ act: 'move', card: k.id, step: -1 })],
+    run ? ['Move down', false, RUNNING_WHY, null] : ['Move down', k.can_down, 'It is last in its area.', () => cardAct({ act: 'move', card: k.id, step: 1 })],
     ns ? [k.held ? 'Take off hold' : 'Hold', !k.dropped, '', () => cardAct({ act: 'hold', card: k.id, on: !k.held })] : null,
     ns ? ['Drop', !k.dropped, 'Already dropped.', () => cardAct({ act: 'drop', card: k.id })] : null,
     ns ? ['Split', k.can_split, 'Only a card over about 300 changed lines can be split.', () => proposeSheet('split', k, a)] : null,
@@ -5655,7 +5657,7 @@ function editSheet(k) {
     if (await cardAct({ act: 'edit', card: k.id, title: title.value, acceptance: acc.value, spec: spec.value }) !== false) d.close();
   } }, 'Save changes');
   title.addEventListener('input', () => { save.disabled = !title.value.trim(); });
-  const d = sheet('edit-sheet', `Edit ${k.id}`, h('div', { class: 'app-sheet-list' }, h('p', { class: 'ui-secondary' }, 'This card has not started, so you can change it directly.'), tl, title, al, acc, sl, spec),
+  const d = sheet('edit-sheet', `Edit ${k.id}`, h('div', { class: 'app-sheet-list' }, h('p', { class: 'ui-secondary' }, k.status === 'not_started' ? 'This card has not started, so you can change it directly.' : 'Saving changes the card. A card that is already built or failed keeps its status until it is moved or reopened.'), tl, title, al, acc, sl, spec),
     [h('button', { class: 'ui-btn', type: 'button', onclick: () => d.close() }, 'Cancel'), save]);
 }
 // Ask why / Add card here / Split: a question to the interviewer's model; Add and Split change

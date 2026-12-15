@@ -1889,6 +1889,28 @@ let page;
     await page.locator('[data-col="done"]').getByRole('button', { name: /^Card T0\d Filter click/ }).waitFor();
     check(await page.locator('[data-col="todo"] .app-bcard').count() === 0, 'every card of the built feature is done');
     await shot(page, 'board-feature-built');
+    // Edit and Move work on a card that is done, not only on one that never started.
+    {
+      const doneCol = page.locator('[data-col="done"]');
+      await doneCol.getByRole('button', { name: /^Card T0\d Filter click/ }).first().click();
+      const bd = page.locator('#board-card');
+      await bd.waitFor();
+      check(await bd.getByRole('button', { name: 'Edit', exact: true }).isEnabled(), 'Edit works on a done card on the Board');
+      const up = await bd.getByRole('button', { name: 'Move up' }).isEnabled();
+      const down = await bd.getByRole('button', { name: 'Move down' }).isEnabled();
+      check(up || down, 'Move works on a done card on the Board');
+      const heading = await bd.locator('.ui-sheet-title, h2, h3').first().innerText().catch(() => '');
+      const cardId = (heading.match(/T\d+/) || [])[0] || (await bd.innerText()).match(/T\d+/)[0];
+      await bd.getByRole('button', { name: 'Edit', exact: true }).click();
+      const be = page.locator('#board-edit');
+      await be.getByLabel('Title').fill('Filter list renamed');
+      await be.getByRole('button', { name: 'Save changes' }).click();
+      await be.waitFor({ state: 'detached' });
+      await doneCol.getByRole('button', { name: new RegExp(`^Card ${cardId} Filter list renamed`) }).click();
+      await bd.getByRole('button', { name: up ? 'Move up' : 'Move down' }).click();
+      await page.locator('[data-col="todo"]').getByRole('button', { name: new RegExp(`^Card ${cardId} Filter list renamed`) }).waitFor({ timeout: 10000 });
+      check(true, 'moving a done card puts it back in To do');
+    }
 
     // A model of your own run by pi: its real id, pi's thinking levels, and the level reaches pi.
     await openProject('other');
