@@ -217,8 +217,10 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
             if !running && !queue.is_empty() {
                 let mut call = spec.clone();
                 call.resume = if can_resume { session_id.clone() } else { None };
-                // Only a new session is given the context: one it continues already holds it.
-                if call.resume.is_none() && !call.meta.first_input.is_empty() {
+                // Only a new session is given the context: one it continues already holds it,
+                // unless it changed since.
+                let changed = first && call.meta.context_changed;
+                if (call.resume.is_none() || changed) && !call.meta.first_input.is_empty() {
                     queue.insert(0, call.meta.first_input.clone());
                 }
                 // The mode's note follows the first message of this session handle (a mode
@@ -465,6 +467,16 @@ mod tests {
         req.spec.resume = Some("old".into());
         let (prompts, _) = run_with(true, req.clone());
         assert_eq!(prompts[0], ("a".to_string(), Some("old".to_string())));
+        // Unless the context changed since (a rule kept, memory reloaded): then its first
+        // message carries the new one, and only that message.
+        let mut changed = req.clone();
+        changed.spec.meta.context_changed = true;
+        let (prompts, _) = run_with(true, changed);
+        assert_eq!(
+            prompts[0],
+            ("CTX\n\na".to_string(), Some("old".to_string()))
+        );
+        assert_eq!(prompts[1].0, "b\n\nc");
         // A backend that cannot continue a session starts a new one every turn.
         let (prompts, _) = run_with(false, req);
         assert_eq!(prompts[1].0, "CTX\n\nb\n\nc");

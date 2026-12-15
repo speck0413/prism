@@ -200,6 +200,8 @@ pub struct Meta {
     pub limits: crate::guard::TurnLimits,
     /// Workspace context to send with the first user message of a session.
     pub first_input: String,
+    /// The context differs from what the resumed session was last given: send it again.
+    pub context_changed: bool,
     /// A chat's mode (what this session may do, its tools), sent with the first message of every
     /// session started for it, as the system prompt stays the same across modes.
     pub mode_note: String,

@@ -549,6 +549,14 @@ fn a_chat_session_that_continues_one_does_not_send_the_context_again() {
         "{sent}"
     );
     assert!(sent.contains("hello"), "{sent}");
+    // A restart because the context changed (a rule kept) hands the new context over once.
+    let (_, mut req) = setup
+        .chat_session(&env.ws, Kind::Code, None, Some("live-1"), &[])
+        .unwrap();
+    req.spec.meta.context_changed = true;
+    env.run(&setup, &req);
+    assert_eq!(flag(&env.argv(3), "--resume"), Some("live-1"));
+    assert!(env.input(3).contains("rules:CLAUDE.md"), "{}", env.input(3));
 }
 
 #[test]

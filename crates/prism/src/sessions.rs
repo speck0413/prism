@@ -1043,6 +1043,9 @@ struct Live {
     /// The rules we keep as the live session's prompt carries them: a change restarts it, so a
     /// rule kept mid-chat applies to the next turn.
     rules: String,
+    /// The workspace context the chat's session was last given: a resumed one gets it again
+    /// only when it differs (empty: not known, so it is sent).
+    context: String,
     stopping: bool,
     /// The model Auto switched the chat to (`None`: the small size).
     auto_model: Option<String>,
@@ -2146,6 +2149,7 @@ impl Worker {
         }
         l.profile = None;
         l.ctx_tokens = 0;
+        l.context.clear();
         l.succeeded = session.is_some();
         l.sid = session.unwrap_or_default();
     }
@@ -3925,6 +3929,9 @@ impl Worker {
         }
         l.stale = false;
         l.rules = rules;
+        req.spec.meta.context_changed =
+            req.spec.resume.is_some() && req.spec.meta.first_input != l.context;
+        l.context.clone_from(&req.spec.meta.first_input);
         let (control, events) = session::start(&backend, &req)?.into_parts();
         l.profile = Some(profile);
         l.effort = effort;

@@ -17,8 +17,9 @@ use std::thread;
 pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHandle> {
     let (handle, wiring) = new_session();
     let mut req = req.clone();
-    // A session that continues (or forks) another already holds the context in its history.
-    if req.spec.resume.is_some() {
+    // A session that continues (or forks) another already holds the context in its history,
+    // unless it changed since.
+    if req.spec.resume.is_some() && !req.spec.meta.context_changed {
         req.spec.meta.first_input.clear();
     }
     let resume = req.spec.resume.clone();

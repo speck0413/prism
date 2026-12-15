@@ -148,6 +148,9 @@ pub(super) struct Chat {
     pub(super) gen: u64,
     sid: String,
     succeeded: bool,
+    /// The workspace context the session was last given: a resumed one gets it again only
+    /// when it differs (empty: not known, so it is sent).
+    context: String,
     pub(super) model: String,
     /// The model's name for people ("Haiku 5.5"), from the catalogue; empty when unknown.
     name: String,
@@ -277,6 +280,7 @@ impl Chat {
             gen: 0,
             sid: String::new(),
             succeeded: false,
+            context: String::new(),
             model: String::new(),
             name: String::new(),
             effort: String::new(),
@@ -351,6 +355,7 @@ impl Chat {
     pub(super) fn resume_with(&mut self, session: String) {
         self.succeeded = !session.is_empty();
         self.sid = session;
+        self.context.clear();
         self.ctx_tokens = None;
         self.scroll = 0;
         self.selected_tool = None;
@@ -645,6 +650,9 @@ impl App {
             .map(|m| m.name.clone())
             .unwrap_or_default();
         self.chat.profile = Some(profile);
+        req.spec.meta.context_changed =
+            req.spec.resume.is_some() && req.spec.meta.first_input != self.chat.context;
+        self.chat.context.clone_from(&req.spec.meta.first_input);
         let (control, events) = session::start(&backend, &req)?.into_parts();
         self.chat.acts.backend = req.spec.backend;
         if req.spec.resume.is_none() {
@@ -744,6 +752,7 @@ impl App {
             }
             self.chat.succeeded = session.is_some();
             self.chat.sid = session.unwrap_or_default();
+            self.chat.context.clear();
         }
         if reply.restart {
             self.chat_restart();

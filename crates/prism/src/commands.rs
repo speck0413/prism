@@ -580,6 +580,9 @@ struct Chat {
     /// that is gone): the next message is handed the topic's earlier messages (`true`: the
     /// conversation was on another model).
     earlier: Option<bool>,
+    /// The workspace context the session was last given: a resumed one gets it again only
+    /// when it differs (empty: not known, so it is sent).
+    context: String,
 }
 
 type CodeSlot = Arc<Mutex<Option<CodeTurn>>>;
@@ -669,6 +672,9 @@ impl Chat {
         self.family = req.spec.family.clone();
         self.tools = req.spec.tools.clone();
         req.spec.meta.limits = self.limits.clone();
+        req.spec.meta.context_changed =
+            req.spec.resume.is_some() && req.spec.meta.first_input != self.context;
+        self.context.clone_from(&req.spec.meta.first_input);
         let (control, events) = session::start(&backend, &req)?.into_parts();
         let printer = Printer {
             ws: self.ws.clone(),
@@ -1056,6 +1062,7 @@ impl Chat {
         self.succeeded.store(false, Ordering::SeqCst);
         *self.sid.lock().unwrap() = String::new();
         self.resume = session;
+        self.context.clear();
         self.start()
     }
 
@@ -1334,6 +1341,7 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
         auto_model: None,
         switch_card: None,
         earlier: None,
+        context: String::new(),
     };
     if chat.rl.setup.config.topics.enabled {
         chat.topics = Some(Topics::open(
