@@ -26,6 +26,8 @@ use std::io::Write;
 pub(crate) const TURN_MARK: &str = "\n=====\n";
 use std::path::PathBuf;
 
+mod merge;
+
 pub(crate) const MAX_MESSAGES: usize = 30;
 pub(crate) const MAX_MESSAGE_CHARS: usize = 4000;
 const MAX_FILES: usize = 60;
@@ -780,6 +782,8 @@ fn write_turn(
     text: &str,
 ) -> std::io::Result<()> {
     let path = topic_file(ws, chat, &t.id);
+    // The read and the write of the file under the chat's lock, as every edit of it is.
+    let _held = lock_chats(ws, &[chat]).map_err(std::io::Error::other)?;
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let body = old.split_once(TURN_MARK).map_or("", |(_, b)| b);
     let mut out = format!("{}{body}", header(chat, t));
@@ -1090,6 +1094,9 @@ pub struct Topics {
     cfg: TopicsConfig,
     backend: String,
     pub index: Index,
+    /// The index as it was last read or written here: what another program changed on disk
+    /// since is kept when this one saves (see `merge.rs`).
+    base: Index,
     pending: Option<Pending>,
     /// Lines the next reply starts with (the chat got its name).
     notes: Vec<String>,
@@ -1222,6 +1229,8 @@ impl Topics {
             ws: ws.clone(),
             cfg: cfg.clone(),
             backend: backend.into(),
+            // What is on disk: `index` may carry changes not saved yet (a seeded record).
+            base: Index::load(ws, &index.chat).unwrap_or_else(|| index.clone()),
             index,
             pending: None,
             notes: Vec::new(),
@@ -1274,6 +1283,7 @@ impl Topics {
         let Some(index) = Index::load(&self.ws, &self.index.chat) else {
             return false;
         };
+        self.base = index.clone();
         self.index = index;
         if let Some(p) = &self.pinned {
             if self.index.thread(p).is_none() {
@@ -1318,7 +1328,7 @@ impl Topics {
 
     /// Save the chat's index; a failed save becomes a note the next reply carries.
     fn save(&mut self) {
-        if self.index.save(&self.ws).is_err() {
+        if self.save_merged().is_err() {
             self.save_failed();
         }
     }
