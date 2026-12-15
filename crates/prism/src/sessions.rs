@@ -1064,6 +1064,17 @@ struct Live {
     compacted: bool,
     /// The model that answers, as the live session's CLI reports it (a family word resolved).
     answered: Option<String>,
+    /// The live session runs one call per turn (no live input): a message sent while it runs
+    /// waits in the holder and goes after the turn, as its own turn.
+    queued: bool,
+    /// The session (backend, id) that answered before a switch to another backend: kept when the
+    /// new one fails before it answered anything (a model name the harness refuses).
+    kept: Option<(String, String)>,
+    /// A session id the running turn reported in place of the one that answered: it counts once
+    /// the model answers in it.
+    pending_sid: Option<String>,
+    /// The model answered in the running turn (text, thinking or a tool call).
+    turn_answered: bool,
 }
 
 /// What the holder's worker gets: a line from the inbox, or an event of the live session (a
@@ -1149,6 +1160,7 @@ impl Routed {
             idle_done: false,
             handover_failed: false,
             untaken: Vec::new(),
+            held: Default::default(),
         };
         if let Some(chat) = o.chat {
             worker.open_chat(&chat, o.resume.as_deref(), o.takeover.is_some())?;
@@ -1183,6 +1195,8 @@ impl Routed {
                         if w.hand_over(&rx) {
                             break;
                         }
+                        w.release_held();
+                        w.mark_taken();
                         if compacted.elapsed() >= IDLE_TICK {
                             compacted = Instant::now();
                             w.idle_tick();
@@ -1336,6 +1350,10 @@ struct Chat {
     reloadable: Option<prism_core::reload::Reloadable>,
 }
 
+/// A message waiting for the running turn to end: text, client id, options, card choice and
+/// where its inbox line ends.
+type Held = (String, Option<String>, SendOpts, Option<String>, u64);
+
 struct Worker {
     cx: Ctx,
     ws: Workspace,
@@ -1406,6 +1424,11 @@ struct Worker {
     /// Messages handled but not yet recorded as taken (their inbox line ends): a message that
     /// waits for the topic card is not in the chat's record yet.
     untaken: Vec<u64>,
+    /// Messages sent while a turn of a one-call-per-turn session ran, oldest first: each goes
+    /// after the running turn ends (so its answer is filed under it), Stop drops them. A held
+    /// message is taken only when it goes: one dropped, or left by a holder that stopped, is
+    /// shown as unanswered when the chat opens again.
+    held: std::collections::VecDeque<Held>,
 }
 
 /// The fallback question waiting for the person's answer: where it goes, what was unavailable.
@@ -1452,6 +1475,29 @@ impl Worker {
         if !self.cx.active() {
             return;
         }
+        let item = match item {
+            Work::Line(text, cid, opts, choice, end) if self.holds(&text) => {
+                self.held.push_back((text, cid, opts, choice, end));
+                return;
+            }
+            Work::Interrupt | Work::Stop => {
+                self.held.clear();
+                item
+            }
+            Work::Seen(e) => {
+                let ended = match &e {
+                    Event::Done(_) | Event::Interrupted { .. } => true,
+                    Event::GuardTripped { rule, .. } => prism_core::guard::size_limit(rule),
+                    _ => false,
+                };
+                self.seen(e);
+                if ended {
+                    self.release_held();
+                }
+                return;
+            }
+            item => item,
+        };
         match item {
             Work::RefreshTopics(pin) => {
                 // A tree edit may have landed since the viewer opened. Never save
@@ -1541,6 +1587,36 @@ impl Worker {
         }
     }
 
+    /// A message waits in the holder while a turn of a one-call-per-turn session runs (a command
+    /// does not wait).
+    fn holds(&self, text: &str) -> bool {
+        if text.trim_start().starts_with('/') {
+            return false;
+        }
+        let l = self.live.lock().unwrap();
+        l.queued && l.control.as_ref().is_some_and(|c| c.is_busy())
+    }
+
+    /// After a turn ended: the oldest waiting message goes, as a message of its own (the next one
+    /// waits for its turn to end). The session says it is free just after its last event.
+    fn release_held(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let end = Instant::now() + Duration::from_millis(500);
+        while self.busy() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if self.busy() {
+            // The tick tries again.
+            return;
+        }
+        if let Some((text, cid, opts, choice, end)) = self.held.pop_front() {
+            self.untaken.push(end);
+            self.handle(&text, cid, opts, choice);
+        }
+    }
+
     /// Nothing is running, asked or waiting (whatever the status says).
     fn quiet(&self) -> bool {
         self.rule_asked.is_none() && self.quiet_but_rule()
@@ -1563,6 +1639,7 @@ impl Worker {
             && self.probe_asked.is_none()
             && self.size_asked.is_none()
             && self.room_retry.is_none()
+            && self.held.is_empty()
     }
 
     /// The program file this holder started from was replaced (an update): at rest, the session
@@ -2517,8 +2594,22 @@ impl Worker {
                 self.reset_limits();
                 return;
             }
-            let kind = self.last_turn.as_ref().map_or(Kind::Ask, |(_, kind)| *kind);
-            let text = self.words("guard_resume", &[]);
+            let (request, kind) = self
+                .last_turn
+                .clone()
+                .unwrap_or_else(|| (String::new(), Kind::Ask));
+            // Not a bare "Continue.": the request goes again, with what to do about it (a turn
+            // continued already carries the words once).
+            let lead = self.words("guard_request", &[("request", "")]);
+            let request = request
+                .strip_prefix(lead.trim_end())
+                .map_or(request.as_str(), str::trim_start)
+                .to_string();
+            let text = if request.trim().is_empty() {
+                self.words("guard_resume", &[])
+            } else {
+                self.words("guard_request", &[("request", &request)])
+            };
             if let Some(t) = self.chat.as_mut().and_then(|c| c.topics.as_mut()) {
                 t.message_here(&text);
             }
@@ -2994,6 +3085,14 @@ impl Worker {
         let tools = std::mem::take(&mut c.turn_tools);
         let asked = std::mem::take(&mut c.turn_asked);
         let tokens = c.turn_tokens.take();
+        // A turn that failed before the model answered leaves the topic's session (and backend)
+        // as they were: the chat goes on with the session that answered.
+        let unanswered = d.is_error && text.trim().is_empty() && tools.is_empty();
+        let session = if unanswered {
+            String::new()
+        } else {
+            d.session_id.clone()
+        };
         if let Some(t) = c.topics.as_mut() {
             let u = &d.usage;
             let ctx =
@@ -3003,16 +3102,21 @@ impl Worker {
                 asked: if asked > 0 { asked } else { at },
                 at,
                 cost_usd: d.cost_usd,
-                input_tokens: d.usage.input_tokens,
+                input_tokens: u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens,
+                uncached_input_tokens: u.input_tokens,
                 output_tokens: d.usage.output_tokens,
                 tools,
                 checkpoint,
-                session: d.session_id.clone(),
-                backend: self.live.lock().unwrap().backend.clone(),
+                session: session.clone(),
+                backend: if unanswered {
+                    String::new()
+                } else {
+                    self.live.lock().unwrap().backend.clone()
+                },
                 msg,
             };
-            t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
-            t.record_turn(&d.session_id, &meta.backend, &changed);
+            t.turn_done_with(&session, ctx, &files, &text, &meta);
+            t.record_turn(&session, &meta.backend, &changed);
             self.topics_event();
         }
     }
@@ -3860,6 +3964,12 @@ impl Worker {
             &prism_core::memory::read(&self.ws).unwrap_or_default(),
             prism_core::memory::cap(&self.ws),
         );
+        // A turn of a one-call-per-turn session runs: the message joins it, never a second call
+        // beside it (two calls on one conversation conflict, and the answer of the replaced one
+        // would come late, after Stop or under the next message).
+        if let Some(c) = l.control.as_ref().filter(|c| l.queued && c.is_busy()) {
+            return Ok((c.clone(), None));
+        }
         if let (Some(c), false) = (&l.control, l.stale) {
             if l.profile.as_ref() == Some(&wanted) && l.effort == effort && l.rules == rules {
                 return Ok((c.clone(), None));
@@ -3877,10 +3987,13 @@ impl Worker {
         // starts there, and the message hands it the topic's latest messages.
         let mut crossed =
             req.spec.resume.is_some() && !l.backend.is_empty() && l.backend != req.spec.backend;
+        // The session that answered, kept in case the new backend fails before it answers.
+        let mut before = crossed.then(|| (l.backend.clone(), l.sid.clone()));
         // A fork of an earlier session (a branch, an Edit or a Resend): only its own backend
         // can continue it; another starts fresh, handed the topic's latest messages.
         if let Some(f) = l.start_from.take() {
             let backend = req.spec.backend.clone();
+            before = None;
             if !prism_core::chatops::fork_spec(&mut req.spec, &f, &backend) {
                 req.spec.resume = None;
                 l.backend = f.backend;
@@ -3918,6 +4031,7 @@ impl Worker {
         // the old session id came from (a handover included).
         if backend::drop_unresumable(backend.as_ref(), &mut req.spec) {
             crossed = true;
+            before = None;
         }
         if l.control.is_none() {
             backend::preflight(backend.as_ref(), &req.spec)?;
@@ -3939,7 +4053,9 @@ impl Worker {
         if crossed {
             l.succeeded = false;
             l.sid.clear();
+            l.kept = before;
         }
+        l.queued = !backend.capabilities().live_input;
         l.answered = None;
         touch(&self.cx.state, |s| s.model = req.spec.model.clone());
         let on_claude = setup
@@ -3971,9 +4087,25 @@ impl Worker {
                         session_id, model, ..
                     } => {
                         let mut l = seen.lock().unwrap();
-                        l.sid = session_id.clone();
+                        // A turn that fails before the model answers (a model name the harness
+                        // refuses) must not replace the session that answered.
+                        if l.succeeded && !l.sid.is_empty() && *session_id != l.sid {
+                            l.pending_sid = Some(session_id.clone());
+                        } else {
+                            l.sid = session_id.clone();
+                        }
                         if !model.is_empty() {
                             l.answered = Some(model.clone());
+                        }
+                    }
+                    Event::Text { .. }
+                    | Event::TextDelta { .. }
+                    | Event::Thinking { .. }
+                    | Event::ToolUse { .. } => {
+                        let mut l = seen.lock().unwrap();
+                        l.turn_answered = true;
+                        if let Some(id) = l.pending_sid.take() {
+                            l.sid = id;
                         }
                     }
                     Event::Usage(u) => {
@@ -3988,6 +4120,11 @@ impl Worker {
                         }
                     }
                     Event::Compacted { .. } => seen.lock().unwrap().compacted = true,
+                    Event::Interrupted { .. } => {
+                        let mut l = seen.lock().unwrap();
+                        l.turn_answered = false;
+                        l.pending_sid = None;
+                    }
                     Event::Done(d) => {
                         let mut l = seen.lock().unwrap();
                         l.last_done = prism_core::topics::now();
@@ -3996,10 +4133,26 @@ impl Worker {
                             l.ctx_tokens =
                                 u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens;
                         }
-                        if !d.session_id.is_empty() {
-                            l.sid = d.session_id.clone();
+                        let answered = std::mem::take(&mut l.turn_answered) || !d.is_error;
+                        let pending = l.pending_sid.take();
+                        if answered {
+                            if !d.session_id.is_empty() {
+                                l.sid = d.session_id.clone();
+                            } else if let Some(id) = pending {
+                                l.sid = id;
+                            }
+                            l.succeeded |= !d.is_error;
+                            if !d.is_error {
+                                l.kept = None;
+                            }
+                        } else if let Some((backend, sid)) = l.kept.take() {
+                            // Another backend failed before it ever answered (a model name it
+                            // refuses): the chat goes on with the session that answered last.
+                            l.backend = backend;
+                            l.sid = sid;
+                            l.succeeded = true;
+                            l.stale = true;
                         }
-                        l.succeeded |= !d.is_error;
                     }
                     _ => {}
                 }

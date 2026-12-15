@@ -432,6 +432,10 @@ fn summarize_and_fork_writes_a_note_and_opens_a_new_chat_from_it() {
     assert!(notes(&env, new).join("\n").contains("tulips in autumn"));
 }
 
+/// What Continue sends after the size card stopped the message `first`: the request again.
+const RESUMED: &str =
+    "Check what is already done before continuing this interrupted request. first";
+
 #[test]
 fn size_limit_offers_one_decision_and_stops_without_sending_more() {
     let env = Env::new();
@@ -450,7 +454,7 @@ fn size_limit_offers_one_decision_and_stops_without_sending_more() {
     wait_until(&mut h, "back at the guard", |h| has(h, "Stop here"));
     click(&mut h, "Continue");
     wait_until(&mut h, "continued", |h| {
-        contains(h, "echo Continue.") && !h.state().chat_busy()
+        contains(h, &format!("echo {RESUMED}")) && !h.state().chat_busy()
     });
     assert!(!has(&h, "Stop here"));
     line(&mut h, "next");
@@ -458,7 +462,7 @@ fn size_limit_offers_one_decision_and_stops_without_sending_more() {
     click(&mut h, "Stop here");
     wait_until(&mut h, "dismissed", |h| !has(h, "Stop here"));
     assert!(has(&h, "Idle"));
-    assert_eq!(received(&env), ["first", "Continue.", "next"]);
+    assert_eq!(received(&env), ["first", RESUMED, "next"]);
 }
 
 #[test]

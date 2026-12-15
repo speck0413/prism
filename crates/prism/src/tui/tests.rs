@@ -1807,7 +1807,10 @@ fn remote_size_limit_uses_the_holders_choices() {
     t.assert_frame("C Continue");
     std::fs::write(t.path("t/tokens"), "200001").unwrap();
     t.key(KeyCode::Char('c'));
-    t.wait_frame("echo Continue.");
+    // The holder sends the stopped request again, not a bare "Continue.".
+    t.wait_frame(
+        "echo Check what is already done before continuing this interrupted request. large",
+    );
     t.wait_frame("Stop here");
     t.assert_not_frame("C Continue");
     t.key(KeyCode::Char('s'));

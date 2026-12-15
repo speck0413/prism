@@ -4246,13 +4246,18 @@ fn start_reports_progress_before_reusing_a_slow_chat() {
     assert_eq!(done["result"]["id"], id);
 }
 
+/// What Continue sends after the size card stopped the message `large`: the request again, with
+/// what to do about it (never a bare "Continue.").
+const RESUMED: &str =
+    "Check what is already done before continuing this interrupted request. large";
+
 #[test]
 fn size_limit_asks_and_continue_is_only_for_this_turn() {
     let t = T::new();
     let large = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"partial"}],"usage":{"input_tokens":1001,"cache_read_input_tokens":98000,"cache_creation_input_tokens":1000}}}
 "#;
     std::fs::write(t.p("t/tools.large"), large).unwrap();
-    std::fs::write(t.p("t/tools.Continue."), large).unwrap();
+    std::fs::write(t.p(&format!("t/tools.{RESUMED}")), large).unwrap();
     let mut r = Rpc::open(&t);
     let p = path(&t);
     let id = r.call(
@@ -4283,7 +4288,7 @@ fn size_limit_asks_and_continue_is_only_for_this_turn() {
             e["type"] == "answered" && e["id"] == previous
         });
         if key == "continue" {
-            t.wait_text(&t.proj(), &id, "done Continue.");
+            t.wait_text(&t.proj(), &id, &format!("done {RESUMED}"));
         }
     }
     assert_eq!(
@@ -4368,11 +4373,11 @@ fn interrupting_a_continuation_restores_the_size_limit() {
 "#;
     std::fs::write(t.p("t/tools.large"), large).unwrap();
     std::fs::write(
-        t.p("t/tools.Continue."),
+        t.p(&format!("t/tools.{RESUMED}")),
         large.replace("partial", "resuming"),
     )
     .unwrap();
-    std::fs::write(t.p("t/pause.Continue."), "20").unwrap();
+    std::fs::write(t.p(&format!("t/pause.{RESUMED}")), "20").unwrap();
     let mut r = Rpc::open(&t);
     let p = path(&t);
     let id = r.call(
@@ -5235,5 +5240,228 @@ fn a_holder_killed_mid_turn_marks_the_turn_keeps_each_acknowledged_message_and_l
         1,
         "{text}"
     );
+    r.close();
+}
+
+/// A fake Codex: `debug models` lists `swift` and `nope`; `-m nope` fails before any answer, as
+/// Codex does for a model the account cannot use; a message with `slowpoke` takes two seconds.
+/// Each call's arguments go to `.calls` and its message to `.msg.<n>`; the reply names the
+/// message's newest keyword.
+const FAKE_CODEX: &str = r#"#!/bin/sh
+if [ "$*" = "debug models" ]; then
+  echo '{"models":[{"slug":"swift","display_name":"Swift","supported_reasoning_levels":["low"]},{"slug":"nope","display_name":"Nope","supported_reasoning_levels":["low"]}]}'
+  exit
+fi
+args=$(printf %s "$*" | tr '\n' ' ')
+echo "$args" >> .calls
+n=$(wc -l < .calls)
+msg=$(cat)
+printf %s "$msg" > ".msg.$n"
+case "$args" in *"-m nope"*)
+  echo '{"type":"thread.started","thread_id":"bad'$n'"}'
+  echo '{"type":"turn.started"}'
+  echo '{"type":"turn.failed","error":{"message":"The nope model is not supported."}}'
+  exit 1;;
+esac
+case "$args" in *" resume "*) id=$(echo "$args" | sed 's/.* resume \([^ ]*\).*/\1/');; *) id=s1;; esac
+echo '{"type":"thread.started","thread_id":"'$id'"}'
+echo '{"type":"turn.started"}'
+word=none
+for w in zebra yak walrus slowpoke quickstep; do
+  case $msg in *$w*) word=$w;; esac
+done
+[ $word = slowpoke ] && sleep 2
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"reply '$word'"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":'$((n * 100))',"cached_input_tokens":'$((n * 60))',"output_tokens":'$n'}}'
+"#;
+
+fn codex_project() -> T {
+    let mut t = pi_project(false);
+    let bin = t.p("bin/codex");
+    std::fs::write(&bin, FAKE_CODEX).unwrap();
+    make_executable(&bin);
+    t.extra_env
+        .push(("PRISM_CODEX_BIN".into(), bin.display().to_string()));
+    t
+}
+
+fn codex_calls(t: &T) -> Vec<String> {
+    std::fs::read_to_string(t.proj().join(".calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// The text of every topic file of the project's chats.
+fn topic_files(t: &T) -> String {
+    let mut text = String::new();
+    let mut dirs = vec![t.proj().join(".prism/chats")];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x == "md") {
+                text.push_str(&std::fs::read_to_string(&p).unwrap_or_default());
+            }
+        }
+    }
+    text
+}
+
+/// A message sent while a Codex turn runs waits for it and then goes as its own call: one call
+/// per message, never two at once on one thread, and each answer filed under its own message.
+#[test]
+fn a_message_sent_while_a_codex_turn_runs_goes_after_it_as_its_own_turn() {
+    let t = codex_project();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path":p,"chat":"new","model":"codex:swift"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    r.call("session.send", json!({"path":p,"id":id,"text":"slowpoke"}));
+    poll("the first call", || {
+        (codex_calls(&t).len() == 1).then_some(())
+    });
+    r.call("session.send", json!({"path":p,"id":id,"text":"quickstep"}));
+    t.wait_text(&t.proj(), &id, "reply quickstep");
+    let calls = codex_calls(&t);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[1].contains("resume s1"), "{calls:?}");
+    assert!(!tfile_in(&t, ".msg.2").contains("slowpoke"));
+    let topic = poll("the second answer in the topic", || {
+        let t = topic_files(&t);
+        t.contains("reply quickstep").then_some(t)
+    });
+    let at = |s: &str| {
+        topic
+            .find(s)
+            .unwrap_or_else(|| panic!("{s} missing from {topic}"))
+    };
+    assert!(
+        at("slowpoke") < at("reply slowpoke")
+            && at("reply slowpoke") < at("quickstep")
+            && at("quickstep") < at("reply quickstep"),
+        "{topic}"
+    );
+    // Each turn's own share of the thread's running totals (100 in, 60 of them cached), kept
+    // as the whole input next to its uncached part.
+    assert_eq!(
+        topic
+            .matches(r#""input_tokens":100,"uncached_input_tokens":40,"output_tokens":1"#)
+            .count(),
+        2,
+        "{topic}"
+    );
+    // Codex reports no duration: the call's is measured (the first took two seconds).
+    let done = wait_event(&t, &id, "first result", |e| e["type"] == "done");
+    assert!(done["duration_ms"].as_u64().unwrap() >= 2000, "{done}");
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    r.close();
+}
+
+fn tfile_in(t: &T, name: &str) -> String {
+    std::fs::read_to_string(t.proj().join(name)).unwrap_or_default()
+}
+
+/// One message on a model the harness refuses fails before any answer: it replaces neither the
+/// chat's session nor the topic's, so the chat goes on in the conversation that answered.
+#[test]
+fn a_turn_on_a_refused_model_keeps_the_codex_conversation() {
+    let t = codex_project();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path":p,"chat":"new","model":"codex:swift"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    r.call("session.send", json!({"path":p,"id":id,"text":"zebra"}));
+    t.wait_text(&t.proj(), &id, "reply zebra");
+    r.call(
+        "session.send",
+        json!({"path":p,"id":id,"text":"yak","model":"codex:nope"}),
+    );
+    poll("the refused call", || {
+        let n = t
+            .events(&t.proj(), &id)
+            .iter()
+            .filter(|e| e["event"]["type"] == "done")
+            .count();
+        (n == 2).then_some(())
+    });
+    r.call(
+        "session.send",
+        json!({"path":p,"id":id,"text":"walrus","model":"codex:swift"}),
+    );
+    t.wait_text(&t.proj(), &id, "reply walrus");
+    let calls = codex_calls(&t);
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls[1].contains("-m nope"), "{calls:?}");
+    assert!(calls[2].contains("resume s1"), "{calls:?}");
+    let topic = topic_files(&t);
+    assert!(!topic.contains("bad2"), "{topic}");
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    r.close();
+}
+
+/// A fake agy whose `huge` message reports a request far over the size limit, slowly; any other
+/// message is answered at once. Each call's message goes to `agy-stdin.<n>`.
+const FAKE_AGY_HUGE: &str = r#"#!/bin/sh
+D="$PRISM_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
+n=$(( $(cat "$D/an" 2>/dev/null || echo 0) + 1 ))
+echo $n > "$D/an"
+cat > "$D/agy-stdin.$n"
+echo '{"event":"init","conversation_id":"agy-1","init":{"cwd":".","tools":[]}}'
+if grep -q huge "$D/agy-stdin.$n"; then
+  sleep 2
+  echo '{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"partial","usage":{"input_tokens":200000,"output_tokens":4,"cache_read_tokens":0}}}'
+  exec sleep 3
+fi
+echo '{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"agy says hi","usage":{"input_tokens":20,"output_tokens":4,"cache_read_tokens":0}}}'
+echo '{"event":"result","result":{"conversation_id":"agy-1","status":"SUCCESS","response":"agy says hi","duration_seconds":1,"num_turns":1,"usage":{"input_tokens":20,"output_tokens":4}}}'
+"#;
+
+/// A message sent while a turn runs is not lost when the turn then stops at the size limit: the
+/// card is closed by it, as by any new message, and the message goes.
+#[test]
+fn a_message_sent_before_a_size_card_still_goes() {
+    let mut t = pi_project(false);
+    std::fs::write(t.p("bin/agy"), FAKE_AGY_HUGE).unwrap();
+    make_executable(&t.p("bin/agy"));
+    t.extra_env
+        .push(("PRISM_AGY_BIN".into(), t.p("bin/agy").display().to_string()));
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path":p,"chat":"new","model":"agy"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    r.call("session.send", json!({"path":p,"id":id,"text":"huge"}));
+    poll("the first call", || {
+        (!tfile(&t, "agy-stdin.1").is_empty()).then_some(())
+    });
+    r.call(
+        "session.send",
+        json!({"path":p,"id":id,"text":"hello there"}),
+    );
+    let ask = wait_event(&t, &id, "size card", |e| e["type"] == "ask");
+    wait_event(&t, &id, "card closed", |e| {
+        e["type"] == "answered" && e["id"] == ask["id"]
+    });
+    t.wait_text(&t.proj(), &id, "agy says hi");
+    assert!(tfile(&t, "agy-stdin.2").contains("hello there"));
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
     r.close();
 }

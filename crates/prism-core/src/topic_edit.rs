@@ -80,8 +80,13 @@ pub struct TurnMeta {
     pub at: u64,
     #[serde(default)]
     pub cost_usd: f64,
+    /// Everything the turn sent the model: its new input, cache reads and cache writes (the
+    /// measure the context bar uses).
     #[serde(default)]
     pub input_tokens: u64,
+    /// Of `input_tokens`, the part that was neither read from nor written to a cache.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub uncached_input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
     /// (tool name, one line about the call).
@@ -99,6 +104,10 @@ pub struct TurnMeta {
     /// continued up to here (Edit, Resend and Branch from here).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub msg: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl TurnMeta {
