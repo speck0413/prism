@@ -9,8 +9,8 @@ anyhow = "1"
 # The `lopdf` attachment benchmark arm (src/attachments/convert.rs), and a PDF's page count read up
 # front so the chip counts pages from the start (src/attachments/library.rs).
 lopdf = { version = "0.47", default-features = false }
-docmill = { git = "https://github.com/speck0413/docmill", tag = "v0.3.2" }
-docmill-library = { git = "https://github.com/speck0413/docmill", tag = "v0.3.2" }
+docmill = { git = "https://github.com/speck0413/docmill", tag = "v0.3.3" }
+docmill-library = { git = "https://github.com/speck0413/docmill", tag = "v0.3.3" }
 ignore = "0.4"
 regex-automata = "0.4"
 regex-syntax = "0.8"

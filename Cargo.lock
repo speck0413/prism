@@ -1288,8 +1288,8 @@ dependencies = [
 
 [[package]]
 name = "docmill"
-version = "0.3.2"
-source = "git+https://github.com/speck0413/docmill?tag=v0.3.2#6c7ded49624e2484c4f9a8cdcbed0f22967d5493"
+version = "0.3.3"
+source = "git+https://github.com/speck0413/docmill?tag=v0.3.3#4dcd0820ec898b69a1db7f628e600e0cf1f16b62"
 dependencies = [
  "ab_glyph_rasterizer",
  "anyhow",
@@ -1319,8 +1319,8 @@ dependencies = [
 
 [[package]]
 name = "docmill-library"
-version = "0.3.2"
-source = "git+https://github.com/speck0413/docmill?tag=v0.3.2#6c7ded49624e2484c4f9a8cdcbed0f22967d5493"
+version = "0.3.3"
+source = "git+https://github.com/speck0413/docmill?tag=v0.3.3#4dcd0820ec898b69a1db7f628e600e0cf1f16b62"
 dependencies = [
  "crc32fast",
  "docmill",
