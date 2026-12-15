@@ -634,6 +634,32 @@ let page;
     check(Number(fs.readFileSync(`${D}/oneshot`, 'utf8')) >= k + 1, 'it stepped up once first');
     await shot(page, 'runs-nothing-changed');
 
+    // A finished run that changed files commits exactly them, so the next run starts at once:
+    // no "Commit first" card for Prism's own work.
+    {
+      const { execFileSync: ex } = require('child_process');
+      const g = (...a) => ex('git', a, { cwd: buildDir }).toString().trim();
+      const until = async (f, what) => { for (let i = 0; i < 300 && !f(); i++) await page.waitForTimeout(100); check(f(), what); };
+      k = nextShot();
+      fs.writeFileSync(`${D}/hook.${k}`, 'echo hi > greeting.js; mkdir -p tests; echo t > tests/greeting.test.js');
+      fs.writeFileSync(`${D}/reply.${k}`, 'SIGNAL: done made it');
+      await ask.fill('Change the greeting');
+      await page.getByRole('button', { name: 'Start' }).click();
+      await until(() => g('log', '-1', '--format=%s') === 'Prism run: Change the greeting', 'the finished run is one commit of its own');
+      check(g('show', '--name-only', '--format=', 'HEAD') === 'greeting.js\ntests/greeting.test.js', 'the commit holds exactly the files the run changed');
+      check(g('status', '--porcelain') === '', 'nothing of Prism\'s is left uncommitted');
+      await page.getByText('Done: the check passed.', { exact: false }).waitFor({ timeout: 30000 });
+      k = nextShot();
+      fs.writeFileSync(`${D}/hook.${k}`, 'echo bye > greeting.js');
+      fs.writeFileSync(`${D}/reply.${k}`, 'SIGNAL: done made it');
+      await ask.fill('Say bye');
+      await page.getByRole('button', { name: 'Start' }).click();
+      await until(() => g('log', '-1', '--format=%s') === 'Prism run: Say bye', 'the second run starts and commits its own change');
+      check(await page.getByRole('group', { name: 'Commit your changes first' }).count() === 0, 'no Commit first card for the run before it');
+      await page.getByText('Done: the check passed.', { exact: false }).waitFor({ timeout: 30000 });
+      await shot(page, 'runs-second-run');
+    }
+
     // A run whose check keeps failing stops and asks; the card has the choices of the desktop app.
     await openProject('stuck');
     await tab('Runs');

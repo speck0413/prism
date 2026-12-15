@@ -441,7 +441,57 @@ pub fn run(
     if !opts.cont && opts.choice.is_none() {
         crate::gitguard::require_clean(&ws.root)?;
     }
-    run_under_lock(ws, setup, opts, log, &RunLock::take(ws)?)
+    let lock = RunLock::take(ws)?;
+    // What the run writes is told from the person's edits made meanwhile (outside git: nothing).
+    let watch = crate::gitguard::is_repo(&ws.root)
+        .then(|| crate::gitguard::Watch::start(&ws.root).ok())
+        .flatten();
+    // An answer carries on the saved request (its state is cleared once the run is done).
+    let mut title = opts.request.trim().to_string();
+    if title.is_empty() {
+        title = RunState::load(ws, 0, "run")
+            .map(|s| s.request)
+            .unwrap_or_default();
+    }
+    let out = run_under_lock(ws, setup, opts, log, &lock);
+    if let Some(w) = watch {
+        commit_run(ws, &title, &w, &out, log);
+    }
+    out
+}
+
+/// However a run ended, what it changed is one commit of only its own files, so no edit of
+/// Prism's is left uncommitted (the next run would take it for the person's). A run that is not
+/// done keeps its work too (its card says the files stay as they are): `git revert` takes it
+/// back. The person's edits made meanwhile stay out, uncommitted.
+fn commit_run(
+    ws: &Workspace,
+    title: &str,
+    w: &crate::gitguard::Watch,
+    out: &Result<Outcome>,
+    log: &mut dyn FnMut(&str),
+) {
+    let title: String = title
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(72)
+        .collect();
+    let key = if matches!(out, Ok(Outcome::Done)) {
+        "run_commit_done"
+    } else {
+        "run_commit_partial"
+    };
+    let message = templates::message(Some(ws), key, &[("title", &title)]);
+    if let Err(e) = w.commit(&message) {
+        log(&templates::message(
+            Some(ws),
+            "run_commit_failed",
+            &[("why", &format!("{e:#}"))],
+        ));
+    }
 }
 
 /// A plan build already holds the workspace lock for the whole sequence of cards.

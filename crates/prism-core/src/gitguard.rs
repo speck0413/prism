@@ -425,6 +425,17 @@ impl Watch {
         Ok(files)
     }
 
+    /// Commit exactly Prism's changes since the start with `message`; the person's stay out
+    /// (and uncommitted). `None` when Prism changed nothing.
+    pub fn commit(&self, message: &str) -> Result<Option<(String, Vec<String>)>> {
+        let files = self.stage()?;
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let hash = commit_paths(&self.root, &files, message)?;
+        Ok(Some((hash, files)))
+    }
+
     /// Lines Prism's changes add and remove.
     pub fn changed_lines(&self) -> Result<u64> {
         let (mine, _) = self.sort()?;

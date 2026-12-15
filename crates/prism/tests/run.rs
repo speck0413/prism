@@ -13,9 +13,15 @@ echo $n > "$D/n"
 prompt=$(cat); printf '%s' "$prompt" > "$D/stdin.$n"
 printf '%s\0' "$@" > "$D/argv.$n"
 sid="sess-$n"
-[ -f "$D/hook.$n" ] && sh "$D/hook.$n"
+[ -f "$D/hook.$n" ] && [ ! -f "$D/tool.$n" ] && sh "$D/hook.$n"
 text=$(cat "$D/reply.$n" 2>/dev/null || echo "SIGNAL: done ok")
 echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
+# tool.N: the hook is the agent's Bash tool call, inside its tool_use and tool_result.
+if [ -f "$D/tool.$n" ]; then
+  echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b'$n'","name":"Bash","input":{"command":"hook"}}],"usage":{}}}'
+  sh "$D/hook.$n"
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b'$n'","is_error":false,"content":"ok"}]}}'
+fi
 [ -f "$D/pre.$n" ] && cat "$D/pre.$n"
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$text"'"}],"usage":{}}}'
 echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
@@ -1401,4 +1407,112 @@ fn size_limit_counts_steps_across_retries() {
         text(&out)
     );
     assert_eq!(env.calls(), 2);
+}
+
+fn git_out(env: &Env, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(env.workspace())
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn a_finished_run_commits_only_its_own_files_so_the_next_run_starts() {
+    let env = Env::new(None);
+    in_git(&env);
+    // The agent's tool call changes two files; a file the person saved meanwhile (a time no tool
+    // call covers) stays theirs.
+    env.hook(
+        1,
+        "echo hi > greeting.js; mkdir -p tests; echo t > tests/greeting.test.js; \
+         echo mine > mine.txt; touch -d '+1 hour' mine.txt",
+    );
+    std::fs::write(env.path("t/tool.1"), "").unwrap();
+    let out = env.with(
+        &[
+            "run",
+            "--headless",
+            "--model",
+            "haiku",
+            "Change the greeting\nmore words",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(
+        git_out(&env, &["log", "-1", "--format=%s"]),
+        "Prism run: Change the greeting"
+    );
+    assert_eq!(
+        git_out(&env, &["show", "--name-only", "--format=", "HEAD"]),
+        "greeting.js\ntests/greeting.test.js"
+    );
+    assert_eq!(git_out(&env, &["rev-list", "--count", "HEAD"]), "2");
+    assert_eq!(git_out(&env, &["status", "--porcelain"]), "?? mine.txt");
+
+    // The person's own file still stops the next run (the guard), and nothing is called.
+    let out = env.with(&["run", "--headless", "--model", "haiku", "again"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(text(&out).contains("mine.txt"), "{}", text(&out));
+    assert_eq!(env.calls(), 1);
+
+    // Committed by the person, the second run starts and makes its own commit.
+    for args in [&["add", "mine.txt"][..], &["commit", "-q", "-m", "mine"]] {
+        let ok = Command::new("git")
+            .current_dir(env.workspace())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+    env.hook(2, "echo bye > greeting.js");
+    std::fs::write(env.path("t/tool.2"), "").unwrap();
+    let out = env.with(&["run", "--headless", "--model", "haiku", "Say bye"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(env.calls(), 2);
+    assert_eq!(
+        git_out(&env, &["log", "-1", "--format=%s"]),
+        "Prism run: Say bye"
+    );
+    assert_eq!(git_out(&env, &["status", "--porcelain"]), "");
+    // A third run starts straight away: nothing of Prism's is left uncommitted.
+    env.hook(3, "echo again > greeting.js");
+    std::fs::write(env.path("t/tool.3"), "").unwrap();
+    let out = env.with(&["run", "--headless", "--model", "haiku", "Once more"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(env.calls(), 3);
+}
+
+#[test]
+fn a_run_that_stops_for_the_person_keeps_its_partial_work_as_its_own_commit() {
+    let env = Env::new(Some("false"));
+    in_git(&env);
+    for n in [1, 2] {
+        env.hook(n, &format!("echo try{n} > greeting.js"));
+        std::fs::write(env.path(&format!("t/tool.{n}")), "").unwrap();
+        std::fs::write(
+            env.path(&format!("t/reply.{n}")),
+            "SIGNAL: changes_needed tried",
+        )
+        .unwrap();
+    }
+    let out = env.with(&["run", "--headless", "--model", "haiku", "Fix it"], "");
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(
+        git_out(&env, &["log", "-1", "--format=%s"]),
+        "Prism run (not finished): Fix it"
+    );
+    assert_eq!(
+        git_out(&env, &["show", "--name-only", "--format=", "HEAD"]),
+        "greeting.js"
+    );
+    assert_eq!(git_out(&env, &["status", "--porcelain"]), "");
 }

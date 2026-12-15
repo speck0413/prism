@@ -421,6 +421,9 @@ build_commit_failed: The work passed its check but could not be committed. Show 
 build_comments_none: Comments read; no card needed to change.
 build_comments_error: Comments could not be read yet ({{why}}); they stay queued.
 build_comments_changed: Comments read; changed {{ids}}. {{note}}
+run_commit_done: Prism run: {{title}}
+run_commit_partial: Prism run (not finished): {{title}}
+run_commit_failed: Prism could not commit what the run changed ({{why}}); those files are left uncommitted.
 uncommitted_refused: Prism did not start: these files have changes that are not committed yet: {{files}}. Commit them first, so Prism never mixes your edits into its work or undoes them.
 uncommitted_message: My changes before Prism's work
 uncommitted_no_message: Write a commit message first.
