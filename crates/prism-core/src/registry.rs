@@ -11,6 +11,59 @@ use std::path::{Path, PathBuf};
 
 const FILE: &str = "workspaces.json";
 
+/// How often, and how long apart, a read or a rename that a concurrent save made fail is tried
+/// again (about two seconds in all).
+const RETRIES: u32 = 100;
+const RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The text of a state file. `None` when it is missing or is not text. Any other failure is an
+/// error, never "empty": a caller that saves what it read would otherwise wipe the file. On
+/// Windows a read can fail for a moment while another process renames a new file over it, so it
+/// is tried again for about two seconds first.
+pub fn read_retrying(file: &Path) -> Result<Option<String>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read_to_string(file) {
+            Ok(t) => return Ok(Some(t)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(e) if tries >= RETRIES => {
+                return Err(e).with_context(|| format!("reading {}", file.display()))
+            }
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(RETRY_WAIT);
+            }
+        }
+    }
+}
+
+/// Rename `tmp` over `dest`. On Windows that fails for a moment (sharing violation, access
+/// denied) while someone else reads or renames `dest`, so it is tried again first. A temporary
+/// file that could not be moved is removed.
+pub fn rename_retrying(tmp: &Path, dest: &Path) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(_) if tries < RETRIES => {
+                tries += 1;
+                std::thread::sleep(RETRY_WAIT);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(tmp);
+                return Err(e).with_context(|| format!("writing {}", dest.display()));
+            }
+        }
+    }
+}
+
 /// One known workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -142,12 +195,19 @@ impl Registry {
         Self::at(&state_dir())
     }
 
-    /// Every entry, newest opened first. A missing or unreadable file is empty.
+    /// Every entry, newest opened first, for showing. A missing file or one that is not a
+    /// registry is empty, and so is one that stays unreadable: code that goes on to save must
+    /// use `load`, which says so instead.
     pub fn list(&self) -> Vec<Entry> {
-        let mut v: Vec<Entry> = std::fs::read_to_string(&self.file)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        self.load().unwrap_or_default()
+    }
+
+    /// Like `list`, but a file that exists and cannot be read is an error, never an empty list:
+    /// saving that empty list back would wipe the registry. On Windows a read can fail for a
+    /// moment while another process renames a new registry over the file, so it is retried.
+    pub fn load(&self) -> Result<Vec<Entry>> {
+        let text = read_retrying(&self.file)?.unwrap_or_default();
+        let mut v: Vec<Entry> = serde_json::from_str(&text).unwrap_or_default();
         // Entries saved with the long form of a Windows path read as the short one.
         for e in v.iter_mut().filter(|e| e.host.is_none()) {
             e.path = plain_path(&e.path);
@@ -159,7 +219,7 @@ impl Registry {
                 .cmp(&a.last_opened)
                 .then(a.key().cmp(&b.key()))
         });
-        v
+        Ok(v)
     }
 
     fn save(&self, entries: &[Entry]) -> Result<()> {
@@ -174,15 +234,12 @@ impl Registry {
             N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::write(&tmp, serde_json::to_string_pretty(entries)? + "\n")?;
-        std::fs::rename(&tmp, &self.file).with_context(|| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("writing {}", self.file.display())
-        })
+        rename_retrying(&tmp, &self.file)
     }
 
     /// Record that `entry` was opened at `at` (unix seconds): added, or its time moved up.
     pub fn touch_at(&self, entry: &Entry, at: u64) -> Result<()> {
-        let mut all = self.list();
+        let mut all = self.load()?;
         let key = entry.key();
         match all.iter_mut().find(|e| e.key() == key) {
             Some(e) => e.last_opened = at,
@@ -201,7 +258,7 @@ impl Registry {
     /// Remove an entry by key; true when it was there. A local workspace gets back the file
     /// labels Prism's Windows sandbox gave it.
     pub fn forget(&self, key: &str) -> Result<bool> {
-        let mut all = self.list();
+        let mut all = self.load()?;
         let before = all.len();
         for e in all.iter().filter(|e| e.key() == key && e.host.is_none()) {
             let ws = crate::workspace::Workspace::at(std::path::Path::new(&e.path));
@@ -355,6 +412,24 @@ mod tests {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         reader.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_registry_that_cannot_be_read_is_never_saved_over_as_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let r = Registry::at(d.path());
+        r.touch_at(&Entry::local("/a"), 1).unwrap();
+        let file = d.path().join(FILE);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_to_string(&file).is_ok() {
+            return; // running as a user that ignores permissions: nothing to show
+        }
+        assert!(r.touch_at(&Entry::local("/b"), 2).is_err());
+        assert!(r.forget("/a").is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(r.list().len(), 1, "the saved entry is still there");
     }
 
     #[test]

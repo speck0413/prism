@@ -31,9 +31,19 @@ fn listed_file() -> PathBuf {
 }
 
 impl Listed {
+    /// For showing: a list that cannot be read is empty.
     pub fn load() -> Self {
-        let v: Value = std::fs::read_to_string(listed_file())
-            .ok()
+        Self::read().unwrap_or_default()
+    }
+
+    /// For changing and saving: a list that exists and cannot be read is an error, so saving
+    /// never writes an empty list over it.
+    pub fn read() -> anyhow::Result<Self> {
+        Self::read_from(&listed_file())
+    }
+
+    fn read_from(file: &Path) -> anyhow::Result<Self> {
+        let v: Value = registry::read_retrying(file)?
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
         let list = |k: &str| -> Vec<String> {
@@ -45,10 +55,10 @@ impl Listed {
                 })
                 .unwrap_or_default()
         };
-        Self {
+        Ok(Self {
             added: list("added"),
             hidden: list("hidden"),
-        }
+        })
     }
 
     fn save(&self) -> anyhow::Result<()> {
@@ -56,14 +66,19 @@ impl Listed {
         if let Some(d) = f.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let tmp = f.with_extension("json.tmp");
+        // One temporary file per writer, so saving at once never writes the same one.
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let tmp = f.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::write(
             &tmp,
             serde_json::to_string_pretty(&json!({ "added": self.added, "hidden": self.hidden }))?
                 + "\n",
         )?;
-        std::fs::rename(&tmp, &f)?;
-        Ok(())
+        registry::rename_retrying(&tmp, &f)
     }
 }
 
@@ -172,7 +187,7 @@ pub fn add(path: &str, roots: &[PathBuf]) -> Res {
     let p = inside(path, &allowed(roots))?;
     let shown = p.display().to_string();
     registry::record_local(&p);
-    let mut l = Listed::load();
+    let mut l = Listed::read().map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
     l.hidden.retain(|h| *h != shown);
     if !l.added.contains(&shown) {
         l.added.push(shown.clone());
@@ -198,7 +213,7 @@ pub fn remove(path: &str) -> Res {
         .forget_path(&p.display().to_string())
         .map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?
         .is_some();
-    let mut l = Listed::load();
+    let mut l = Listed::read().map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
     let added = l.added.len();
     l.added
         .retain(|a| *a != shown && *a != p.display().to_string());
@@ -369,5 +384,29 @@ mod clone_tests {
             Some("my_app")
         );
         assert_eq!(clone_name("https://github.com/a/../").as_deref(), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_an_error_not_an_empty_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("web-projects.json");
+        assert!(
+            Listed::read_from(&f).unwrap().added.is_empty(),
+            "missing is empty"
+        );
+        std::fs::write(&f, r#"{"added":["/a"],"hidden":[]}"#).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_to_string(&f).is_ok() {
+            return; // a user that ignores permissions: nothing to show
+        }
+        assert!(Listed::read_from(&f).is_err());
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(Listed::read_from(&f).unwrap().added, ["/a"]);
     }
 }
