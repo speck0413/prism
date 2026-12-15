@@ -421,6 +421,7 @@ build_comments_changed: Comments read; changed {{ids}}. {{note}}
 uncommitted_refused: Prism did not start: these files have changes that are not committed yet: {{files}}. Commit them first, so Prism never mixes your edits into its work or undoes them.
 uncommitted_message: My changes before Prism's work
 uncommitted_no_message: Write a commit message first.
+uncommitted_headless: Commit them first (git commit), then start again.
 build_subfolder: This project is inside another Git repository. Open the repository's top folder to build.
 build_missing_base: Prism cannot find the starting commit for this build. Switch to your project branch before starting a new plan.
 build_no_check: No project check; the agent said it was done.

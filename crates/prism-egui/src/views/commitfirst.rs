@@ -164,7 +164,7 @@ impl App {
                 match prism_core::gitguard::commit_mine(&root, &c.files, &c.message) {
                     Ok(hash) => {
                         self.commit_first = None;
-                        self.toast(&format!("Committed your changes as {hash}."));
+                        self.toast(format!("Committed your changes as {hash}."));
                         match start {
                             Start::Run => self.start_run(),
                             Start::Build => self.build_start(),

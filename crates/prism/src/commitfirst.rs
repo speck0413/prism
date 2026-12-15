@@ -29,7 +29,8 @@ pub fn ask(
         writeln!(out, "  {f}")?;
     }
     if !interactive {
-        writeln!(out, "Commit them first (git commit), then start again.")?;
+        let say = prism_core::templates::message(None, "uncommitted_headless", &[]);
+        writeln!(out, "{say}")?;
         return Ok(false);
     }
     write!(out, "c) Commit my changes first   Enter) Cancel: ")?;
