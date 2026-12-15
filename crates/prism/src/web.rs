@@ -598,19 +598,32 @@ fn inside_shared(p: &Path, root: &Path) -> bool {
     shared_folders(root).iter().any(|s| p.starts_with(s))
 }
 
-/// The project of a request's `path`, when it is one under `root`.
+/// The real root of every project the page lists: the registered local projects and the ones
+/// added from the page, less the ones taken off the list.
+fn registered_roots() -> Vec<PathBuf> {
+    let listed = crate::projrpc::Listed::load();
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let hidden: Vec<PathBuf> = listed.hidden.iter().map(|h| real(Path::new(h))).collect();
+    Registry::user()
+        .list()
+        .into_iter()
+        .filter(|e| !e.is_remote())
+        .map(|e| e.path)
+        .chain(listed.added.iter().cloned())
+        .map(|p| real(Path::new(&p)))
+        .filter(|p| !hidden.contains(p))
+        .collect()
+}
+
+/// The project of a request's `path`: one under `root` or the home folder, or one the page lists
+/// (a registered project anywhere). Its files are only ever the project's own folder.
 fn project(req: &Request, root: &Path) -> Option<prism_core::workspace::Workspace> {
     let project = query_value(&req.query, "path").unwrap_or_default();
-    Path::new(&project)
-        .canonicalize()
-        .ok()
-        .filter(|p| inside_shared(p, root))
-        .and_then(|p| prism_core::workspace::Workspace::find(&p).ok())
-        .filter(|ws| {
-            ws.root
-                .canonicalize()
-                .is_ok_and(|r| inside_shared(&r, root))
-        })
+    let p = Path::new(&project).canonicalize().ok()?;
+    let ws = prism_core::workspace::Workspace::find(&p).ok()?;
+    let r = ws.root.canonicalize().ok()?;
+    let shared = inside_shared(&p, root) && inside_shared(&r, root);
+    (shared || (p.starts_with(&r) && registered_roots().contains(&r))).then_some(ws)
 }
 
 /// An uploaded picture, for the thumbnails of a sent message: `file` is its project path, which

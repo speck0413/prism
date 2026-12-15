@@ -98,6 +98,17 @@ impl Web {
     /// A POST to `/api/upload` for the project `app`; the status line and the JSON body.
     fn upload(&self, t: &T, name: &str, origin: Option<&str>, body: &[u8]) -> (String, Value) {
         let app = t.p("root/app").canonicalize().unwrap();
+        self.upload_to(&app, name, origin, body)
+    }
+
+    /// As `upload`, for the project at `app`.
+    fn upload_to(
+        &self,
+        app: &std::path::Path,
+        name: &str,
+        origin: Option<&str>,
+        body: &[u8],
+    ) -> (String, Value) {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let origin = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
@@ -221,7 +232,7 @@ fn the_project_list_lists_every_registered_project_wherever_it_is() {
     let w = Web::start(&t);
     let (_, body) = w.get("/api/projects");
     let v: Value = serde_json::from_str(&body).unwrap();
-    let mut names: Vec<&str> = v["projects"]
+    let names: Vec<&str> = v["projects"]
         .as_array()
         .unwrap()
         .iter()
@@ -317,6 +328,48 @@ fn an_upload_is_saved_ignored_by_git_and_named_by_a_safe_project_path() {
         let (head, _) = get(bad);
         assert!(head.starts_with("HTTP/1.1 404"), "{bad}: {head}");
     }
+}
+
+#[test]
+fn a_registered_project_outside_the_root_and_home_can_be_uploaded_to_and_viewed() {
+    let mut t = T::new();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(t.p("elsewhere")).unwrap();
+    let home = t.p("elsewhere").canonicalize().unwrap();
+    t.extra_env
+        .push(("HOME".into(), home.display().to_string()));
+    let far = outside.path().join("far");
+    let stray = outside.path().join("stray");
+    std::fs::create_dir_all(&far).unwrap();
+    // `init` registers the project; the folder beside it is a project nobody registered.
+    t.ok_in(&far, &["init"]);
+    std::fs::create_dir_all(stray.join(".prism")).unwrap();
+    let far = far.canonicalize().unwrap();
+    let stray = stray.canonicalize().unwrap();
+    let w = Web::start(&t);
+    let origin = format!("http://127.0.0.1:{}", w.port);
+    let (status, v) = w.upload_to(&far, "a.png", Some(&origin), b"one");
+    assert!(status.contains("200"), "{status} {v}");
+    let rel = v["path"].as_str().unwrap().to_string();
+    let (head, body) = w.get(&format!("/api/file?path={}&file={rel}", far.display()));
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "one");
+    // Nothing outside the project's own folder.
+    let (head, _) = w.get(&format!(
+        "/api/file?path={}&file=../stray/.prism/x.png",
+        far.display()
+    ));
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    // The unregistered folder beside it is refused, for an upload and for a view.
+    let (status, _) = w.upload_to(&stray, "a.png", Some(&origin), b"one");
+    assert!(status.contains("404"), "{status}");
+    std::fs::create_dir_all(stray.join(".prism/uploads")).unwrap();
+    std::fs::write(stray.join(".prism/uploads/b.png"), "x").unwrap();
+    let (head, _) = w.get(&format!(
+        "/api/file?path={}&file=.prism/uploads/b.png",
+        stray.display()
+    ));
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
 }
 
 #[test]

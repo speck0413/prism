@@ -92,6 +92,24 @@ let page;
     const idle = await page.getByRole('button', { name: /^Idle \d+$/ }).innerText();
     check(Number(idle.replace(/\D/g, '')) >= 5, `filter chips count the projects, the one outside the root too (${idle})`);
     check(await page.locator('.app-unlisted').count() === 0, 'nothing is said to be hidden');
+    // Its files work too: the Files tab lists them, and an upload there is served back.
+    {
+      const far = path.resolve(process.env.WEB_ROOT, '..', 'outside', 'faraway');
+      fs.writeFileSync(path.join(far, 'far-note.txt'), 'far away\n');
+      const fp = await ctx.newPage();
+      await fp.goto(url);
+      await fp.getByRole('button', { name: /^Open project faraway/ }).click();
+      await fp.locator('.ui-bottombar').getByRole('button', { name: 'Files' }).click();
+      await fp.getByRole('button', { name: /far-note\.txt/ }).waitFor({ timeout: 10000 });
+      const got = await fp.evaluate(async (p) => {
+        const up = await fetch(`/api/upload?path=${encodeURIComponent(p)}&name=far.png`, { method: 'POST', body: new Blob(['far-bytes']) });
+        const j = await up.json();
+        const back = await fetch(`/api/file?path=${encodeURIComponent(p)}&file=${encodeURIComponent(j.path)}`);
+        return [up.status, back.status, await back.text()];
+      }, fs.realpathSync(far));
+      check(got[0] === 200 && got[1] === 200 && got[2] === 'far-bytes', `an upload to a project outside the root is saved and served back (${got})`);
+      await fp.close();
+    }
     for (const t of ['Chat', 'Runs', 'Files', 'Plan']) {
       check(await page.locator('.ui-bottombar').getByRole('button', { name: t }).isVisible(), `bottom tab ${t}`);
     }
