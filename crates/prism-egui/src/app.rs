@@ -92,7 +92,10 @@ pub(crate) enum Msg {
     Breakdown(Result<Box<Breakdown>, String>),
     Hints(Vec<prism_core::advisor::Hint>),
     Reloaded(Result<prism_core::settings::ReloadReport, String>),
-    Dashboard(Vec<prism_core::dashboard::Summary>),
+    Dashboard(
+        Vec<prism_core::dashboard::Summary>,
+        crate::views::dashboard::Facts,
+    ),
     /// The Connect dialog's answer: the workspace is open, or why it cannot be.
     Connected(
         Result<std::sync::Arc<prism_core::remote::RemoteWorkspace>, prism_core::remote::Diagnosis>,
@@ -886,7 +889,7 @@ impl App {
                     Msg::Wake
                     | Msg::Auth(_)
                     | Msg::Picked(_)
-                    | Msg::Dashboard(_)
+                    | Msg::Dashboard(..)
                     | Msg::Connected(_)
                     | Msg::ConnectProblem(_) => {}
                     Msg::ChatStarted(_, Ok(s)) => {
@@ -913,7 +916,7 @@ impl App {
                 Msg::Breakdown(r) => self.on_breakdown(r),
                 Msg::Hints(h) => self.on_hints(h),
                 Msg::Reloaded(r) => self.on_reloaded(r),
-                Msg::Dashboard(list) => self.dash.on_list(list),
+                Msg::Dashboard(list, facts) => self.dash.on_list(list, facts),
                 Msg::Connected(r) => self.on_connected(r),
                 Msg::ConnectProblem(d) => self.on_connect_problem(d),
                 Msg::RunAnswered(r) => self.on_run_answered(r),
@@ -1248,7 +1251,7 @@ impl App {
         self.writing("config");
         match api.settings_set("show_models", &on.into()) {
             Ok(_) => self.show_models = on,
-            Err(e) => self.problem(Problem::new("prism.toml couldn't be written.", e)),
+            Err(e) => self.problem(Problem::new("Your project settings couldn't be saved. Check that you can write to the project folder, then try again.", e)),
         }
     }
 }

@@ -540,6 +540,91 @@ fn a_project_whose_folder_is_gone_says_so_and_remove_takes_it_off_the_list() {
     assert!(reg.list().is_empty());
 }
 
+/// HS-32: each project's card shows its state colour and word, what it is doing or waiting on,
+/// the model its chat last ran on and how far its build has got.
+#[test]
+fn dashboard_cards_show_state_model_and_progress_for_running_and_needs_you_chats() {
+    let env = Env::new();
+    env.sign_in();
+    let reg = prism_core::registry::Registry::at(&env.path("state"));
+    // One project is running: a live run holds its lock, its chat last ran on Haiku, and two of
+    // its three cards are built.
+    let running = env.path("shop-running");
+    prism_core::init::init(&running).unwrap();
+    let rws = prism_core::workspace::Workspace::at(&running);
+    std::fs::create_dir_all(running.join(".prism/runs")).unwrap();
+    std::fs::write(
+        running.join(".prism/runs/dispatches.jsonl"),
+        dispatch_line("claude-haiku-4-5", 0.01, None),
+    )
+    .unwrap();
+    let ticket = |id: &str| prism_core::plan::Ticket {
+        id: id.into(),
+        title: format!("Card {id}"),
+        ..Default::default()
+    };
+    let mut plan = prism_core::plan::Plan {
+        id: "1-shop".into(),
+        idea: "shop".into(),
+        created: 1,
+        updated: 1,
+        ..Default::default()
+    };
+    plan.tickets = vec![ticket("T1"), ticket("T2"), ticket("T3")];
+    plan.mark_done("T1");
+    plan.mark_done("T2");
+    plan.save(&rws).unwrap();
+    prism_core::runstate::RunState {
+        state: "run".into(),
+        request: "price the basket".into(),
+        ..Default::default()
+    }
+    .save(&rws);
+    let _lock = prism_core::runstate::RunLock::take(&rws).unwrap();
+    // The other waits for the person.
+    let waiting = env.path("shop-waiting");
+    prism_core::init::init(&waiting).unwrap();
+    let wws = prism_core::workspace::Workspace::at(&waiting);
+    prism_core::runstate::RunState {
+        state: "run".into(),
+        needs_you: Some(prism_core::runstate::Recommendation {
+            why: "The agent gave up: need the discount rates.".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .save(&wws);
+    reg.touch_at(
+        &prism_core::registry::Entry::local(running.display().to_string()),
+        1000,
+    )
+    .unwrap();
+    reg.touch_at(
+        &prism_core::registry::Entry::local(waiting.display().to_string()),
+        2000,
+    )
+    .unwrap();
+    let mut h = env.prism(env.config(false));
+    wait_until(&mut h, "both cards", |h| {
+        h.state().dashboard_cards().len() == 2 && !h.state().dashboard_facts().is_empty()
+    });
+    let cards = h.state().dashboard_cards();
+    // Needs you sorts first, then running.
+    assert_eq!(cards[0], ("shop-waiting".into(), "Needs you".into()));
+    assert_eq!(cards[1], ("shop-running".into(), "Running".into()));
+    let facts = h.state().dashboard_facts();
+    let running_facts = facts.iter().find(|f| f.0 == "shop-running").unwrap();
+    assert_eq!(running_facts.1.as_deref(), Some("Haiku 4.5"), "{facts:?}");
+    assert_eq!(running_facts.2, Some((2, 3)), "{facts:?}");
+    assert!(h
+        .query_by_label_contains("shop-running, Running, Model Haiku 4.5, Cards 2 of 3 done")
+        .is_some());
+    assert!(h
+        .query_by_label_contains("shop-waiting, Needs you, Run stopped")
+        .is_some());
+    shot_both(&mut h, "08-dashboard-chat-cards");
+}
+
 /// At a narrow window the filter chips wrap onto a second line; none of them is drawn under the
 /// "Connect to a computer…" button, and "Not found N" is whole and on screen.
 #[test]
@@ -2702,7 +2787,10 @@ fn a_run_that_cannot_start_for_want_of_a_sandbox_shows_the_same_red_card_as_chat
     assert!(has(&h, "Needs you"), "the red word, not only a colour");
     assert!(has(&h, "Run without it this once") && has(&h, "Cancel"));
     assert!(
-        !has(&h, "The run could not start or go on."),
+        !has(
+            &h,
+            "The run couldn't start or carry on. Try again from Runs."
+        ),
         "no bare error beside the card"
     );
     shot_both(&mut h, "runs-sandbox-card");

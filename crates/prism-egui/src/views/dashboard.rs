@@ -65,8 +65,47 @@ pub(crate) enum Source {
     Remote,
 }
 
+/// What a card says besides the status: the model the project's chat last ran on, and how far its
+/// build has got. Both are read from files the project already keeps; nothing is kept for this.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CardFacts {
+    /// The model in people's words ("Haiku 4.5").
+    pub model: Option<String>,
+    /// Cards done and cards in the build, once the project has a build list.
+    pub cards: Option<(usize, usize)>,
+}
+
+/// The facts of each local project, by (host, path).
+pub type Facts = std::collections::HashMap<(Option<String>, String), CardFacts>;
+
+/// A card's name, model and cards done of the build.
+pub type FactRow = (String, Option<String>, Option<(usize, usize)>);
+
+fn facts_of(path: &str) -> CardFacts {
+    use prism_core::workspace::Workspace;
+    let ws = Workspace::at(path);
+    let model = prism_core::stats::history(&ws, None)
+        .ok()
+        .and_then(|h| h.records.last().map(|r| r.model.clone()))
+        .filter(|m| !m.is_empty())
+        .map(|m| prism_core::words::model_version_name(&m));
+    let cards = prism_core::plan::Plan::all(&ws)
+        .into_iter()
+        .next()
+        .and_then(|p| {
+            let order = p.build_order();
+            let done = order
+                .iter()
+                .filter(|t| p.card(&t.id).status == prism_core::cards::Status::Done)
+                .count();
+            (!order.is_empty()).then_some((done, order.len()))
+        });
+    CardFacts { model, cards }
+}
+
 #[derive(Default)]
 pub struct DashState {
+    facts: Facts,
     pub(crate) dirty: bool,
     list: Option<Vec<Summary>>,
     inflight: bool,
@@ -79,8 +118,9 @@ pub struct DashState {
 }
 
 impl DashState {
-    pub(crate) fn on_list(&mut self, list: Vec<Summary>) {
+    pub(crate) fn on_list(&mut self, list: Vec<Summary>, facts: Facts) {
         self.list = Some(list);
+        self.facts = facts;
         self.inflight = false;
         self.last = Some(Instant::now());
     }
@@ -136,6 +176,24 @@ enum Pick {
 }
 
 impl App {
+    /// What the card of each project says besides its state, as last listed: (name, model, cards
+    /// done, cards in the build). Tests only.
+    pub fn dashboard_facts(&self) -> Vec<FactRow> {
+        self.dash
+            .summaries()
+            .iter()
+            .map(|s| {
+                let f = self
+                    .dash
+                    .facts
+                    .get(&(s.host.clone(), s.path.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                (s.name.clone(), f.model, f.cards)
+            })
+            .collect()
+    }
+
     /// The cards on the Dashboard as last painted: (name, state word), in order.
     pub fn dashboard_cards(&self) -> Vec<(String, String)> {
         self.dash.painted.clone()
@@ -196,7 +254,12 @@ impl App {
                         list = dashboard::sort(list);
                     }
                 }
-                bus.send(Msg::Dashboard(list));
+                let facts = list
+                    .iter()
+                    .filter(|s| s.host.is_none() && s.state != State::Missing)
+                    .map(|s| ((None, s.path.clone()), facts_of(&s.path)))
+                    .collect();
+                bus.send(Msg::Dashboard(list, facts));
             });
         }
     }
@@ -355,12 +418,26 @@ impl App {
                     // One height per row: the tallest card's (D-03: no dead gap inside).
                     let h = chunk
                         .iter()
-                        .map(|s| card_height(ui, s, cw, &t))
+                        .map(|s| {
+                            let f = self
+                                .dash
+                                .facts
+                                .get(&(s.host.clone(), s.path.clone()))
+                                .cloned()
+                                .unwrap_or_default();
+                            card_height(ui, s, &f, cw, &t)
+                        })
                         .fold(0.0, f32::max);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         for s in chunk {
                             let look = CardLook {
+                                facts: self
+                                    .dash
+                                    .facts
+                                    .get(&(s.host.clone(), s.path.clone()))
+                                    .cloned()
+                                    .unwrap_or_default(),
                                 size: egui::vec2(cw, h),
                                 now,
                                 open_now: open_key == Some((s.host.clone(), s.path.clone())),
@@ -580,6 +657,7 @@ fn state_colors(t: &Tokens, s: &Summary) -> crate::theme::StatusColors {
 
 /// What a card needs besides its project.
 struct CardLook {
+    facts: CardFacts,
     size: Vec2,
     now: u64,
     /// This project is the one open in the window.
@@ -613,14 +691,16 @@ fn card_text_galley(ui: &Ui, s: &Summary, width: f32, t: &Tokens) -> std::sync::
 
 /// As tall as its content: name, where, state, the sentence (if any), context (if measured),
 /// footer.
-fn card_height(ui: &Ui, s: &Summary, width: f32, t: &Tokens) -> f32 {
+fn card_height(ui: &Ui, s: &Summary, f: &CardFacts, width: f32, t: &Tokens) -> f32 {
     let text = if card_text(s).is_empty() {
         0.0
     } else {
         card_text_galley(ui, s, width, t).size().y + 4.0
     };
     let context = if s.context_pct.is_some() { 26.0 } else { 0.0 };
-    12.0 + 20.0 + 18.0 + 22.0 + text + context + 6.0 + 24.0 + 10.0
+    let model = if f.model.is_some() { 18.0 } else { 0.0 };
+    let cards = if f.cards.is_some() { 26.0 } else { 0.0 };
+    12.0 + 20.0 + 18.0 + 22.0 + text + model + cards + context + 6.0 + 24.0 + 10.0
 }
 
 /// One project card (D-02, D-03, D-05): a 3 px edge in the state colour, name, where it is in
@@ -767,6 +847,34 @@ fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Opti
         let nh = ng.size().y;
         ui.painter().galley(Pos2::new(left, y), ng, t.text_primary);
         y += nh + 4.0;
+    }
+    // The model the chat last ran on, and how far the build has got (HS-32).
+    if let Some(m) = &look.facts.model {
+        ui.painter().text(
+            Pos2::new(left, y),
+            Align2::LEFT_TOP,
+            format!("Model {m}"),
+            FontId::new(12.0, egui::FontFamily::Proportional),
+            t.text_secondary,
+        );
+        y += 18.0;
+    }
+    if let Some((done, of)) = look.facts.cards {
+        ui.painter().text(
+            Pos2::new(left, y),
+            Align2::LEFT_TOP,
+            format!("Cards {done} of {of} done"),
+            FontId::new(12.0, egui::FontFamily::Proportional),
+            t.text_secondary,
+        );
+        bar_at(
+            ui,
+            Rect::from_min_size(Pos2::new(left, y + 17.0), egui::vec2(right - left, 4.0)),
+            done as f32 / of as f32,
+            sc.solid,
+            t,
+        );
+        y += 26.0;
     }
     // Context, only once it has been measured.
     if let Some(p) = s.context_pct {
@@ -921,7 +1029,7 @@ fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Opti
     };
     egui::Popup::menu(&mr).show(&mut menu);
     egui::Popup::context_menu(&resp).show(&mut menu);
-    let cname = match s.needs_you_reason.filter(|_| needs) {
+    let mut cname = match s.needs_you_reason.filter(|_| needs) {
         Some(r) => format!(
             "Open project {}, {}, {}",
             s.name,
@@ -930,6 +1038,12 @@ fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Opti
         ),
         None => format!("Open project {}, {}", s.name, word),
     };
+    if let Some(m) = &look.facts.model {
+        cname.push_str(&format!(", Model {m}"));
+    }
+    if let Some((done, of)) = look.facts.cards {
+        cname.push_str(&format!(", Cards {done} of {of} done"));
+    }
     resp.widget_info(move || {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, cname.clone())
     });
