@@ -888,6 +888,7 @@ pub fn gate_command(
             c
         }
     };
+    crate::childenv::scrub(&mut c);
     let (set, remove) = gate_env(tmp);
     for k in remove {
         c.env_remove(k);
@@ -1069,7 +1070,7 @@ pub fn self_test(cfg: &SandboxConfig, ws: &Workspace) -> Result<Vec<Try>, Unavai
             vec!["sh".into(), "-c".into(), script]
         };
         let (bin, args) = sb.wrap(&argv[0], &argv[1..]);
-        Command::new(bin)
+        crate::childenv::command(bin)
             .args(args)
             .current_dir(&ws.root)
             .stdin(Stdio::null())

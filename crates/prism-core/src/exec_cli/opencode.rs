@@ -150,6 +150,7 @@ pub(crate) fn server(
     }
     let password = password();
     let mut cmd = Command::new(&binary);
+    crate::childenv::scrub(&mut cmd);
     cmd.args(&argv)
         .current_dir(&ws.root)
         .envs(env.iter().map(|(k, v)| (k, v)))

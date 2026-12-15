@@ -86,6 +86,7 @@ fn detached_command(exe: &Path, args: &[OsString]) -> Command {
     parts.push(exe.into());
     parts.extend(args.iter().cloned());
     let mut cmd;
+    // (the holder's own environment is scrubbed below, after the choice)
     if which("setsid").is_some() {
         cmd = Command::new("setsid");
         cmd.args(&parts);
@@ -94,6 +95,7 @@ fn detached_command(exe: &Path, args: &[OsString]) -> Command {
         cmd = Command::new(&parts[0]);
         cmd.args(&parts[1..]).process_group(0);
     }
+    prism_core::childenv::scrub(&mut cmd);
     cmd
 }
 
@@ -105,6 +107,7 @@ fn detached_command(exe: &Path, args: &[OsString]) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    prism_core::childenv::scrub(&mut cmd);
     cmd
 }
 
@@ -134,7 +137,7 @@ fn spawn_tmux(
         line.push_str(&format!(" {}", shell_quote(&a.to_string_lossy())));
     }
     line.push_str(&format!(" >> {} 2>&1", shell_quote(&log.to_string_lossy())));
-    let started = Command::new(tmux)
+    let started = prism_core::childenv::command(tmux)
         .args(["new-session", "-d", "-s", name, "-c"])
         .arg(cwd)
         .arg(line)
@@ -163,7 +166,8 @@ fn write_env_file(path: &Path) -> std::io::Result<()> {
     }
     let mut f = opts.open(path)?;
     for (k, v) in std::env::vars() {
-        let valid = !k.is_empty()
+        let valid = !prism_core::childenv::is_session_var(&k)
+            && !k.is_empty()
             && !k.starts_with(|c: char| c.is_ascii_digit())
             && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if valid {
@@ -4248,10 +4252,12 @@ pub fn exit_file(log: &Path) -> PathBuf {
 /// its exit code to FILE atomically when it ends. That file is the end marker `remote logs
 /// --follow` waits for.
 pub fn detach_exec(file: &str, args: &[String]) -> Result<()> {
-    let code = Command::new(detached::running_exe().context("cannot find the prism program")?)
-        .args(args)
-        .status()
-        .map_or(127, |s| s.code().unwrap_or(137));
+    let code = prism_core::childenv::command(
+        detached::running_exe().context("cannot find the prism program")?,
+    )
+    .args(args)
+    .status()
+    .map_or(127, |s| s.code().unwrap_or(137));
     let tmp = format!("{file}.tmp");
     std::fs::write(&tmp, format!("{code}\n"))?;
     std::fs::rename(&tmp, file)?;

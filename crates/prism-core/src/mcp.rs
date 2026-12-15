@@ -128,6 +128,7 @@ pub fn list_tools(ws: &Workspace, name: &str, timeout: std::time::Duration) -> R
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let mut cmd = Command::new(command);
+    crate::childenv::scrub(&mut cmd);
     cmd.args(args)
         .current_dir(&ws.root)
         .stdin(Stdio::piped())

@@ -51,7 +51,9 @@ pub(super) fn run_argv(
     cwd: &std::path::Path,
 ) -> Probe {
     let _ = std::fs::create_dir_all(cwd);
-    let child = Command::new(binary)
+    let mut cmd = Command::new(binary);
+    crate::childenv::scrub(&mut cmd);
+    let child = cmd
         .args(argv)
         .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(cwd)

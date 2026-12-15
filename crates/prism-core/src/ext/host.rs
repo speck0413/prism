@@ -82,6 +82,7 @@ pub(super) fn exec(
     timeout: Duration,
 ) -> Result<ExecOut, String> {
     let mut command = Command::new(cmd);
+    crate::childenv::scrub(&mut command);
     crate::engine::own_group(&mut command);
     let mut child = command
         .args(args)

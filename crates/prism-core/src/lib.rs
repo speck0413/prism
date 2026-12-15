@@ -19,6 +19,7 @@ pub mod chatops;
 pub mod check;
 pub mod checkpoint;
 pub mod checkup;
+pub mod childenv;
 pub mod claude;
 pub mod client;
 pub mod compaction;

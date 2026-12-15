@@ -14,7 +14,6 @@ use crate::stream::{Done, Event, Usage};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::process::Command;
 use std::time::Instant;
 
 /// The variable that carries an entry's API key to pi, and how pi's provider file names it.
@@ -242,7 +241,11 @@ impl PiCli {
 
     fn version(&self) -> Option<String> {
         let (bin, pre) = self.program();
-        let out = Command::new(bin).args(pre).arg("--version").output().ok()?;
+        let out = crate::childenv::command(bin)
+            .args(pre)
+            .arg("--version")
+            .output()
+            .ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())

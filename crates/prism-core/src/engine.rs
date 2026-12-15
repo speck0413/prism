@@ -441,6 +441,7 @@ fn spawn(
     piped_stdin: bool,
 ) -> Result<Proc> {
     let mut cmd = Command::new(&spec.binary);
+    crate::childenv::scrub(&mut cmd);
     own_group(&mut cmd);
     let mut child = cmd
         .args(&spec.argv)

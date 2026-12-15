@@ -400,7 +400,7 @@ pub fn claude_info(ws: Option<&Workspace>) -> ClaudeInfo {
             }
         }
     };
-    let run = std::process::Command::new(&path)
+    let run = prism_core::childenv::command(&path)
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .output();
@@ -428,7 +428,7 @@ pub fn claude_info(ws: Option<&Workspace>) -> ClaudeInfo {
 
 /// `loggedIn` from `claude auth status --json`; `None` when it could not be asked in time.
 fn signed_in(claude: &str) -> Option<bool> {
-    let mut child = std::process::Command::new(claude)
+    let mut child = prism_core::childenv::command(claude)
         .args(["auth", "status", "--json"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

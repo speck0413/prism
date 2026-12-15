@@ -503,7 +503,7 @@ impl App {
         let bin = self.claude_bin();
         std::thread::spawn(move || {
             let logged_in = bin.and_then(|bin| {
-                let out = std::process::Command::new(bin)
+                let out = prism_core::childenv::command(bin)
                     .args(["auth", "status", "--json"])
                     .stdin(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -517,7 +517,7 @@ impl App {
 
     /// The command `claude auth login` as the terminal loop runs it.
     pub fn login_command(&self) -> Option<std::process::Command> {
-        let mut c = std::process::Command::new(self.claude_bin()?);
+        let mut c = prism_core::childenv::command(self.claude_bin()?);
         c.args(["auth", "login"]);
         Some(c)
     }

@@ -533,6 +533,7 @@ fn helper_command(
     format: &str,
 ) -> std::process::Command {
     let mut c = std::process::Command::new(bin);
+    crate::childenv::scrub(&mut c);
     c.args([
         "-p",
         "--model",
@@ -609,6 +610,7 @@ pub(crate) fn run_command(
     let mut c = std::process::Command::new("cmd");
     #[cfg(not(unix))]
     c.arg("/C").arg(cmd);
+    crate::childenv::scrub(&mut c);
     run_with_input(c, input, dir)
 }
 
@@ -2814,7 +2816,7 @@ mod tests {
             assert_eq!(cmd.get_args().last().unwrap(), format);
             let env: std::collections::HashMap<_, _> = cmd
                 .get_envs()
-                .map(|(k, v)| (k.to_str().unwrap(), v.unwrap()))
+                .filter_map(|(k, v)| Some((k.to_str().unwrap(), v?)))
                 .collect();
             assert_eq!(env["CLAUDE_CODE_MAX_TURNS"], "345");
             assert_eq!(env["BASH_MAX_OUTPUT_LENGTH"], "1234");

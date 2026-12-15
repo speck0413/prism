@@ -45,7 +45,11 @@ fn program(key: &str) -> String {
 /// The first word of `<program> --version` that looks like a version.
 fn installed(key: &str) -> String {
     let (bin, pre) = crate::pi::program_of(&program(key));
-    let Ok(out) = Command::new(bin).args(pre).arg("--version").output() else {
+    let Ok(out) = crate::childenv::command(bin)
+        .args(pre)
+        .arg("--version")
+        .output()
+    else {
         return String::new();
     };
     if !out.status.success() {
@@ -149,7 +153,7 @@ pub fn run(key: &str) -> Result<String, String> {
         return Err(format!("{key} is not a harness"));
     }
     let (bin, pre) = crate::pi::program_of(&program(key));
-    let out = Command::new(bin)
+    let out = crate::childenv::command(bin)
         .args(pre)
         .arg("update")
         .stdin(std::process::Stdio::null())

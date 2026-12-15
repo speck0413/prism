@@ -16,7 +16,6 @@ use crate::compaction::Compaction;
 use crate::engine::{self, Meta, ProcessSpec, TurnOutcome};
 use crate::session::SessionHandle;
 use anyhow::Result;
-use std::process::Command;
 
 /// Environment variable that overrides the `claude` binary (tests point it at a fake).
 pub const BIN_ENV: &str = "PRISM_CLAUDE_BIN";
@@ -419,7 +418,10 @@ impl ClaudeCli {
     }
 
     fn version(&self) -> String {
-        match Command::new(&self.binary).arg("--version").output() {
+        match crate::childenv::command(&self.binary)
+            .arg("--version")
+            .output()
+        {
             Ok(out) if out.status.success() => {
                 String::from_utf8_lossy(&out.stdout).trim().to_string()
             }
@@ -434,7 +436,10 @@ impl ClaudeCli {
 
     /// `2.1.333` from `2.1.333 (Claude Code)`; `None` when the binary does not answer.
     fn version_number(&self) -> Option<String> {
-        let out = Command::new(&self.binary).arg("--version").output().ok()?;
+        let out = crate::childenv::command(&self.binary)
+            .arg("--version")
+            .output()
+            .ok()?;
         out.status
             .success()
             .then(|| {
