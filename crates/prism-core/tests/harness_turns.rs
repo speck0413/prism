@@ -116,8 +116,15 @@ fn chat_and_run_through_discovered_routes() {
             assert!(events
                 .iter()
                 .any(|e| matches!(e,Event::Text{text} if text=="ok")));
+            // Codex reports its thread's running totals: the resumed turn (which reports the same
+            // totals again) added nothing.
+            let own = if h == "codex" && n == 1 {
+                (0, 0, 0)
+            } else {
+                (8, 4, 2)
+            };
             assert!(
-                matches!(events.last(),Some(Event::Done(d)) if d.usage.input_tokens==8 && d.usage.output_tokens==4 && d.usage.cache_read_tokens==2),
+                matches!(events.last(),Some(Event::Done(d)) if (d.usage.input_tokens, d.usage.output_tokens, d.usage.cache_read_tokens) == own),
                 "{events:?}"
             );
             let args = fs::read_to_string(tmp.path().join("args")).unwrap();
@@ -147,6 +154,14 @@ fn chat_and_run_through_discovered_routes() {
                             && !a.contains("--standalone"),
                         "{a}"
                     );
+                    // Every turn names its agent, a resumed one too (Ask, then Code).
+                    let agent = if n == 0 {
+                        "--agent plan"
+                    } else {
+                        "--agent build"
+                    };
+                    assert!(a.contains(agent), "{a}");
+                    assert_eq!(a.contains("--auto"), n == 1, "{a}");
                     // One server for both turns, and the turn presents its password.
                     assert_eq!(serves(tmp.path()).len(), 1);
                     assert_eq!(
@@ -160,7 +175,11 @@ fn chat_and_run_through_discovered_routes() {
                 ),
             }
             if backend.capabilities().resume {
-                assert_eq!(a.contains("s1"), n == 1);
+                // The session's id as a word of its own (a temp folder's name may hold "s1").
+                let resumed = a
+                    .split_whitespace()
+                    .any(|w| w == "s1" || w.ends_with("_s1.jsonl"));
+                assert_eq!(resumed, n == 1, "{h} {a}");
                 spec.resume = Some("s1".into());
             }
             spec.tools.push("Write".into());
@@ -176,11 +195,14 @@ fn chat_and_run_through_discovered_routes() {
             .events
             .into_iter()
             .collect();
-        assert!(
+        // Codex reports its usage only with its result: that turn has finished, so a size limit
+        // does not stop it (and does not ask to go on).
+        assert_eq!(
             events
                 .iter()
                 .any(|e| matches!(e, Event::GuardTripped { .. })),
-            "{events:?}"
+            h != "codex",
+            "{h} {events:?}"
         );
         if h == "codex" {
             let mut config = setup.config.clone();
@@ -423,4 +445,74 @@ fn opencode_runs_on_a_private_server_that_ends_with_the_chat() {
     ] {
         std::env::remove_var(key)
     }
+}
+
+/// Stop on OpenCode interrupts the session's run on its server before the server is stopped
+/// (killing the client alone left the server writing the stopped answer on).
+#[test]
+fn stop_interrupts_opencodes_run_on_its_server() {
+    use std::io::{Read, Write};
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", tmp.path());
+    for key in [
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+    ] {
+        std::env::remove_var(key)
+    }
+    // The server's address is this test's own listener, which keeps what it is asked.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (asked_tx, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let mut buf = [0u8; 2048];
+            let n = conn.read(&mut buf).unwrap_or(0);
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            let _ = asked_tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+        }
+    });
+    let ws = Workspace::at(tmp.path());
+    prism_core::init::init(tmp.path()).unwrap();
+    let bin = tmp.path().join("opencode-fake");
+    fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = serve ]; then echo \"server listening on http://127.0.0.1:{port}\"; exec sleep 60; fi\ncat > /dev/null\necho '{{\"type\":\"step_start\",\"sessionID\":\"ses_s9\"}}'\nexec sleep 15\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("PRISM_OPENCODE_BIN", &bin);
+    let mut cfg = Config::default();
+    cfg.sandbox.enabled = false;
+    cfg.sandbox.fail_if_unavailable = false;
+    let setup = Setup::from_config(cfg);
+    let spec = setup.spec(
+        &ws,
+        Overrides {
+            model: Some("opencode:cloud/swift"),
+            tools: Some(&["Read".into()]),
+            ..Default::default()
+        },
+    );
+    let backend = setup.backend(Some(&spec.backend)).unwrap();
+    let s = session::start(&backend, &SessionRequest { spec }).unwrap();
+    s.send("write a long story").unwrap();
+    let next = || s.events().recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(next(), Event::Init { .. }));
+    s.interrupt();
+    assert!(matches!(next(), Event::Interrupted { .. }));
+    let request = asked.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        request.starts_with("POST /api/session/ses_s9/interrupt HTTP/1.1"),
+        "{request}"
+    );
+    assert!(request.contains("Authorization: Basic "), "{request}");
+    s.close();
+    std::env::remove_var("PRISM_OPENCODE_BIN");
 }

@@ -1011,6 +1011,12 @@ impl AgentSandbox {
     }
 
     /// `binary` and `args` as they must be run to be inside the sandbox.
+    /// Whether the call runs inside this sandbox (not bare): a harness's own sandbox cannot
+    /// start inside it.
+    pub fn wraps(&self) -> bool {
+        !matches!(self.mode, GateMode::Off | GateMode::Bare(_))
+    }
+
     pub fn wrap(&self, binary: &str, args: &[String]) -> (String, Vec<String>) {
         let mut line = vec![binary.to_string()];
         line.extend(args.iter().cloned());
