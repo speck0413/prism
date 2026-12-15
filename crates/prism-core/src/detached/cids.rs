@@ -213,11 +213,21 @@ impl PendingSend<'_> {
             self.line.push(b'}');
         }
         self.line.push(b'\n');
-        OpenOptions::new()
+        let mut inbox = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.paths.inbox())?
-            .write_all(&self.line)?;
+            .open(self.paths.inbox())?;
+        let new = inbox.metadata()?.len() == 0;
+        inbox.write_all(&self.line)?;
+        // Acknowledged means kept: on disk before the sender hears OK, so a holder (or the
+        // machine) that stops a moment later cannot take it with it.
+        inbox.sync_data()?;
+        #[cfg(unix)]
+        if new {
+            fs::File::open(&self.paths.dir)?.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        let _ = new;
         Ok(())
     }
 }
