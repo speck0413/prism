@@ -208,6 +208,9 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
         });
         let can_resume = backend.capabilities().resume;
         let mut session_id = spec.resume.clone();
+        // A turn's session counts once the model answered in it: a turn that fails before (a
+        // model name the harness refuses) leaves the session that answered last.
+        let mut candidate: Option<String> = None;
         let mut first = true;
         let mut queue: Vec<String> = Vec::new();
         let (mut running, mut closing) = (false, false);
@@ -284,10 +287,27 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                     if interrupted {
                         continue;
                     }
+                    // A message sent while a guard card shows is kept: it is the next turn.
                     match &e {
-                        Event::Init { session_id: id, .. } => session_id = Some(id.clone()),
-                        Event::Done(d) => session_id = Some(d.session_id.clone()),
-                        Event::GuardTripped { .. } => queue.clear(),
+                        Event::Init { session_id: id, .. } => candidate = Some(id.clone()),
+                        Event::Text { .. }
+                        | Event::TextDelta { .. }
+                        | Event::Thinking { .. }
+                        | Event::ToolUse { .. } => {
+                            if let Some(id) = candidate.take() {
+                                session_id = Some(id);
+                            }
+                        }
+                        Event::Done(d) => {
+                            let id = candidate.take();
+                            if !d.is_error {
+                                if !d.session_id.is_empty() {
+                                    session_id = Some(d.session_id.clone());
+                                } else if id.is_some() {
+                                    session_id = id;
+                                }
+                            }
+                        }
                         _ => {}
                     }
                     let _ = wiring.events.send(e);
@@ -327,6 +347,8 @@ mod tests {
         prompts: Mutex<Vec<(String, Option<String>)>>,
         gates: Mutex<Vec<Receiver<()>>>,
         resume: bool,
+        /// Each turn's events, in order (else the prompt as text and a result).
+        script: Mutex<Vec<Vec<Event>>>,
     }
 
     impl Backend for Mock {
@@ -345,16 +367,32 @@ mod tests {
                 p.push((req.prompt.clone(), req.spec.resume.clone()));
                 p.len()
             };
-            let gate = self.gates.lock().unwrap().remove(0);
+            let gate = {
+                let mut g = self.gates.lock().unwrap();
+                (!g.is_empty()).then(|| g.remove(0))
+            };
+            let script = {
+                let mut s = self.script.lock().unwrap();
+                (!s.is_empty()).then(|| s.remove(0))
+            };
             let (tx, rx) = mpsc::channel();
             let text = req.prompt.clone();
             thread::spawn(move || {
-                let _ = gate.recv();
-                let _ = tx.send(Event::Text { text });
-                let _ = tx.send(Event::Done(Done {
-                    session_id: format!("s{n}"),
-                    ..Done::default()
-                }));
+                if let Some(gate) = gate {
+                    let _ = gate.recv();
+                }
+                let events = script.unwrap_or_else(|| {
+                    vec![
+                        Event::Text { text },
+                        Event::Done(Done {
+                            session_id: format!("s{n}"),
+                            ..Done::default()
+                        }),
+                    ]
+                });
+                for e in events {
+                    let _ = tx.send(e);
+                }
             });
             Ok(TurnHandle {
                 child: None,
@@ -411,6 +449,7 @@ mod tests {
             prompts: Mutex::new(vec![]),
             gates: Mutex::new(vec![g1, g2]),
             resume,
+            script: Mutex::new(vec![]),
         });
         let backend: Arc<dyn Backend> = mock.clone();
         let h = start(&backend, &req).unwrap();
@@ -480,5 +519,98 @@ mod tests {
         // A backend that cannot continue a session starts a new one every turn.
         let (prompts, _) = run_with(false, req);
         assert_eq!(prompts[1].0, "CTX\n\nb\n\nc");
+    }
+
+    fn init(id: &str) -> Event {
+        Event::Init {
+            session_id: id.into(),
+            model: String::new(),
+            tools: vec![],
+            mcp_servers: vec![],
+        }
+    }
+
+    fn scripted(script: Vec<Vec<Event>>, gates: Vec<Receiver<()>>) -> Arc<Mock> {
+        Arc::new(Mock {
+            prompts: Mutex::new(vec![]),
+            gates: Mutex::new(gates),
+            resume: true,
+            script: Mutex::new(script),
+        })
+    }
+
+    /// Wait for the session's events until `n` turns have ended (a result or a guard's stop).
+    fn turns_end(h: &SessionHandle, n: usize) {
+        let mut ended = 0;
+        while ended < n {
+            match h.events().recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Event::Done(_) | Event::GuardTripped { .. }) => ended += 1,
+                Ok(_) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_sent_while_a_guard_stops_the_turn_is_still_sent() {
+        let (go, gate) = mpsc::channel();
+        let mock = scripted(
+            vec![vec![
+                init("s1"),
+                Event::Text { text: "a".into() },
+                Event::GuardTripped {
+                    rule: crate::guard::PROMPT.into(),
+                    message: "large".into(),
+                },
+            ]],
+            vec![gate],
+        );
+        let backend: Arc<dyn Backend> = mock.clone();
+        let h = start(&backend, &request()).unwrap();
+        h.send("a").unwrap();
+        while mock.prompts.lock().unwrap().is_empty() {
+            thread::yield_now();
+        }
+        assert_eq!(h.send("b").unwrap(), Delivery::Queued);
+        thread::sleep(std::time::Duration::from_millis(100));
+        go.send(()).unwrap();
+        turns_end(&h, 2);
+        let prompts = mock.prompts.lock().unwrap().clone();
+        assert_eq!(prompts[1], ("b".to_string(), Some("s1".to_string())));
+        h.close();
+    }
+
+    #[test]
+    fn a_turn_that_fails_before_any_answer_keeps_the_session_that_answered() {
+        let failed = Done {
+            session_id: "s2".into(),
+            is_error: true,
+            ..Done::default()
+        };
+        let mock = scripted(
+            vec![
+                vec![
+                    init("s1"),
+                    Event::Text { text: "a".into() },
+                    Event::Done(Done {
+                        session_id: "s1".into(),
+                        ..Done::default()
+                    }),
+                ],
+                vec![init("s2"), Event::Done(failed)],
+            ],
+            vec![],
+        );
+        let backend: Arc<dyn Backend> = mock.clone();
+        let h = start(&backend, &request()).unwrap();
+        for (n, text) in ["a", "b", "c"].iter().enumerate() {
+            h.send(text).unwrap();
+            turns_end(&h, 1);
+            assert_eq!(mock.prompts.lock().unwrap().len(), n + 1);
+        }
+        let prompts = mock.prompts.lock().unwrap().clone();
+        assert_eq!(prompts[1].1.as_deref(), Some("s1"));
+        assert_eq!(prompts[2].1.as_deref(), Some("s1"));
+        h.close();
     }
 }
