@@ -127,7 +127,7 @@ turns=0
 model=""; prev=""
 for a in "$@"; do [ "$prev" = "--model" ] && model="$a"; prev="$a"; done
 echo "$model" >> "$D/models.log"
-content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/'; }
+content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/;s/\\n\\nMode: .*//'; }
 while IFS= read -r line; do
   text=$(content "$line")
   echo "recv:$text" >> "$D/order.log"
@@ -378,7 +378,7 @@ printf '%s\0' "$@" > "$D/argv.$n"
 sid="live-$n"; prev=""
 for a in "$@"; do [ "$prev" = "--resume" ] && sid="$a"; prev="$a"; done
 inited=0
-content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/'; }
+content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/;s/\\n\\nMode: .*//'; }
 while IFS= read -r line; do
   text=$(content "$line")
   echo "$line" >> "$D/raw.log"

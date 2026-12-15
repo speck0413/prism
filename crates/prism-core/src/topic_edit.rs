@@ -803,15 +803,24 @@ impl<'a> Editor<'a> {
     /// Hand the topic off in place: a note in its file, and its next session starts fresh from
     /// the note (`seed`); what was said stays in the file.
     pub fn hand_off_here(&self, chat: &str, topic: &str, note: &str) -> Result<()> {
+        self.start_over(chat, topic, note, "handoff_note_here")
+    }
+
+    /// Compact the topic: as [`Self::hand_off_here`], with the compaction's own line in the file
+    /// (the next session is also handed the latest messages, see `chatops::earlier_messages`).
+    pub fn compact_here(&self, chat: &str, topic: &str, note: &str) -> Result<()> {
+        self.start_over(chat, topic, note, "compact_note")
+    }
+
+    fn start_over(&self, chat: &str, topic: &str, note: &str, line: &str) -> Result<()> {
         let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
         idx.thread(topic).context("no such topic")?;
         let note = &safe_note(note);
         let mut blocks = self.blocks(chat, topic)?;
-        blocks.push(Block::Note(self.msg(
-            "handoff_note_here",
-            &[("note", note), ("note_break", "\n\n")],
-        )));
+        blocks.push(Block::Note(
+            self.msg(line, &[("note", note), ("note_break", "\n\n")]),
+        ));
         let path = self.ws.root.join(topic_file_rel(chat, topic));
         let seed = templates::text(
             Some(self.ws),

@@ -297,8 +297,10 @@ handoff_name: {{name}} (continued)
 handoff_cancelled: Handoff cancelled. The conversation goes on as it was.
 handoff_failed: The handoff note couldn't be written: {{why}}
 handoff_new_done: Handed off to a new chat: {{name}}
-compact_none: {{model}} starts each message fresh, so there is nothing to compact.
+compact_none: {{model}} has no conversation to compact yet.
+compact_note: Compacted: the next message starts a fresh conversation from this summary and the latest messages.{{note_break}}{{note}}
 compact_wait: Wait until the answer is finished, then compact.
+compact_failed: The conversation couldn't be compacted: {{why}}
 edit_bar: Editing message {{n}}. Enter runs it again from there; Esc cancels.
 handoff_edit: Handoff note for {{where}}, written by {{model}}. Change it below if you like: Enter uses it, Esc cancels.
 handoff_where_here: a fresh start in this chat
@@ -474,7 +476,7 @@ anthropic_route: Choose Claude or OpenCode to use an Anthropic model.
 backend_probe: Reply with just OK. Do not use tools.
 opencode_no_start: OpenCode did not start within {{secs}} seconds, so nothing was sent. Try again.
 opencode_no_answer: OpenCode gave no answer within {{secs}} seconds, so this turn was stopped. Try again.
-idle_compacted: This conversation was idle, so it was shortened while its cache was still warm: the next message reads less.
+idle_compacted: This conversation was idle, so it is being shortened while its cache is still warm: the next message reads less.
 ---
 One short line per message the prism puts in front of a model or into a task's thread. The
 words are yours to change; `{{name}}` marks what the prism fills in. A key you delete or leave

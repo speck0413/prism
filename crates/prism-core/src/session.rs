@@ -218,17 +218,15 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                 let mut call = spec.clone();
                 call.resume = if can_resume { session_id.clone() } else { None };
                 // Only a new session is given the context: one it continues already holds it.
-                // The mode's note goes with the first message of this session handle (a mode
-                // change starts another).
-                let mut head = Vec::new();
                 if call.resume.is_none() && !call.meta.first_input.is_empty() {
-                    head.push(call.meta.first_input.clone());
+                    queue.insert(0, call.meta.first_input.clone());
                 }
+                // The mode's note follows the first message of this session handle (a mode
+                // change starts another), as the device's facts do.
                 if (first || call.resume.is_none()) && !call.meta.mode_note.is_empty() {
-                    head.push(call.meta.mode_note.clone());
+                    queue.push(call.meta.mode_note.clone());
                 }
                 first = false;
-                queue.splice(0..0, head);
                 let turn = TurnRequest {
                     spec: call,
                     prompt: queue.join("\n\n"),

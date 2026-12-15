@@ -3105,7 +3105,7 @@ fn a_switch_from_haiku_to_a_pi_model_starts_fresh_on_pi_and_says_so() {
     assert!(
         prompt.contains("[Earlier in this conversation, with another model]")
             && prompt.contains("User: one\n\nAssistant: echo one")
-            && prompt.ends_with("[New message]\ntwo"),
+            && prompt.contains("[New message]\ntwo\n\nMode: Ask."),
         "{prompt}"
     );
     // And back on Claude: its new session is handed what pi said.
@@ -3204,7 +3204,65 @@ fn pi_turns_of_a_topic_continue_one_pi_session_and_a_lost_one_hands_over_the_mes
         prompt.contains("[Earlier in this conversation]")
             && prompt.contains("User: one\n\nAssistant: pi says hi")
             && prompt.contains("User: three\n\nAssistant: pi says hi")
-            && prompt.ends_with("[New message]\nfour"),
+            && prompt.contains("[New message]\nfour\n\nMode: Ask."),
+        "{prompt}"
+    );
+    // Still the same model: the note says so, not that another model had the conversation.
+    wait_event(&t, &id, "the fresh-session note", |e| {
+        note_has(e, "can't continue the earlier one")
+    });
+    assert!(!t
+        .events(&t.proj(), &id)
+        .iter()
+        .any(|e| note_has(&e["event"], "can't continue the one")));
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+/// Compact on pi: the summary is written in a fork of pi's own session file (the chat's
+/// session stays as it was), and the next message starts a fresh pi session from it.
+#[test]
+fn compact_on_pi_forks_its_session_for_the_summary_and_starts_fresh() {
+    let t = pi_project(false);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path": p, "chat": "new", "model": "qwen4"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
+    poll("pi call 1", || {
+        (!tfile(&t, "pi-argv.1").is_empty()).then_some(())
+    });
+    t.wait_status(&t.proj(), &id, "idle");
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "/chat:compact"}),
+    );
+    wait_event(&t, &id, "the compaction", |e| note_has(e, "Compacted"));
+    let file = t.p("state/pi-sessions/0_pi-1.jsonl").display().to_string();
+    assert_eq!(pi_flag(&t, 2, "--fork").as_deref(), Some(file.as_str()));
+    let asked = tfile(&t, "pi-stdin.2");
+    assert!(
+        asked.contains("Write a handoff note") && !asked.contains("is in "),
+        "the session carries the conversation: {asked}"
+    );
+    t.wait_status(&t.proj(), &id, "idle");
+    r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
+    poll("pi call 3", || {
+        (!tfile(&t, "pi-argv.3").is_empty()).then_some(())
+    });
+    assert_eq!(pi_flag(&t, 3, "--session"), None, "a fresh session");
+    let prompt = tfile(&t, "pi-stdin.3");
+    assert!(
+        prompt.contains("handoff note:\n\npi says hi")
+            && prompt.contains("User: one\n\nAssistant: pi says hi"),
         "{prompt}"
     );
     r.call(
@@ -4626,6 +4684,72 @@ fn an_entry_of_your_own_keeps_its_window_whatever_model_answers() {
     // Past 60% of the entry's window, the handoff is suggested.
     let ask = wait_event(&t, &id, "ask", |e| e["type"] == "ask");
     assert!(ask["text"].as_str().unwrap().contains("65%"), "{ask}");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+/// Compact, done by Prism: the chat's model writes a summary in a fork of the session (at the
+/// chat's effort), and the next message starts a fresh, much shorter session from the summary
+/// and the latest messages. Claude Code's own `/compact` is never sent: its slash commands are off.
+#[test]
+fn compact_summarizes_and_the_next_message_starts_fresh_from_it_and_the_latest_turns() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path": p, "chat": "new", "model": "haiku", "effort": "low"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for text in ["one", "two"] {
+        r.call("session.send", json!({"path": p, "id": id, "text": text}));
+        t.wait_text(&t.proj(), &id, &format!("echo {text}"));
+        t.wait_status(&t.proj(), &id, "idle");
+    }
+    let n = next_reply(&t, "SUMMARY-NOTE");
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "/chat:compact"}),
+    );
+    wait_event(&t, &id, "the compaction", |e| note_has(e, "SUMMARY-NOTE"));
+    assert!(!tfile(&t, "live-input").contains("/compact"));
+    let note: Vec<String> = tfile(&t, &format!("oargv.{n}"))
+        .split('\0')
+        .map(String::from)
+        .collect();
+    let after = |flag: &str| {
+        note.iter()
+            .position(|x| x == flag)
+            .map(|i| note[i + 1].clone())
+    };
+    assert_eq!(after("--resume").as_deref(), Some("live-1"), "{note:?}");
+    assert!(note.contains(&"--fork-session".to_string()), "{note:?}");
+    assert_eq!(after("--effort").as_deref(), Some("low"), "{note:?}");
+    let asked = tfile(&t, &format!("prompt.{n}"));
+    assert!(
+        asked.contains("handoff note") && !asked.contains("{{"),
+        "{asked}"
+    );
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "three"}),
+    );
+    poll("a fresh session", || (t.fake_calls() == 2).then_some(()));
+    assert!(!argv(&t, 2).contains(&"--resume".to_string()));
+    let sent = poll("its first message", || {
+        Some(tfile(&t, "live-input")).filter(|s| s.contains("three"))
+    });
+    assert!(
+        sent.contains("SUMMARY-NOTE")
+            && sent.contains("[Earlier in this conversation]")
+            && sent.contains("User: two"),
+        "{sent}"
+    );
     r.call(
         "session.control",
         json!({"path": p, "id": id, "cmd": "stop"}),

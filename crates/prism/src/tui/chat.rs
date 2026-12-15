@@ -598,6 +598,7 @@ impl App {
             if !prism_core::chatops::fork_spec(&mut req.spec, &f, &backend) {
                 req.spec.resume = None;
                 self.chat.acts.pointer = true;
+                self.chat.acts.switched = !f.backend.is_empty() && f.backend != backend;
             }
         } else if let Some(id) = req.spec.resume.as_deref() {
             // A reopened topic owns its saved id. For a live model change
@@ -612,6 +613,7 @@ impl App {
             if !source.is_empty() && source != req.spec.backend {
                 req.spec.resume = None;
                 self.chat.acts.pointer = true;
+                self.chat.acts.switched = true;
             }
         }
         if let Some(t) = &self.chat.topics {
@@ -1156,12 +1158,7 @@ impl App {
             return;
         }
         self.chat.succeeded = true;
-        if !self.chat.acts.compacting {
-            self.upkeep_turn_done();
-        }
-        if self.act_compact_done() {
-            return;
-        }
+        self.upkeep_turn_done();
         self.chat_save_answer(&d);
         let model = self.chat.model.clone();
         if catalogue::availability(&model) != Some(true) {
@@ -2360,6 +2357,7 @@ impl App {
         if let Some(seed) = self.chat.topics.as_mut().and_then(|t| t.take_seed()) {
             self.chat.forced.push(seed);
         }
+        let switched = std::mem::take(&mut self.chat.acts.switched);
         if std::mem::take(&mut self.chat.acts.pointer) {
             if let Some(t) = &self.chat.topics {
                 let cfg = &self.rl.setup.config;
@@ -2368,7 +2366,7 @@ impl App {
                 let window = prism_core::settings::model_window(cfg, &setting);
                 let (chat, topic) = (&t.index.chat, &t.index.current);
                 if let Some(earlier) =
-                    prism_core::chatops::earlier_messages(&self.ws, chat, topic, window, false)
+                    prism_core::chatops::earlier_messages(&self.ws, chat, topic, window, switched)
                 {
                     self.chat.forced.push(earlier);
                 }

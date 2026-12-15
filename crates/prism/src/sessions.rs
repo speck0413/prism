@@ -1133,7 +1133,6 @@ impl Routed {
             rewind_asked: None,
             handoff_asked: None,
             note: None,
-            compacting: false,
             pointer: false,
             rated: None,
             troubled: 0,
@@ -1375,8 +1374,6 @@ struct Worker {
     handoff_asked: Option<String>,
     /// The handoff note being written or waiting for the person: id, action and the note.
     note: Option<(String, String, String)>,
-    /// A `/compact` runs: its end is no turn of the topic.
-    compacting: bool,
     /// The next message carries a line that says where what was said before it is (a session
     /// that starts fresh after an Edit or Resend).
     pointer: bool,
@@ -1550,7 +1547,6 @@ impl Worker {
     /// program's holder takes its answer (see `hand_over`).
     fn quiet_but_rule(&self) -> bool {
         !self.busy()
-            && !self.compacting
             && self.pending.is_none()
             && self.fallback.is_none()
             && self.gates_asked.is_none()
@@ -2845,19 +2841,16 @@ impl Worker {
         false
     }
 
-    /// While nothing happens: a Claude conversation idle `[chat] idle_compact_minutes` (inside
-    /// its cache window, so the compaction reads cached tokens) is compacted in the background,
-    /// so the next message does not read the whole history again. A chat on pi starts each
-    /// message fresh and has nothing to compact.
+    /// While nothing happens: a conversation idle `[chat] idle_compact_minutes` (inside its
+    /// cache window, so the summary reads cached tokens) is compacted in the background, so the
+    /// next message does not read the whole history again.
     fn idle_tick(&mut self) {
         if self.idle_done
             || self.chat.is_none()
             || self.busy()
-            || self.compacting
             || self.pending.is_some()
             || self.note.is_some()
             || self.handoff_asked.is_some()
-            || self.chat_on_pi()
         {
             return;
         }
@@ -2920,7 +2913,7 @@ impl Worker {
         }
         match &e {
             Event::ToolResult { is_error: true, .. } => self.turn_errors += 1,
-            Event::Done(d) if !self.compacting && self.after_turn(d) => return,
+            Event::Done(d) if self.after_turn(d) => return,
             _ => {}
         }
         let Some(c) = self.chat.as_mut() else { return };
@@ -2955,13 +2948,6 @@ impl Worker {
                 }
             }
             Event::Error { .. } if !self.replay.is_empty() => self.pause_replay(),
-            Event::Interrupted { .. } | Event::Done(_) if self.compacting => {
-                self.compacting = false;
-                c.turn_text.clear();
-                c.turn_tools.clear();
-                c.turn_msg.clear();
-                c.turn_tokens = None;
-            }
             Event::Interrupted { .. } => {
                 // A result that beat Stop already closed the turn.
                 if c.turn_asked == 0 && self.code_turn.is_none() {
@@ -3471,13 +3457,12 @@ impl Worker {
     /// The card that offers Compact (where the model can), Hand off here, Hand off to a new
     /// chat and Not now.
     fn handoff_card(&mut self, text: String) {
-        let mut choices = Vec::new();
-        if !self.chat_on_pi() {
-            choices.push(("compact", self.words("handoff_compact", &[])));
-        }
-        choices.push(("here", self.words("handoff_here", &[])));
-        choices.push(("new", self.words("handoff_new", &[])));
-        choices.push(("later", self.words("handoff_later", &[])));
+        let choices = vec![
+            ("compact", self.words("handoff_compact", &[])),
+            ("here", self.words("handoff_here", &[])),
+            ("new", self.words("handoff_new", &[])),
+            ("later", self.words("handoff_later", &[])),
+        ];
         let id = self.ask_card("handoff", text, &choices, None);
         self.handoff_asked = Some(id);
     }
@@ -3518,41 +3503,23 @@ impl Worker {
         self.handoff_card(text);
     }
 
-    /// Compact: the backend shortens the conversation in place (Claude's `/compact`).
+    /// Compact, done by Prism on every backend (Claude Code's own `/compact` is off with its
+    /// slash commands, which keep a typed `/x` from running a CLI command): the chat's model
+    /// writes a summary in a fork of its session, and the next message starts a fresh session
+    /// from it and the topic's latest messages.
     fn compact(&mut self) {
-        if self.busy() {
+        if self.busy() || self.note.is_some() {
             return self.say("compact_wait", &[]);
-        }
-        let model = prism_core::words::model_name(&self.chat_model());
-        if self.chat_on_pi() {
-            return self.say("compact_none", &[("model", &model)]);
         }
         let has = {
             let l = self.live.lock().unwrap();
-            l.control.is_some() || (l.succeeded && !l.sid.is_empty())
+            l.succeeded && !l.sid.is_empty()
         };
         if !has {
+            let model = prism_core::words::model_name(&self.chat_model());
             return self.say("compact_none", &[("model", &model)]);
         }
-        let setup = match Setup::load(&self.ws) {
-            Ok(s) => s,
-            Err(e) => return self.say_error(&format!("{e:#}")),
-        };
-        let kind = self.mode.mode.kind();
-        match self.ensure(&setup, kind) {
-            Ok((control, _)) => {
-                self.compacting = true;
-                self.cx.set_status(Status::Working);
-                self.cx.emit(&Event::Routed {
-                    route: "compact".into(),
-                });
-                if let Err(e) = control.send("/compact") {
-                    self.compacting = false;
-                    self.say_error(&format!("{e:#}"));
-                }
-            }
-            Err(e) => self.say_error(&format!("{e:#}")),
-        }
+        self.start_note("compact");
     }
 
     /// Ask the chat's own model for a handoff note (`action`: `here` or `new`), on its own
@@ -3568,7 +3535,7 @@ impl Worker {
             Ok(s) => s,
             Err(e) => return self.say_error(&format!("{e:#}")),
         };
-        let (override_, enabled, sid, succeeded, backend_now) = {
+        let (override_, enabled, sid, succeeded, backend_now, effort) = {
             let l = self.live.lock().unwrap();
             (
                 l.model_override.clone().or_else(|| l.auto_model.clone()),
@@ -3576,32 +3543,45 @@ impl Worker {
                 l.sid.clone(),
                 l.succeeded,
                 l.backend.clone(),
+                l.effort_override
+                    .clone()
+                    .unwrap_or_else(|| l.effort.clone()),
             )
         };
         let kind = self.mode.mode.kind();
-        let spec = match setup.chat_session(&self.ws, kind, override_.as_deref(), None, &enabled) {
-            Ok((_, req)) => req.spec,
-            Err(e) => return self.say_error(&format!("{e:#}")),
-        };
-        // The session carries the conversation when it runs on the same backend; else the
-        // model reads the topic's file.
-        let carries =
-            succeeded && !sid.is_empty() && backend_now == spec.backend && !self.chat_on_pi();
-        let spec = prism_core::chatops::note_spec(spec, carries.then_some(sid.as_str()));
-        let prompt =
-            prism_core::chatops::note_prompt(&self.ws, (!carries).then_some(path.as_str()));
+        let mut spec =
+            match setup.chat_session(&self.ws, kind, override_.as_deref(), None, &enabled) {
+                Ok((_, req)) => req.spec,
+                Err(e) => return self.say_error(&format!("{e:#}")),
+            };
+        // The chat's own effort (it does not change what the cache holds).
+        if !effort.is_empty() {
+            spec.effort = effort;
+        }
         let backend = match setup.backend(Some(&spec.backend)) {
             Ok(b) => b,
             Err(e) => return self.say_error(&format!("{e:#}")),
         };
+        // The session carries the conversation when it runs on the same backend and can still
+        // be continued (pi forks its session file); else the model reads the topic's file.
+        let carries = succeeded
+            && !sid.is_empty()
+            && backend_now == spec.backend
+            && backend.can_continue(&sid, None);
+        let spec = prism_core::chatops::note_spec(spec, carries.then_some(sid.as_str()));
+        let prompt =
+            prism_core::chatops::note_prompt(&self.ws, (!carries).then_some(path.as_str()));
         self.asked += 1;
         let id = format!("note-{}", self.asked);
-        let model = prism_core::words::model_name(&self.chat_model());
-        self.say("handoff_writing", &[("model", &model)]);
+        let compact = action == "compact";
+        if !compact {
+            let model = prism_core::words::model_name(&self.chat_model());
+            self.say("handoff_writing", &[("model", &model)]);
+        }
         self.note = Some((id.clone(), action.to_string(), String::new()));
         self.cx.set_status(Status::Working);
         self.cx.emit(&Event::Status {
-            status: Some("writing".into()),
+            status: Some(if compact { "compacting" } else { "writing" }.into()),
         });
         let work = self.work.clone();
         let action = action.to_string();
@@ -3619,7 +3599,8 @@ impl Worker {
         self.cx.set_status(Status::Idle);
         match r {
             Ok(note) => {
-                if self.cx.paths.count_viewers() == 0 {
+                // A compaction (or nobody looking): the note is used as written.
+                if action == "compact" || self.cx.paths.count_viewers() == 0 {
                     self.note = Some((id.clone(), action, note.clone()));
                     return self.handoff_answer(&id, "use", &note);
                 }
@@ -3634,7 +3615,12 @@ impl Worker {
             }
             Err(why) => {
                 self.note = None;
-                self.say("handoff_failed", &[("why", &why)]);
+                let key = if action == "compact" {
+                    "compact_failed"
+                } else {
+                    "handoff_failed"
+                };
+                self.say(key, &[("why", &why)]);
                 if let Some(p) = self.after_note.take() {
                     self.cx.set_status(Status::Working);
                     self.turn(&p.prompt, p.kind);
@@ -3677,8 +3663,14 @@ impl Worker {
             return;
         };
         let ed = prism_core::topic_edit::Editor::new(&self.ws, &cfg.topics);
-        if action == "here" {
-            if let Err(e) = ed.hand_off_here(&chat, &topic, &note) {
+        if action == "here" || action == "compact" {
+            let compact = action == "compact";
+            let done = if compact {
+                ed.compact_here(&chat, &topic, &note)
+            } else {
+                ed.hand_off_here(&chat, &topic, &note)
+            };
+            if let Err(e) = done {
                 return self.say_error(&format!("{e:#}"));
             }
             if let Some(t) = self.chat.as_mut().and_then(|c| c.topics.as_mut()) {
@@ -3686,11 +3678,20 @@ impl Worker {
                 t.forget_told();
             }
             self.switch(None);
-            self.live.lock().unwrap().start_from = None;
-            self.note(self.words(
-                "handoff_note_here",
-                &[("note", &note), ("note_break", "\n\n")],
-            ));
+            {
+                let mut l = self.live.lock().unwrap();
+                l.start_from = None;
+                // A free point for Auto to change the model.
+                l.compacted |= compact;
+            }
+            // The fresh session is handed the topic's latest messages too, not only the note.
+            self.pointer |= compact;
+            let line = if compact {
+                "compact_note"
+            } else {
+                "handoff_note_here"
+            };
+            self.note(self.words(line, &[("note", &note), ("note_break", "\n\n")]));
             // A fresh session: nothing carried yet.
             self.cx
                 .emit(&Event::Usage(prism_core::stream::Usage::default()));

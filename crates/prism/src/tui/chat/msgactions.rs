@@ -10,7 +10,7 @@ use crate::tui::widgets::wrap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use prism_core::chatops::{self, Action, Later};
 use prism_core::lineedit::{Editor, Key};
-use prism_core::modes::{self, Kind};
+use prism_core::modes;
 use prism_core::stream::Event;
 use prism_core::topics::ForkFrom;
 use ratatui::text::{Line, Span};
@@ -35,10 +35,10 @@ pub(in crate::tui) struct Acts {
     pub replay: VecDeque<String>,
     /// The next session forks this one (a rewind of a Claude chat).
     pub start_from: Option<ForkFrom>,
-    /// The next message tells a fresh session where the earlier messages are.
+    /// The next message hands a fresh session the topic's latest messages.
     pub pointer: bool,
-    /// `/compact` runs: its end is no turn of the topic.
-    pub compacting: bool,
+    /// ... and they were said with another model.
+    pub switched: bool,
     /// The number of the message the answers that come now belong to.
     pub cur_turn: Option<usize>,
     /// The backend of the running session (kept with each turn).
@@ -82,15 +82,6 @@ impl App {
     fn act_model(&self) -> String {
         self.chat_model()
             .unwrap_or_else(|| self.rl.setup.config.model.clone())
-    }
-
-    pub(super) fn act_on_pi(&self) -> bool {
-        let model = self.chat_model();
-        self.rl
-            .setup
-            .chat_session(&self.ws, Kind::Ask, model.as_deref(), None, &[])
-            .map(|(_, r)| r.spec.backend != "claude")
-            .unwrap_or(false)
     }
 
     /// The current topic's file, as the agent is told it.
@@ -331,13 +322,12 @@ impl App {
     }
 
     fn act_handoff_card(&mut self, text: String) {
-        let mut keys = Vec::new();
-        if !self.act_on_pi() {
-            keys.push(('c', "compact", self.words("handoff_compact", &[])));
-        }
-        keys.push(('h', "here", self.words("handoff_here", &[])));
-        keys.push(('n', "new", self.words("handoff_new", &[])));
-        keys.push(('l', "later", self.words("handoff_later", &[])));
+        let keys = vec![
+            ('c', "compact", self.words("handoff_compact", &[])),
+            ('h', "here", self.words("handoff_here", &[])),
+            ('n', "new", self.words("handoff_new", &[])),
+            ('l', "later", self.words("handoff_later", &[])),
+        ];
         self.chat.acts.pick = Some(Pick {
             kind: PickKind::Handoff,
             text,
@@ -346,18 +336,17 @@ impl App {
         });
     }
 
-    /// Compact: Claude shortens the conversation in place (`/compact` in its session).
+    /// Compact, done by Prism as the holder does it: the model writes a summary in a fork of
+    /// its session, and the next message starts a fresh session from it and the latest messages.
     pub(super) fn act_compact(&mut self) {
-        let model = words_model(&self.act_model());
-        if self.act_on_pi() || self.chat.live.is_none() {
+        if self.chat.busy() || self.chat.acts.writing || self.chat.acts.note.is_some() {
+            return self.say("compact_wait", &[]);
+        }
+        if !self.chat.succeeded || self.chat.sid.is_empty() {
+            let model = words_model(&self.act_model());
             return self.say("compact_none", &[("model", &model)]);
         }
-        self.chat.acts.compacting = true;
-        let sent = self.chat.live.as_ref().map(|c| c.send("/compact"));
-        if let Some(Err(e)) = sent {
-            self.chat.acts.compacting = false;
-            self.chat_error(format!("{e:#}"));
-        }
+        self.act_start_note("compact");
     }
 
     /// Ask the chat's own model for a handoff note (`here` or `new`), off this thread.
@@ -368,25 +357,31 @@ impl App {
         let setup = &self.rl.setup;
         let model = self.chat_model();
         let kind = self.chat.mode.mode.kind();
-        let spec =
+        let mut spec =
             match setup.chat_session(&self.ws, kind, model.as_deref(), None, &self.chat.enabled) {
                 Ok((_, req)) => req.spec,
                 Err(e) => return self.chat_error(format!("{e:#}")),
             };
-        // The session carries the conversation when it runs on the same backend; else the model
-        // reads the topic's file.
-        let carries = self.chat.succeeded
-            && !self.chat.sid.is_empty()
-            && self.chat.acts.backend == spec.backend
-            && spec.backend == "claude";
-        let spec = chatops::note_spec(spec, carries.then_some(self.chat.sid.as_str()));
-        let prompt = chatops::note_prompt(&self.ws, (!carries).then_some(path.as_str()));
+        // The chat's own effort (it does not change what the cache holds).
+        if !self.chat.effort.is_empty() {
+            spec.effort = self.chat.effort.clone();
+        }
         let backend = match setup.backend(Some(&spec.backend)) {
             Ok(b) => b,
             Err(e) => return self.chat_error(format!("{e:#}")),
         };
-        let name = words_model(&self.act_model());
-        self.say("handoff_writing", &[("model", &name)]);
+        // The session carries the conversation when it runs on the same backend and can still be
+        // continued (pi forks its session file); else the model reads the topic's file.
+        let carries = self.chat.succeeded
+            && !self.chat.sid.is_empty()
+            && self.chat.acts.backend == spec.backend
+            && backend.can_continue(&self.chat.sid, None);
+        let spec = chatops::note_spec(spec, carries.then_some(self.chat.sid.as_str()));
+        let prompt = chatops::note_prompt(&self.ws, (!carries).then_some(path.as_str()));
+        if action != "compact" {
+            let name = words_model(&self.act_model());
+            self.say("handoff_writing", &[("model", &name)]);
+        }
         self.chat.acts.writing = true;
         let (tx, action) = (self.tx.clone(), action.to_string());
         std::thread::spawn(move || {
@@ -399,6 +394,15 @@ impl App {
     pub(in crate::tui) fn act_note_ready(&mut self, action: String, r: Result<String, String>) {
         self.chat.acts.writing = false;
         match r {
+            // A compaction uses the note as written.
+            Ok(note) if action == "compact" => {
+                self.chat.acts.note = Some(Note {
+                    action,
+                    written: note,
+                    model: words_model(&self.act_model()),
+                });
+                self.act_note_use("");
+            }
             Ok(note) => {
                 self.chat.input = Editor::new();
                 self.chat.input.apply(Key::Paste(note.clone()));
@@ -408,6 +412,7 @@ impl App {
                     model: words_model(&self.act_model()),
                 });
             }
+            Err(why) if action == "compact" => self.say("compact_failed", &[("why", &why)]),
             Err(why) => self.say("handoff_failed", &[("why", &why)]),
         }
     }
@@ -428,8 +433,14 @@ impl App {
         };
         let (chat, topic) = (t.index.chat.clone(), t.index.current.clone());
         let ed = prism_core::topic_edit::Editor::new(&self.ws, &self.rl.setup.config.topics);
-        if n.action == "here" {
-            if let Err(e) = ed.hand_off_here(&chat, &topic, &note) {
+        if n.action == "here" || n.action == "compact" {
+            let compact = n.action == "compact";
+            let done = if compact {
+                ed.compact_here(&chat, &topic, &note)
+            } else {
+                ed.hand_off_here(&chat, &topic, &note)
+            };
+            if let Err(e) = done {
                 return self.chat_error(format!("{e:#}"));
             }
             if let Some(t) = self.chat.topics.as_mut() {
@@ -443,10 +454,14 @@ impl App {
             self.chat.sid.clear();
             self.chat.acts.start_from = None;
             self.chat.ctx_tokens = None;
-            let text = self.words(
-                "handoff_note_here",
-                &[("note", &note), ("note_break", "\n\n")],
-            );
+            // The fresh session is handed the topic's latest messages too, not only the note.
+            self.chat.acts.pointer |= compact;
+            let line = if compact {
+                "compact_note"
+            } else {
+                "handoff_note_here"
+            };
+            let text = self.words(line, &[("note", &note), ("note_break", "\n\n")]);
             self.chat_note(text);
         } else {
             match ed.hand_off_new(&chat, &topic, &note) {
@@ -488,16 +503,6 @@ impl App {
             Event::Rewound { n, .. } => self.act_rewound(*n),
             _ => {}
         }
-    }
-
-    /// `/compact` ended (true): it is no turn of the topic.
-    pub(in crate::tui) fn act_compact_done(&mut self) -> bool {
-        if !std::mem::take(&mut self.chat.acts.compacting) {
-            return false;
-        }
-        self.chat.turn_text.clear();
-        self.chat.acts.msg.clear();
-        true
     }
 
     /// After a turn: the replay goes on (or pauses on an error), else past 60% of the model's

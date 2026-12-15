@@ -1069,6 +1069,7 @@ done
         let mut spec = spec();
         spec.ws = ws.clone();
         spec.meta.first_input = "first input context".into();
+        spec.meta.mode_note = "Mode: Ask.".into();
         std::env::set_var(crate::sandbox::FORCE_UNAVAILABLE_ENV, "no token");
         let _restore = Restore;
         if once {
@@ -1102,9 +1103,9 @@ done
 
     #[cfg(unix)]
     #[test]
-    fn compact_leaves_context_for_the_first_message() {
+    fn the_context_and_the_mode_go_with_the_first_message_only() {
         live_permissions(false, |ws, handle| {
-            for text in ["/compact", "first", "second"] {
+            for text in ["first", "second"] {
                 handle.send(text).unwrap();
                 assert!(matches!(answer(handle), crate::stream::Event::Done(_)));
             }
@@ -1118,7 +1119,7 @@ done
                 .collect();
             assert_eq!(
                 inputs,
-                ["/compact", "first input context\n\nfirst", "second"]
+                ["first input context\n\nfirst\n\nMode: Ask.", "second"]
             );
         });
     }

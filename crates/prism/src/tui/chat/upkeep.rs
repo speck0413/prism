@@ -273,14 +273,12 @@ impl App {
         self.chat.idle_checked = Some(std::time::Instant::now());
         if self.chat.live.is_none()
             || self.chat.busy()
-            || self.chat.acts.compacting
             || self.chat.routing.is_some()
             || self.chat.switch_card.is_some()
             || self.chat.probe_card.is_some()
             || self.chat.acts.pick.is_some()
             || self.chat.acts.note.is_some()
             || self.chat.acts.writing
-            || self.act_on_pi()
         {
             return;
         }

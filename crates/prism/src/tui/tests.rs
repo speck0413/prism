@@ -41,7 +41,7 @@ case "$*" in
   n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/starts"
   printf '%s\0' "$@" > "$D/argv.live.$n"
   sid="live-$n"; inited=0
-  content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/'; }
+  content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/;s/\\n\\nMode: .*//'; }
   while IFS= read -r line; do
     text=$(content "$line")
     echo "recv:$text" >> "$D/order.log"
@@ -1695,9 +1695,9 @@ fn a_reopened_topic_cannot_pass_another_backends_id_to_the_next_model() {
     let args = std::fs::read_to_string(t.path("t/argv.live.1")).unwrap();
     assert!(!args.contains("--resume"), "{args:?}");
     let log = std::fs::read_to_string(t.path("t/order.log")).unwrap();
-    // The new model is handed the exchange so far.
+    // The new model is handed the exchange so far, said to come from another model.
     assert!(
-        log.contains("[Earlier in this conversation]")
+        log.contains("[Earlier in this conversation, with another model]")
             && log.contains("User: earlier")
             && log.contains("Assistant: earlier answer"),
         "{log}"
@@ -2159,8 +2159,29 @@ fn past_sixty_percent_of_the_window_a_handoff_is_suggested_once_and_its_keys_ans
     t.assert_not_frame("This conversation is long");
 }
 
+/// The next one-shot calls of the fake (the note writer among them) answer `text`.
+fn next_replies(t: &T, text: &str) {
+    let n = std::fs::read_to_string(t.path("t/n"))
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    for k in n + 1..n + 6 {
+        std::fs::write(t.path(&format!("t/reply.{k}")), text).unwrap();
+    }
+}
+
+/// The one-shot calls that wrote a handoff note or a compaction's summary.
+fn note_calls(t: &T) -> usize {
+    (1..50)
+        .filter(|k| {
+            std::fs::read_to_string(t.path(&format!("t/prompt.{k}")))
+                .is_ok_and(|p| p.contains("Write a handoff note"))
+        })
+        .count()
+}
+
 #[test]
-fn the_handoff_card_compact_key_asks_the_session_to_compact() {
+fn the_handoff_card_compact_key_summarizes_and_the_next_message_starts_fresh() {
     let mut t = T::new();
     t.key(KeyCode::F(2));
     t.type_text("hello");
@@ -2171,13 +2192,29 @@ fn the_handoff_card_compact_key_asks_the_session_to_compact() {
         let cur = idx.current.clone();
         idx.threads.iter_mut().find(|x| x.id == cur).unwrap().tokens = 130_000;
     }
+    next_replies(&t, "SUMMARY-NOTE");
     t.app.act_after_turn(false);
     t.assert_frame("This conversation is long");
     t.key(KeyCode::Char('c'));
     t.assert_not_frame("This conversation is long");
-    t.wait("the compact", |a| !a.chat.busy());
+    t.wait_frame("Compacted");
+    t.assert_frame("SUMMARY-NOTE");
+    assert_eq!(note_calls(&t), 1);
+    // The next message starts a fresh session from the summary and the latest messages.
+    t.type_text("next");
+    t.key(KeyCode::Enter);
+    let second = t.path("t/argv.live.2");
+    t.wait("the answer", |a| !a.chat.busy() && second.exists());
+    t.wait_frame("[New message]");
+    let args = std::fs::read_to_string(t.path("t/argv.live.2")).unwrap();
+    assert!(!args.contains("--resume"), "{args:?}");
     let log = std::fs::read_to_string(t.path("t/order.log")).unwrap();
-    assert!(log.contains("recv:/compact"), "{log}");
+    assert!(!log.contains("recv:/compact"), "{log}");
+    let first = log.lines().rev().find(|l| l.contains("next")).unwrap();
+    assert!(
+        first.contains("SUMMARY-NOTE") && first.contains("User: hello"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -2542,26 +2579,21 @@ fn an_idle_long_chat_is_compacted_in_the_background_inside_its_cache_window() {
     };
     // Not quiet long enough, or past the cache window: nothing happens.
     looks(&mut t, 10);
-    assert!(!t.app.chat.idle_done && !t.app.chat.acts.compacting);
+    assert!(!t.app.chat.idle_done && !t.app.chat.acts.writing);
     looks(&mut t, 600);
-    assert!(!t.app.chat.idle_done && !t.app.chat.acts.compacting);
+    assert!(!t.app.chat.idle_done && !t.app.chat.acts.writing);
     // Quiet for the configured minutes, cache still warm: compacted, once.
+    next_replies(&t, "SUMMARY-NOTE");
     looks(&mut t, 46);
-    t.assert_frame("This conversation was idle, so it was shortened");
+    t.assert_frame("This conversation was idle, so it is being shortened");
     assert!(t.app.chat.idle_done);
-    // The busy flag can read idle before the compaction's own turn has begun or its end has been
-    // taken in: wait for the state itself, the fake's record of the command and the end of it.
-    let log = t.path("t/order.log");
-    t.wait("the compaction", |a| {
-        !a.chat_busy()
-            && !a.chat.acts.compacting
-            && std::fs::read_to_string(&log).is_ok_and(|o| o.contains("recv:/compact"))
-    });
-    let order = std::fs::read_to_string(t.path("t/order.log")).unwrap();
-    assert!(order.contains("recv:/compact"), "{order}");
+    t.wait_frame("Compacted");
+    t.wait("the compaction", |a| !a.chat_busy() && !a.chat.acts.writing);
+    assert_eq!(note_calls(&t), 1);
     looks(&mut t, 47);
+    assert_eq!(note_calls(&t), 1);
     let order = std::fs::read_to_string(t.path("t/order.log")).unwrap();
-    assert_eq!(order.matches("recv:/compact").count(), 1, "{order}");
+    assert!(!order.contains("recv:/compact"), "{order}");
 }
 
 #[test]

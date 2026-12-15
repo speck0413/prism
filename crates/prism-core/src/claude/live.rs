@@ -240,31 +240,26 @@ impl Session {
 
     fn send(&mut self, text: &str, card: bool) {
         let body = crate::attachments::for_backend(&self.req.spec.ws, text, true);
-        let input = if text == "/compact" {
-            body
-        } else {
-            let meta = &self.req.spec.meta;
-            [
-                meta.first_input.as_str(),
-                meta.mode_note.as_str(),
-                body.as_str(),
-            ]
-            .iter()
-            .filter(|p| !p.is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n\n")
-        };
+        let meta = &self.req.spec.meta;
+        // The mode's note follows the message, as the device's facts do.
+        let input = [
+            meta.first_input.as_str(),
+            body.as_str(),
+            meta.mode_note.as_str(),
+        ]
+        .iter()
+        .filter(|p| !p.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n\n");
         let line = serde_json::json!({
             "type": "user",
             "message": {"role": "user", "content": input},
         })
         .to_string();
         if self.write(&line) {
-            if text != "/compact" {
-                self.req.spec.meta.first_input.clear();
-                self.req.spec.meta.mode_note.clear();
-            }
+            self.req.spec.meta.first_input.clear();
+            self.req.spec.meta.mode_note.clear();
             return;
         }
         // The process died: start another, resuming the session, and try once more.
@@ -297,7 +292,7 @@ impl Session {
         }
         if !self.write(&line) {
             self.fail("could not write to the claude process".into());
-        } else if text != "/compact" {
+        } else {
             self.req.spec.meta.first_input.clear();
             self.req.spec.meta.mode_note.clear();
         }
