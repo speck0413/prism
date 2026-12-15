@@ -91,3 +91,6 @@ crates/prism/src/commands.rs :: Effort: {now}. Choose with
 # Settings > Document models: role descriptions, custom-model hints and download messages that a
 # person reads; the HTTP request line of the model download is protocol, not prose.
 crates/prism-core/src/docmodels/ :: *
+
+# State files: the sentences that tell a person a file of theirs could not be read and was kept.
+crates/prism-core/src/statefile.rs :: *
