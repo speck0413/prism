@@ -248,6 +248,8 @@ struct Acc {
     /// Steps whose tool call was already reported.
     tools: Vec<u64>,
     turns: u64,
+    /// The usage of this call's model requests: agy's result reports the whole conversation's.
+    usage: Usage,
 }
 
 thread_local! {
@@ -263,7 +265,8 @@ fn tool_name(agy: &str) -> String {
     match agy {
         "read_file" | "view_file" => "Read",
         "write_to_file" => "Write",
-        "replace_file_content" | "multi_replace_file_content" | "sed_file" => "Edit",
+        "replace_file_content" | "multi_replace_file_content" | "sed_file" | "edit_file" => "Edit",
+        "notebook_edit" => "NotebookEdit",
         "run_command" => "Bash",
         "grep_search" => "Grep",
         "find_by_name" => "Glob",
@@ -346,9 +349,11 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                         id
                     },
                     is_error: !ok,
-                    num_turns: r["num_turns"].as_u64().unwrap_or(acc.turns),
-                    duration_ms: (r["duration_seconds"].as_f64().unwrap_or(0.0) * 1000.0) as u64,
-                    usage: usage_of(&r["usage"]),
+                    // After `--conversation` the result's counts, time and usage are the whole
+                    // conversation's: the turn's own are what this call's steps reported (its
+                    // time is measured by the engine).
+                    num_turns: acc.turns,
+                    usage: acc.usage,
                     result: if ok {
                         str_of(&r["response"]).trim_end().to_string()
                     } else {
@@ -392,7 +397,11 @@ fn step(s: &Value, acc: &mut Acc) -> Vec<Event> {
                 }
                 if s["usage"].is_object() {
                     acc.turns += 1;
-                    out.push(Event::Usage(usage_of(&s["usage"])));
+                    let u = usage_of(&s["usage"]);
+                    acc.usage.input_tokens += u.input_tokens;
+                    acc.usage.output_tokens += u.output_tokens;
+                    acc.usage.cache_read_tokens += u.cache_read_tokens;
+                    out.push(Event::Usage(u));
                 }
             }
         }
@@ -564,7 +573,54 @@ mod tests {
             ),
             (11470, 116, 6949)
         );
-        assert_eq!(d.duration_ms, 7160);
+        // The time is measured by the engine (agy's is the conversation's after a resume).
+        assert_eq!((d.duration_ms, d.num_turns), (0, 2));
+    }
+
+    /// A resumed conversation (agy 1.5.31, `--conversation`): the result reports the whole
+    /// conversation's tokens, time and turns; the turn keeps only its own steps' usage.
+    #[test]
+    fn a_resumed_turn_counts_only_its_own_requests() {
+        let events = run(&[
+            r#"{"event":"init","conversation_id":"c2","init":{"model":"gemini-4-neon-medium","cwd":"/w","tools":[]}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c2","step_index":9,"state":"DONE","step_type":"user_input"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c2","step_index":10,"state":"DONE","step_type":"agent_response","text_delta":"hi","duration_seconds":2.2,"usage":{"input_tokens":301,"output_tokens":5,"thinking_tokens":0,"cache_read_tokens":9100,"total_tokens":306}}}"#,
+            r#"{"event":"result","result":{"conversation_id":"c2","status":"SUCCESS","response":"hi\n","duration_seconds":25.5,"num_turns":3,"usage":{"input_tokens":16910,"output_tokens":402,"thinking_tokens":90,"cache_read_tokens":30123,"total_tokens":17312}}}"#,
+        ]);
+        let Some(Event::Done(d)) = events.last() else {
+            panic!("{events:?}")
+        };
+        assert_eq!(
+            (
+                d.usage.input_tokens,
+                d.usage.output_tokens,
+                d.usage.cache_read_tokens,
+                d.num_turns,
+                d.duration_ms
+            ),
+            (301, 5, 9100, 1, 0)
+        );
+    }
+
+    /// agy 1.5.31's own edit tool names only the file (no old or new text).
+    #[test]
+    fn agys_edit_file_is_an_edit_of_its_path() {
+        let events = run(&[
+            r#"{"event":"init","conversation_id":"c3","init":{"cwd":"/w","tools":[]}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c3","step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"/w/edit.txt"}}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c3","step_index":4,"state":"DONE","step_type":"tool","tool_name":"edit_file","duration_seconds":0.39,"tool_info":{"name":"edit_file","parameters":{"Path":"/w/edit.txt"}}}}"#,
+        ]);
+        let Some(Event::ToolUse { id, name, input }) = events.get(1) else {
+            panic!("{events:?}")
+        };
+        assert_eq!((id.as_str(), name.as_str()), ("s4", "Edit"));
+        assert_eq!(
+            crate::topics::changed_path(name, input).as_deref(),
+            Some("/w/edit.txt")
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::ToolResult { id, is_error: false, .. } if id == "s4")));
     }
 
     #[test]
