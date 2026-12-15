@@ -5244,7 +5244,8 @@ fn a_holder_killed_mid_turn_marks_the_turn_keeps_each_acknowledged_message_and_l
 }
 
 /// A fake Codex: `debug models` lists `swift` and `nope`; `-m nope` fails before any answer, as
-/// Codex does for a model the account cannot use; a message with `slowpoke` takes two seconds.
+/// Codex does for a model the account cannot use; a message with `slowpoke` takes two seconds,
+/// one with `glacier` thirty.
 /// Each call's arguments go to `.calls` and its message to `.msg.<n>`; the reply names the
 /// message's newest keyword.
 const FAKE_CODEX: &str = r#"#!/bin/sh
@@ -5267,10 +5268,11 @@ case "$args" in *" resume "*) id=$(echo "$args" | sed 's/.* resume \([^ ]*\).*/\
 echo '{"type":"thread.started","thread_id":"'$id'"}'
 echo '{"type":"turn.started"}'
 word=none
-for w in zebra yak walrus slowpoke quickstep; do
+for w in zebra yak walrus slowpoke quickstep glacier stranded; do
   case $msg in *$w*) word=$w;; esac
 done
 [ $word = slowpoke ] && sleep 2
+[ $word = glacier ] && sleep 30
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"reply '$word'"}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":'$((n * 100))',"cached_input_tokens":'$((n * 60))',"output_tokens":'$n'}}'
 "#;
@@ -5361,6 +5363,52 @@ fn a_message_sent_while_a_codex_turn_runs_goes_after_it_as_its_own_turn() {
     // Codex reports no duration: the call's is measured (the first took two seconds).
     let done = wait_event(&t, &id, "first result", |e| e["type"] == "done");
     assert!(done["duration_ms"].as_u64().unwrap() >= 2000, "{done}");
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    r.close();
+}
+
+/// A message waiting behind a running turn is taken only when it goes: a holder killed while
+/// it waits leaves it unanswered, and the chat opened again shows it so, once, run by nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_message_waiting_behind_a_codex_turn_is_shown_unanswered_after_the_holder_is_killed() {
+    let t = codex_project();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path":p,"chat":"new","model":"codex:swift"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chat = poll("the chat in the state", || {
+        t.state(&t.proj(), &id)["chat"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(String::from)
+    });
+    r.call("session.send", json!({"path":p,"id":id,"text":"glacier"}));
+    poll("the first call", || {
+        (codex_calls(&t).len() == 1).then_some(())
+    });
+    r.call("session.send", json!({"path":p,"id":id,"text":"stranded"}));
+    // The holder reads it at once and keeps it back while the turn runs.
+    std::thread::sleep(Duration::from_millis(1500));
+    let holder = t.state(&t.proj(), &id)["pid"].as_u64().unwrap().to_string();
+    signal("-KILL", &holder);
+    poll("the holder to be gone", || gone(&holder).then_some(()));
+    let id = r.call("session.start", json!({"path":p,"chat":chat}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.wait_status(&t.proj(), &id, "idle");
+    let note = "This answer was cut off when Prism stopped. Send it again to retry.";
+    let text = topic_files(&t);
+    let shown = format!("\n## user\nstranded\n\n## note\n{note}\n");
+    assert_eq!(text.matches(&shown).count(), 1, "{text}");
+    assert!(!text.contains("reply stranded"), "{text}");
+    assert_eq!(codex_calls(&t).len(), 1, "nothing ran again by itself");
     r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
     r.close();
 }
