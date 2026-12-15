@@ -293,6 +293,23 @@ impl T {
         }
     }
 
+    /// Draw until `done` holds: for state that changes on a thread without a message (a file
+    /// being saved).
+    fn wait_poll(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            self.draw();
+            if done(&self.app) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn assert_frame(&mut self, needle: &str) -> String {
         let frame = self.draw();
         assert!(frame.contains(needle), "no {needle:?} in\n{frame}");
@@ -2099,4 +2116,371 @@ fn the_dashboard_lists_a_project_held_by_a_usage_limit() {
     let frame = t.draw();
     assert!(frame.contains("Held by a usage limit"), "{frame}");
     assert!(frame.contains("until 6:50"), "{frame}");
+}
+
+// ---------------------------------------------------------------- attachments
+
+/// The tiny text PDF the core's attachment tests use.
+fn sheet_pdf(t: &T) -> PathBuf {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../prism-core/tests/fixtures/attachments/sheet.pdf");
+    let to = t.path("sheet.pdf");
+    std::fs::copy(from, &to).unwrap();
+    to
+}
+
+/// The chat libraries of the workspace (`.prism/chats/<chat>/library.docs`).
+fn libraries(t: &T) -> Vec<PathBuf> {
+    std::fs::read_dir(t.ws.root.join(".prism/chats"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join("library.docs"))
+        .filter(|p| p.exists())
+        .collect()
+}
+
+fn user_files(t: &T) -> Vec<Vec<String>> {
+    t.app
+        .chat
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            super::chat::Entry::User { files, .. } => Some(files.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn attach_sends_a_converted_pdf_with_the_message_and_it_lands_in_the_chat_library() {
+    let mut t = T::new();
+    let pdf = sheet_pdf(&t);
+    send(&mut t, &format!("/attach {}", pdf.display()));
+    t.wait_frame("▣ sheet.pdf");
+    // The chip says what is happening, then the size, once it is saved and converted.
+    t.wait_poll("the file to be ready", |a| {
+        a.chat.files.iter().all(|d| d.path_ready())
+    });
+    t.poll_frame("sheet.pdf ·");
+    t.shot("chat-attach-chip");
+    send(&mut t, "what is in it?");
+    t.poll_frame("echo The user attached the file");
+    // The message shows the file, the agent was told where the original is, and the file is in
+    // the chat's own library (found by `prism docs`).
+    assert_eq!(user_files(&t), [["sheet.pdf"]]);
+    t.assert_not_frame("▣ sheet.pdf ·");
+    let order = std::fs::read_to_string(t.path("t/order.log")).unwrap();
+    assert!(
+        order.contains(".prism/chats/")
+            && order.contains("/uploads/")
+            && order.contains("sheet.pdf"),
+        "{order}"
+    );
+    assert!(order.contains("what is in it?"), "{order}");
+    t.wait("the turn", |a| !a.chat_busy());
+    let libs = libraries(&t);
+    assert_eq!(libs.len(), 1, "{libs:?}");
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let hits = prism_core::attachments::library::search(
+            &libs[0],
+            "Datasheet",
+            &prism_core::attachments::library::Find {
+                doc: None,
+                pages: None,
+                kind: None,
+                limit: 5,
+            },
+        );
+        if hits.as_ref().is_ok_and(|h| h.contains("Datasheet")) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "not in the library: {hits:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The staging folder was emptied into the chat.
+    let drafts = std::fs::read_dir(t.ws.root.join(".prism/uploads"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(drafts, 0);
+}
+
+#[test]
+fn a_pasted_path_becomes_a_chip_backspace_takes_it_off_and_a_file_can_go_alone() {
+    let mut t = T::new();
+    let pdf = sheet_pdf(&t);
+    t.app.on_paste(&pdf.display().to_string());
+    t.wait_frame("▣ sheet.pdf");
+    t.assert_not_frame("› /");
+    assert!(t.app.chat.input.is_empty());
+    // Backspace on the empty line takes the last file off.
+    t.key(KeyCode::Backspace);
+    t.assert_not_frame("▣ sheet.pdf");
+    assert!(t.app.chat.files.is_empty());
+    // A pasted sentence is typed as always.
+    t.app.on_paste("not a path at all");
+    t.assert_frame("not a path at all");
+    for _ in 0.."not a path at all".len() {
+        t.key(KeyCode::Backspace);
+    }
+    // A file with no words goes alone.
+    t.app.on_paste(&pdf.display().to_string());
+    t.wait_poll("the file to be ready", |a| {
+        a.chat.files.iter().all(|d| d.path_ready())
+    });
+    t.key(KeyCode::Enter);
+    t.poll_frame("echo The user attached the file");
+    let order = std::fs::read_to_string(t.path("t/order.log")).unwrap();
+    assert!(
+        order.contains("sent the attached files without a message"),
+        "{order}"
+    );
+    assert_eq!(user_files(&t), [["sheet.pdf"]]);
+}
+
+#[test]
+fn detach_and_a_file_that_cannot_be_read_keep_the_words_in_the_line() {
+    let mut t = T::new();
+    let bad = t.path("tool.exe");
+    std::fs::write(&bad, b"MZ\0\0").unwrap();
+    send(&mut t, &format!("/attach {}", bad.display()));
+    t.wait_poll("the failure", |a| {
+        a.chat.files.iter().any(|d| d.failed_now())
+    });
+    t.wait_frame("tool.exe ·");
+    t.type_text("look at this");
+    t.key(KeyCode::Enter);
+    // Not sent: the words are back, and the way out is said.
+    t.wait_frame("Retry or remove the failed file before sending.");
+    t.assert_frame("look at this");
+    assert!(!std::path::Path::new(&t.path("t/order.log")).exists());
+    // `/detach` takes it off by number; then the message goes plainly.
+    t.key(KeyCode::Home);
+    for _ in 0.."look at this".len() {
+        t.key(KeyCode::Delete);
+    }
+    send(&mut t, "/detach 1");
+    t.wait_frame("Took tool.exe off.");
+    send(&mut t, "look at this");
+    t.wait_frame("echo look at this");
+    assert_eq!(user_files(&t), [Vec::<String>::new()]);
+}
+
+#[test]
+fn a_message_waits_for_a_file_that_is_still_saving_and_esc_gives_it_back() {
+    let mut t = T::new();
+    let (draft, finish) = crate::attach::Draft::held("big.txt");
+    t.app.chat.files.push(draft);
+    t.type_text("read it");
+    t.key(KeyCode::Enter);
+    // Held: the chip says the message goes when the file is done; nothing was sent.
+    t.wait_frame("Saving… · sends when done");
+    assert!(t.app.chat.send_waiting.is_some());
+    assert!(!t.path("t/order.log").exists());
+    // Esc stops waiting and the words come back.
+    t.key(KeyCode::Esc);
+    t.assert_frame("read it");
+    assert!(t.app.chat.send_waiting.is_none());
+    t.key(KeyCode::Enter);
+    t.wait_frame("Saving… · sends when done");
+    // The file is saved: the message goes by itself, with the file.
+    let path = prism_core::attachments::stage(&t.ws, "big.txt", b"hello there").unwrap();
+    finish(Ok(path));
+    t.poll_frame("echo The user attached the file");
+    assert_eq!(user_files(&t), [["big.txt"]]);
+}
+
+#[test]
+fn tab_completes_the_path_after_attach_and_lists_what_is_there() {
+    let mut t = T::new();
+    let dir = t.path("docs");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("report-a.md"), "a").unwrap();
+    std::fs::write(dir.join("report-b.md"), "b").unwrap();
+    t.type_text(&format!("/attach {}/rep", dir.display()));
+    t.assert_frame("Files here");
+    t.assert_frame("report-a.md");
+    t.assert_frame("report-b.md");
+    t.key(KeyCode::Tab);
+    assert_eq!(
+        t.app.chat.input.text(),
+        format!("/attach {}/report-", dir.display())
+    );
+    t.type_text("a");
+    t.key(KeyCode::Tab);
+    assert_eq!(
+        t.app.chat.input.text(),
+        format!("/attach {}/report-a.md", dir.display())
+    );
+    t.key(KeyCode::Enter);
+    t.wait_frame("▣ report-a.md");
+}
+
+#[test]
+fn a_remote_chat_sends_the_file_to_the_host_which_names_it_in_the_message() {
+    let (mut t, h) = remote_t();
+    t.key(KeyCode::F(2));
+    let pdf = sheet_pdf(&t);
+    send(&mut t, &format!("/attach {}", pdf.display()));
+    t.wait_frame("▣ sheet.pdf");
+    t.wait_poll("the file to be saved on the host", |a| {
+        !a.chat.files.is_empty() && a.chat.files.iter().all(|d| d.path_ready())
+    });
+    send(&mut t, "what is in it?");
+    t.poll_frame("echo The user attached the file");
+    assert_eq!(user_files(&t), [["sheet.pdf"]]);
+    let said = h.texts(&h.session_id().unwrap()).join("\n");
+    assert!(
+        said.contains(".prism/chats/") && said.contains("sheet.pdf"),
+        "{said}"
+    );
+    // The original is on the host, inside the chat, never on this computer's project.
+    assert!(!t.ws.root.join(".prism/uploads").exists());
+    h.stop_all();
+}
+
+// ---------------------------------------------------------------- the pre-turn probe, idle compaction
+
+/// A model of the project's own whose server is at `port` (nothing listens unless a test binds it).
+fn own_model(t: &mut T, port: u16) {
+    // A server address is the person's own setting, never the project's.
+    let prefs = t.path("state/prefs");
+    std::fs::create_dir_all(&prefs).unwrap();
+    std::fs::write(
+        prefs.join("prism.toml"),
+        format!(
+            "[models.shed]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:{port}\"\nmodel = \"shed\"\n"
+        ),
+    )
+    .unwrap();
+    t.app.reload(&prism_core::reload::Item::ALL);
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+#[test]
+fn a_model_that_cannot_be_reached_asks_before_the_turn_and_retry_sends_when_it_is_back() {
+    let mut t = T::new();
+    let port = free_port();
+    own_model(&mut t, port);
+    send(&mut t, "/model shed");
+    send(&mut t, "hello shed");
+    let frame = t.wait_frame("can't be reached");
+    assert!(frame.contains("Nothing was sent."), "{frame}");
+    assert!(frame.contains("R = Try again | S = Stop here"), "{frame}");
+    assert!(frame.contains("Your message: hello shed"), "{frame}");
+    t.shot("chat-model-unreachable-card");
+    // The card counts as something that needs the person; no session was started.
+    assert_eq!(t.app.chat.open_cards(), 1);
+    assert!(!t.path("t/starts").exists());
+    // R while it is still down asks again.
+    t.key(KeyCode::Char('r'));
+    t.wait_frame("can't be reached");
+    // S stops: the message is not sent and the card is gone.
+    t.key(KeyCode::Char('s'));
+    t.wait_frame("Not sent.");
+    t.assert_not_frame("Needs you");
+    assert!(!t.path("t/starts").exists());
+    // Back up: sending again goes through, and so would R on the card.
+    let _up = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    send(&mut t, "hello again");
+    // The fake answers a model with its own server without a live session.
+    t.wait_frame("SIGNAL: done ok");
+    t.assert_not_frame("can't be reached");
+}
+
+#[test]
+fn a_reachable_model_is_never_asked_about() {
+    let mut t = T::new();
+    send(&mut t, "hi");
+    t.wait_frame("echo hi");
+    assert!(t.app.chat.probe_card.is_none());
+}
+
+#[test]
+fn an_idle_long_chat_is_compacted_in_the_background_inside_its_cache_window() {
+    let mut t = T::new();
+    // A long conversation: the fake reports 50k cached tokens.
+    std::fs::write(t.path("t/tokens"), "50000").unwrap();
+    send(&mut t, "first");
+    t.wait_frame("echo first");
+    t.wait("the turn's end", |a| !a.chat_busy());
+    let done = t.app.chat.last_done;
+    assert!(done > 0, "the end of the turn was noted");
+    let looks = |t: &mut T, idle_min: u64| {
+        t.app.chat.idle_checked = None;
+        t.app.idle_tick(done + idle_min * 60);
+    };
+    // Not quiet long enough, or past the cache window: nothing happens.
+    looks(&mut t, 10);
+    assert!(!t.app.chat.idle_done && !t.app.chat.acts.compacting);
+    looks(&mut t, 600);
+    assert!(!t.app.chat.idle_done && !t.app.chat.acts.compacting);
+    // Quiet for the configured minutes, cache still warm: compacted, once.
+    looks(&mut t, 46);
+    t.assert_frame("This conversation was idle, so it was shortened");
+    assert!(t.app.chat.idle_done);
+    t.wait("the compaction", |a| !a.chat_busy());
+    let order = std::fs::read_to_string(t.path("t/order.log")).unwrap();
+    assert!(order.contains("recv:/compact"), "{order}");
+    assert!(!t.app.chat.acts.compacting);
+    looks(&mut t, 47);
+    let order = std::fs::read_to_string(t.path("t/order.log")).unwrap();
+    assert_eq!(order.matches("recv:/compact").count(), 1, "{order}");
+}
+
+#[test]
+fn a_short_chat_or_one_that_is_working_is_not_compacted() {
+    let mut t = T::new();
+    send(&mut t, "first");
+    t.wait_frame("echo first");
+    t.wait("the turn's end", |a| !a.chat_busy());
+    // The fake's default 2k tokens are not worth a compaction.
+    let done = t.app.chat.last_done;
+    t.app.chat.idle_checked = None;
+    t.app.idle_tick(done + 46 * 60);
+    assert!(!t.app.chat.idle_done);
+    // The check itself waits between looks.
+    std::fs::write(t.path("t/tokens"), "50000").unwrap();
+    send(&mut t, "second");
+    t.wait_frame("echo second");
+    t.wait("the turn's end", |a| !a.chat_busy());
+    let done = t.app.chat.last_done;
+    t.app.chat.idle_checked = Some(std::time::Instant::now());
+    t.app.idle_tick(done + 46 * 60);
+    assert!(!t.app.chat.idle_done, "looked a moment ago");
+}
+
+#[test]
+fn effort_is_chosen_with_a_slash_command_and_the_next_session_runs_with_it() {
+    let mut t = T::new();
+    send(&mut t, "/effort");
+    t.wait_frame("Effort: Default. Choose with /effort low, medium, high, xhigh, max");
+    send(&mut t, "/effort turbo");
+    t.wait_frame("Effort is one of low, medium, high, xhigh, max or default.");
+    send(&mut t, "/effort high");
+    t.wait_frame("Effort: High from your next message.");
+    send(&mut t, "hi");
+    t.wait_frame("echo hi");
+    let argv = std::fs::read_to_string(t.path("t/argv.live.1")).unwrap();
+    assert!(argv.contains("--effort\0high"), "{argv:?}");
+    t.wait("the turn", |a| !a.chat_busy());
+    t.assert_frame("Auto · High");
+    // A change mid-chat restarts the session (resuming) when it is idle.
+    send(&mut t, "/effort low");
+    t.wait_frame("Effort: Low from your next message.");
+    send(&mut t, "again");
+    t.wait_frame("echo again");
+    let argv = std::fs::read_to_string(t.path("t/argv.live.2")).unwrap();
+    assert!(
+        argv.contains("--effort\0low") && argv.contains("--resume"),
+        "{argv:?}"
+    );
 }

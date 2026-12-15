@@ -1,0 +1,223 @@
+//! What the chat checks for itself, as the desktop and the web app do (their holder runs the same
+//! rules): before a turn, can the model be reached (a card with Try again / Stop here instead of
+//! a failure inside the turn); while nothing happens, a long conversation whose cache is still
+//! warm is compacted in the background.
+
+use super::*;
+
+/// How often a quiet chat looks whether it should be compacted.
+const IDLE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The question when the chat's model cannot be reached.
+pub(in crate::tui) struct ProbeCard {
+    model: String,
+    why: String,
+    held: Held,
+}
+
+impl App {
+    fn upkeep_words(&self, key: &str, vars: &[(&str, &str)]) -> String {
+        prism_core::templates::message(Some(&self.ws), key, vars)
+    }
+
+    /// Before a turn on this computer: can the chat's model be reached? When not, a card asks
+    /// (Try again / Stop here) and nothing is sent. True: held.
+    pub(super) fn probe_blocks(&mut self, text: &str, kind: Kind) -> bool {
+        if self.api.is_remote() {
+            // The host checks, with its own models and network.
+            return false;
+        }
+        let cfg = &self.rl.setup.config;
+        let model = prism_core::autoroute::chat_setting(cfg, self.chat_model().as_deref());
+        if model.is_empty() {
+            return false;
+        }
+        let Err(why) = prism_core::reach::check(cfg, &model) else {
+            return false;
+        };
+        self.chat.probe_card = Some(ProbeCard {
+            model: prism_core::words::model_name(&model),
+            why,
+            held: Held {
+                text: text.to_string(),
+                kind,
+                shown: self.chat.shown.take(),
+            },
+        });
+        true
+    }
+
+    /// Keys of the unreachable-model card: R tries again, S (or Esc) stops. They are the card's
+    /// only while the message line is empty.
+    pub(super) fn probe_card_key(&mut self, k: KeyEvent) -> bool {
+        if self.chat.probe_card.is_none() || !self.chat.input.is_empty() || !k.modifiers.is_empty()
+        {
+            return false;
+        }
+        match k.code {
+            KeyCode::Char('r' | 'R') => {
+                if let Some(card) = self.chat.probe_card.take() {
+                    self.chat_send_held(card.held);
+                }
+                true
+            }
+            KeyCode::Char('s' | 'S') | KeyCode::Esc => {
+                if let Some(card) = self.chat.probe_card.take() {
+                    let said = self.upkeep_words("probe_stopped", &[("model", &card.model)]);
+                    self.chat_note(said);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn probe_card_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let Some(card) = &self.chat.probe_card else {
+            return Vec::new();
+        };
+        let th = self.theme;
+        let w = width.saturating_sub(4).max(20);
+        let bar = |text: String, style| {
+            Line::from(vec![
+                Span::styled("│ ", th.fg(Tok::Error)),
+                Span::styled(text, style),
+            ])
+        };
+        let mut out = vec![Line::styled("┌ Needs you ──", th.fg(Tok::Error))];
+        let said = self.upkeep_words(
+            "probe_unreachable",
+            &[("model", &card.model), ("why", &card.why)],
+        );
+        for l in wrap(&said, w) {
+            out.push(bar(l, th.text()));
+        }
+        let shown = card
+            .held
+            .shown
+            .clone()
+            .unwrap_or_else(|| card.held.text.clone());
+        out.push(bar(
+            super::super::widgets::trunc(&format!("Your message: {shown}"), w),
+            th.dim(),
+        ));
+        out.push(bar(
+            format!(
+                "R = {} | S = {}",
+                self.upkeep_words("probe_retry", &[]),
+                self.upkeep_words("probe_stop", &[])
+            ),
+            th.fg(Tok::Accent),
+        ));
+        out
+    }
+
+    /// `/effort [level]`: how hard the model thinks, from the next message. The levels are the
+    /// ones the chat's model takes (the same list the other apps' picker shows).
+    pub(super) fn chat_effort(&mut self, arg: &str) {
+        let model = prism_core::autoroute::chat_setting(
+            &self.rl.setup.config,
+            self.chat_model().as_deref(),
+        );
+        let levels = if self.api.is_remote() {
+            // The host's models are its own; it refuses what its model cannot take.
+            prism_core::settings::EFFORTS.map(String::from).to_vec()
+        } else {
+            prism_core::settings::read(&self.ws)
+                .map(|s| prism_core::settings::effort_levels(&s.config, &model))
+                .unwrap_or_default()
+        };
+        let arg = arg.trim().to_lowercase();
+        if arg.is_empty() {
+            let now = prism_core::words::effort(
+                self.chat
+                    .effort_override
+                    .as_deref()
+                    .unwrap_or(&self.chat.effort),
+            );
+            return self.chat_note(if levels.is_empty() {
+                format!("Effort: {now}. This model takes no effort level.")
+            } else {
+                format!(
+                    "Effort: {now}. Choose with /effort {} or /effort default.",
+                    levels.join(", ")
+                )
+            });
+        }
+        let level = if arg == "default" { String::new() } else { arg };
+        if !level.is_empty() && !levels.contains(&level) {
+            return self.chat_error(if levels.is_empty() {
+                "This model takes no effort level.".to_string()
+            } else {
+                format!("Effort is one of {} or default.", levels.join(", "))
+            });
+        }
+        self.chat.effort_override = Some(level.clone());
+        self.chat.effort = level.clone();
+        // A chat on another computer: its host applies it from the next message.
+        if self.api.is_remote() {
+            if let Some(c) = &self.chat.live {
+                c.set_effort(&level);
+            }
+        } else {
+            self.chat_restart_when_idle();
+        }
+        self.chat_note(format!(
+            "Effort: {} from your next message.",
+            prism_core::words::effort(&level)
+        ));
+    }
+
+    /// Called as the app takes in messages: a message waiting for its files, and the idle check.
+    pub(in crate::tui) fn chat_tick(&mut self) {
+        self.files_tick();
+        self.idle_tick(prism_core::topics::now());
+    }
+
+    /// A conversation idle for `[chat] idle_compact_minutes` while its cache is still warm is
+    /// compacted in the background, so the next message does not read the whole history again.
+    /// `now` is the clock (seconds), so a test can move it.
+    pub(in crate::tui) fn idle_tick(&mut self, now: u64) {
+        let due = self
+            .chat
+            .idle_checked
+            .is_none_or(|t| t.elapsed() >= IDLE_EVERY);
+        if !due || self.chat.idle_done || self.api.is_remote() {
+            return;
+        }
+        self.chat.idle_checked = Some(std::time::Instant::now());
+        if self.chat.live.is_none()
+            || self.chat.busy()
+            || self.chat.acts.compacting
+            || self.chat.routing.is_some()
+            || self.chat.switch_card.is_some()
+            || self.chat.probe_card.is_some()
+            || self.chat.acts.pick.is_some()
+            || self.chat.acts.note.is_some()
+            || self.chat.acts.writing
+            || self.act_on_pi()
+        {
+            return;
+        }
+        let tokens = self.chat.ctx_tokens.unwrap_or(0);
+        if !prism_core::compaction::idle_due(
+            &self.rl.setup.config,
+            now,
+            self.chat.last_done,
+            tokens,
+            self.chat.ttl_1h,
+        ) {
+            return;
+        }
+        self.chat.idle_done = true;
+        let said = self.upkeep_words("idle_compacted", &[]);
+        self.chat_note(said);
+        self.act_compact();
+    }
+
+    /// A turn ended: when, for the idle check.
+    pub(super) fn upkeep_turn_done(&mut self) {
+        self.chat.last_done = prism_core::topics::now();
+        self.chat.idle_done = false;
+    }
+}

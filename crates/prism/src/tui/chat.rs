@@ -21,7 +21,9 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::collections::HashSet;
 
+mod files;
 mod msgactions;
+mod upkeep;
 
 /// A clickable word in the chat: (line, column, width, command).
 type ClickWord = (usize, u16, u16, Cmd);
@@ -39,6 +41,8 @@ pub(super) enum Entry {
         queued: bool,
         at: String,
         turn: Option<usize>,
+        /// The names of the files that went with the message.
+        files: Vec<String>,
     },
     Assistant {
         text: String,
@@ -128,6 +132,7 @@ impl Chat {
             + usize::from(self.sandbox_card.is_some())
             + usize::from(self.switch_card.is_some())
             + usize::from(self.ask_card.is_some())
+            + usize::from(self.probe_card.is_some())
             + usize::from(self.topics.as_ref().is_some_and(|t| t.card().is_some()))
             + usize::from(self.acts.pick.is_some())
             + usize::from(self.acts.note.is_some())
@@ -146,6 +151,8 @@ pub(super) struct Chat {
     name: String,
     /// The effort the next call asks for; empty is the model's default.
     effort: String,
+    /// The effort the person chose (`/effort`); `None`: the setting's.
+    pub(super) effort_override: Option<String>,
     family: Option<String>,
     model_override: Option<String>,
     limit: Option<u64>,
@@ -196,6 +203,23 @@ pub(super) struct Chat {
     pub(super) refs: Vec<(String, String)>,
     /// The references of the message being sent to a remote chat (`SendOpts.refs`).
     pub(super) sent_refs: Vec<String>,
+    /// Files attached to the next message, saving and converting (`/attach`, a pasted path).
+    pub(super) files: Vec<crate::attach::Draft>,
+    /// A message that waits for its files to finish converting; it goes when they do.
+    pub(super) send_waiting: Option<String>,
+    /// The names of the files of the message being sent (shown with it).
+    sent_names: Vec<String>,
+    /// The saved paths of the files of the message being sent to a remote chat
+    /// (`SendOpts.files`).
+    pub(super) sent_files: Vec<String>,
+    /// The chat's model cannot be reached: the question, until R (retry) or S (stop).
+    pub(super) probe_card: Option<upkeep::ProbeCard>,
+    /// When the last turn ended (seconds, `topics::now`), and the cache tier it wrote: when the
+    /// chat has been quiet long enough it is compacted in the background.
+    pub(super) last_done: u64,
+    pub(super) ttl_1h: Option<bool>,
+    pub(super) idle_done: bool,
+    pub(super) idle_checked: Option<std::time::Instant>,
     /// The `@` word the topic picker lists for (what follows the `@`), its list and chosen line.
     ref_query: Option<String>,
     ref_list: Vec<topics::TopicChoice>,
@@ -249,6 +273,7 @@ impl Chat {
             model: String::new(),
             name: String::new(),
             effort: String::new(),
+            effort_override: None,
             family: None,
             model_override: None,
             limit: None,
@@ -284,6 +309,15 @@ impl Chat {
             slash_sel: 0,
             refs: Vec::new(),
             sent_refs: Vec::new(),
+            files: Vec::new(),
+            send_waiting: None,
+            sent_names: Vec::new(),
+            sent_files: Vec::new(),
+            probe_card: None,
+            last_done: 0,
+            ttl_1h: None,
+            idle_done: false,
+            idle_checked: None,
             ref_query: None,
             ref_list: Vec::new(),
             ref_sel: 0,
@@ -541,6 +575,9 @@ impl App {
             resume.as_deref(),
             &self.chat.enabled,
         )?;
+        if let Some(e) = &self.chat.effort_override {
+            req.spec.effort = e.clone();
+        }
         // The thinking comes in pieces; the answer's pieces are dropped (the whole one follows).
         req.spec.meta.partial_text = true;
         req.spec.meta.limits = self.chat.limits.clone();
@@ -888,6 +925,12 @@ impl App {
             Event::Usage(u) => {
                 self.chat.ctx_tokens =
                     Some(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens);
+                // Which cache tier the turn wrote, from Claude's own usage fields.
+                if u.cache_write_1h_tokens > 0 {
+                    self.chat.ttl_1h = Some(true);
+                } else if u.cache_creation_tokens > 0 && self.chat.acts.backend == "claude" {
+                    self.chat.ttl_1h = Some(false);
+                }
             }
             Event::Compacted {
                 pre_tokens,
@@ -991,7 +1034,7 @@ impl App {
             | Event::Fallback { .. }
             | Event::Routing { .. } => {}
             Event::Done(d) => self.chat_done(d),
-            Event::User { text, cid, .. } => self.remote_user_event(text, cid),
+            Event::User { text, cid, files } => self.remote_user_event(text, cid, files),
             Event::Routed { route } => self.remote_routed(&route),
             // What a host's chat holder says (topics, help); its topic list is the host's.
             Event::Note { text } => self.chat_note(text),
@@ -1103,6 +1146,9 @@ impl App {
             return;
         }
         self.chat.succeeded = true;
+        if !self.chat.acts.compacting {
+            self.upkeep_turn_done();
+        }
         if self.act_compact_done() {
             return;
         }
@@ -1222,6 +1268,8 @@ impl App {
         if self.ref_key(k)
             || self.slash_key(k)
             || self.switch_card_key(k)
+            || self.probe_card_key(k)
+            || self.file_key(k)
             || self.ask_card_key(k)
             || self.size_card_key(k)
             || self.sandbox_card_key(k)
@@ -1240,6 +1288,10 @@ impl App {
         match k.code {
             // Esc never interrupts the agent.
             KeyCode::Esc => self.chat.scroll = 0,
+            // Files with no words go as they are.
+            KeyCode::Enter if empty && k.modifiers.is_empty() && !self.chat.files.is_empty() => {
+                self.chat_submit("")
+            }
             KeyCode::Enter if empty && k.modifiers.is_empty() => self.chat_toggle_tool(),
             KeyCode::Char(c @ ('y' | 'r' | 'b')) if k.modifiers == KeyModifiers::CONTROL => {
                 self.chat_copy_tool(c)
@@ -1266,6 +1318,10 @@ impl App {
     }
 
     pub(super) fn chat_paste(&mut self, text: &str) {
+        // A file path pasted on its own is attached, not typed.
+        if self.chat.input.is_empty() && self.chat_paste_path(text) {
+            return;
+        }
         self.chat.input.apply(Key::Paste(text.to_string()));
         self.refs_refresh();
     }
@@ -1493,7 +1549,8 @@ impl App {
         if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
             return Vec::new();
         }
-        let cmds = prism_core::slash::all(Some(&self.ws));
+        let mut cmds = prism_core::slash::all(Some(&self.ws));
+        cmds.extend(files::local_commands());
         prism_core::slash::matching(&cmds, &typed)
             .into_iter()
             .cloned()
@@ -1886,6 +1943,9 @@ impl App {
         if self.chat.switch_card.is_some() {
             return self.switch_card_lines(width);
         }
+        if self.chat.probe_card.is_some() {
+            return self.probe_card_lines(width);
+        }
         if self.chat.ask_card.is_some() {
             return self.ask_card_lines(width);
         }
@@ -2045,6 +2105,8 @@ impl App {
                 return self.start_run(arg.trim().to_string(), String::new());
             }
             "/run:answer" => return self.switch(super::app::View::Runs),
+            "/attach" => return self.attach_command(arg),
+            "/detach" => return self.detach_command(arg),
             "/open" => {
                 // A terminal shows no web page: the system browser does.
                 let said = match prism_core::viewer::resolve(&self.ws.root, arg) {
@@ -2071,19 +2133,36 @@ impl App {
         if self.act_command(line) {
             return;
         }
-        if line.is_empty() && !self.chat.topics.as_ref().is_some_and(|t| t.waiting()) {
+        // Files with no words go as they are ("Look at these").
+        let only_files = line.is_empty() && !self.chat.files.is_empty();
+        if line.is_empty() && !only_files && !self.chat.topics.as_ref().is_some_and(|t| t.waiting())
+        {
             return;
         }
         if self.chat_submit_topics(line) {
             return;
         }
-        if line.is_empty() {
+        if line.is_empty() && !only_files {
             return;
         }
         let is_command = line.strip_prefix('/').is_some_and(|rest| {
             let word = rest.split_whitespace().next().unwrap_or("");
             !word.is_empty() && !word.contains('/')
         });
+        // Attached files go with this message once they are saved and converted.
+        let with_files;
+        let line = if !is_command && !self.chat.files.is_empty() {
+            if !self.files_ready(line) {
+                return;
+            }
+            let Some(text) = self.files_attach(line) else {
+                return;
+            };
+            with_files = text;
+            with_files.as_str()
+        } else {
+            line
+        };
         if !is_command {
             self.chat.sent_refs = self.chat_take_refs();
         }
@@ -2245,6 +2324,10 @@ impl App {
 
     fn chat_deliver(&mut self, text: &str, kind: Kind) {
         self.chat.held_limit = None;
+        // The model cannot be reached: a card asks instead of the turn failing.
+        if self.probe_blocks(text, kind) {
+            return;
+        }
         if let Err(e) = self.chat_ensure(kind) {
             self.chat_error(format!("{e:#}"));
             return;
@@ -2296,11 +2379,13 @@ impl App {
                 // The number the topic gave the message (its last one now).
                 let turn = self.chat.topics.as_ref().and_then(|t| t.last_turn());
                 self.chat.acts.cur_turn = turn;
+                let (files, plain) = self.user_words(shown.unwrap_or_else(|| text.to_string()));
                 self.chat.items.push(Entry::User {
-                    text: shown.unwrap_or_else(|| text.to_string()),
+                    text: plain,
                     queued: d == Delivery::Queued,
                     at: super::words::clock_now(),
                     turn,
+                    files,
                 });
             }
             Some(Err(e)) => self.chat_error(format!("{e:#}")),
@@ -2441,11 +2526,14 @@ impl App {
         }
         self.chat.planning = true;
         self.chat.last_route = None;
+        let base = self.chat.shown.take().unwrap_or_else(|| text.to_string());
+        let (files, plain) = self.user_words(base);
         self.chat.items.push(Entry::User {
-            text: self.chat.shown.take().unwrap_or_else(|| text.to_string()),
+            text: plain,
             queued: false,
             at: super::words::clock_now(),
             turn: None,
+            files,
         });
         let (tx, ws, typed) = (self.tx.clone(), self.ws.clone(), text.to_string());
         let (plan, kind, model) = (
@@ -2524,6 +2612,7 @@ impl App {
                 let label = self.chat.model_label(self.rl.setup.config.model == "auto");
                 self.chat_note(format!("model: {label}"));
             }
+            "effort" => self.chat_effort(args),
             "web" if args.is_empty() => {
                 self.chat_note("Type your question after /web.".into());
             }
@@ -2619,7 +2708,11 @@ impl App {
         for (n, item) in self.chat.items.iter().enumerate() {
             match item {
                 Entry::User {
-                    text, queued, at, ..
+                    text,
+                    queued,
+                    at,
+                    files,
+                    ..
                 } => {
                     claude_spoke = false;
                     if self.chat.acts.sel == Some(n) {
@@ -2629,6 +2722,12 @@ impl App {
                         ));
                     } else {
                         out.push(Line::styled(format!("  You {at}"), dim));
+                    }
+                    for f in files {
+                        out.push(Line::styled(
+                            format!("  ▣ {}", super::widgets::trunc(f, width.saturating_sub(5))),
+                            th.fg(Tok::Accent),
+                        ));
                     }
                     let lines = wrap(text, width.saturating_sub(3));
                     for (i, l) in lines.iter().enumerate() {
@@ -2832,6 +2931,9 @@ impl App {
         let input_h = rows_all.len().min(INPUT_MAX) as u16;
         let mut card = self.chat_list_lines(width);
         if card.is_empty() {
+            card = self.attach_lines(width);
+        }
+        if card.is_empty() {
             card = self.ref_lines(width);
         }
         if card.is_empty() {
@@ -2852,12 +2954,18 @@ impl App {
             height: split[0].height + if card_h > 0 { 0 } else { split[1].height },
             ..area
         };
+        let chips = self.file_chip_lines(width);
+        let chips_h = (chips.len() as u16).min(area.height / 4);
         let rows = Layout::vertical([
             Constraint::Min(2),
+            Constraint::Length(chips_h),
             Constraint::Length(1),
             Constraint::Length(input_h),
         ])
         .split(area);
+        if chips_h > 0 {
+            f.render_widget(Paragraph::new(chips), rows[1]);
+        }
         let height = rows[0].height as usize;
         self.chat.page = height.saturating_sub(2).max(1);
         let (lines, acts) = self.chat_lines(rows[0].width as usize);
@@ -2883,7 +2991,7 @@ impl App {
                 th.dim(),
             ));
             shown.push(Line::styled(
-                "  /web QUESTION searches the web. Esc never interrupts; Ctrl+C asks first.",
+                "  /web QUESTION searches the web; /attach PATH adds a file. Esc never interrupts; Ctrl+C asks first.",
                 th.dim(),
             ));
         }
@@ -2929,7 +3037,7 @@ impl App {
                 Span::styled(chip, th.fg(Tok::Accent)),
                 Span::styled("─", th.fg(Tok::Hairline)),
             ])),
-            rows[1],
+            rows[2],
         );
         let h = input_h as usize;
         let first = first_row;
@@ -2951,12 +3059,12 @@ impl App {
         }
         f.render_widget(
             Paragraph::new(lines).style(th.on(Tok::Text, Tok::Paper)),
-            rows[2],
+            rows[3],
         );
         if !self.chat.confirm_interrupt {
             f.set_cursor_position((
-                rows[2].x + 2 + ccol as u16,
-                rows[2].y + (crow - first) as u16,
+                rows[3].x + 2 + ccol as u16,
+                rows[3].y + (crow - first) as u16,
             ));
         }
     }

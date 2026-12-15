@@ -203,11 +203,18 @@ impl App {
                     let turn = Some(n);
                     n += 1;
                     if !user.is_empty() {
+                        // The lines that named attached files show as the files again.
+                        let (files, user) =
+                            prism_core::modes::split_attachments(Some(&self.ws), &user);
                         items.push(Entry::User {
                             text: user,
                             queued: false,
                             at: String::new(),
                             turn,
+                            files: files
+                                .iter()
+                                .map(|f| f.rsplit('/').next().unwrap_or(f).to_string())
+                                .collect(),
                         });
                     }
                     // What the turn did, as its one row (with /undo while it can be undone).

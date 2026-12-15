@@ -418,6 +418,7 @@ impl App {
             self.apply(m);
         }
         self.poll_link();
+        self.chat_tick();
     }
 
     #[cfg(all(test, unix))]

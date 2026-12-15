@@ -84,7 +84,7 @@ impl App {
             .unwrap_or_else(|| self.rl.setup.config.model.clone())
     }
 
-    fn act_on_pi(&self) -> bool {
+    pub(super) fn act_on_pi(&self) -> bool {
         let model = self.chat_model();
         self.rl
             .setup
@@ -347,7 +347,7 @@ impl App {
     }
 
     /// Compact: Claude shortens the conversation in place (`/compact` in its session).
-    fn act_compact(&mut self) {
+    pub(super) fn act_compact(&mut self) {
         let model = words_model(&self.act_model());
         if self.act_on_pi() || self.chat.live.is_none() {
             return self.say("compact_none", &[("model", &model)]);

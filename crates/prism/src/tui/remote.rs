@@ -289,7 +289,7 @@ impl App {
             web,
             mcp: self.chat.enabled.clone(),
             refs: std::mem::take(&mut self.chat.sent_refs),
-            files: Vec::new(),
+            files: std::mem::take(&mut self.chat.sent_files),
             device: None,
         }
     }
@@ -306,11 +306,13 @@ impl App {
             parts.push(sent);
             sent = parts.join("\n\n");
         }
+        let files = self.chat_take_sent_names();
         self.chat.items.push(super::chat::Entry::User {
             text: text.to_string(),
             queued: self.chat.busy(),
             at: super::words::clock_now(),
             turn: None,
+            files,
         });
         match &self.chat.live {
             Some(c) => {
@@ -444,7 +446,12 @@ impl App {
     }
 
     /// An event that came from the host's session.
-    pub(super) fn remote_user_event(&mut self, text: String, cid: Option<String>) {
+    pub(super) fn remote_user_event(
+        &mut self,
+        text: String,
+        cid: Option<String>,
+        files: Vec<String>,
+    ) {
         self.chat.held_limit = None;
         // What this window sent is on screen already.
         if cid.as_deref() == Some(OWN) {
@@ -455,6 +462,10 @@ impl App {
             queued: false,
             at: super::words::clock_now(),
             turn: None,
+            files: files
+                .iter()
+                .map(|f| f.rsplit('/').next().unwrap_or(f).to_string())
+                .collect(),
         });
     }
 }
