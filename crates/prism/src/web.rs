@@ -1166,6 +1166,7 @@ fn projects(root: &Path) -> Value {
     json!({
         "projects": list,
         "root": root.display().to_string(),
+        "home": prism_core::rpc::home_dir().map(|h| h.display().to_string()),
         "context_window": prism_core::compaction::DEFAULT_WINDOW,
     })
 }
@@ -1181,6 +1182,8 @@ mod tests {
             projects(root.path())["root"],
             root.path().display().to_string()
         );
+        // The page shortens folders with the home folder, to tell same-named projects apart.
+        assert!(projects(root.path())["home"].is_string());
         let words = chat_words();
         assert!(words["empty"].as_str().unwrap().contains("subfolders"));
         let tools = words["install"]["tools"].as_array().unwrap();

@@ -92,6 +92,12 @@ let page;
     const idle = await page.getByRole('button', { name: /^Idle \d+$/ }).innerText();
     check(Number(idle.replace(/\D/g, '')) >= 5, `filter chips count the projects, the one outside the root too (${idle})`);
     check(await page.locator('.app-unlisted').count() === 0, 'nothing is said to be hidden');
+    // Two projects with one name (acts, under two roots) are told apart by their folder.
+    const twins = page.getByRole('button', { name: /^Open project acts \(/ });
+    const names = await twins.evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')));
+    check(names.length === 2 && names.some((n) => n.includes('/aroot/acts')) && names.some((n) => n.includes('/iroot/acts')), `same-named projects say their folder (${names})`);
+    check(await twins.first().locator('.app-where').innerText().then((t) => t.includes('/acts')), 'and show it on the card');
+    check(await page.getByRole('button', { name: /^Open project demo,/ }).locator('.app-where').innerText() === 'On this computer', 'a project with its own name keeps the plain line');
     // Its files work too: the Files tab lists them, and an upload there is served back.
     {
       const far = path.resolve(process.env.WEB_ROOT, '..', 'outside', 'faraway');

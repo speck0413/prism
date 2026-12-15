@@ -166,10 +166,18 @@ impl Registry {
         if let Some(dir) = self.file.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
-        let tmp = self.file.with_extension("json.tmp");
+        // One temporary file per writer: processes saving at once must not write the same one.
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let tmp = self.file.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::write(&tmp, serde_json::to_string_pretty(entries)? + "\n")?;
-        std::fs::rename(&tmp, &self.file)
-            .with_context(|| format!("writing {}", self.file.display()))
+        std::fs::rename(&tmp, &self.file).with_context(|| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("writing {}", self.file.display())
+        })
     }
 
     /// Record that `entry` was opened at `at` (unix seconds): added, or its time moved up.
@@ -313,6 +321,40 @@ mod tests {
         assert_eq!(Entry::local("/a/web-shop/").name(), "web-shop");
         assert_eq!(Entry::remote("h", "~/x/api").name(), "api");
         assert_eq!(Entry::local("C:\\w\\app").name(), "app");
+    }
+
+    #[test]
+    fn saving_at_once_never_leaves_a_half_written_registry() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Registry::at(d.path());
+        let entries: Vec<Entry> = (0..40)
+            .map(|i| Entry::local(format!("/some/long/project/path/number/{i}")))
+            .collect();
+        r.save(&entries).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (r, stop) = (r.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert_eq!(r.list().len(), 40, "a reader saw a broken registry");
+                }
+            })
+        };
+        let writers: Vec<_> = (0..6)
+            .map(|_| {
+                let (r, e) = (r.clone(), entries.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..150 {
+                        r.save(&e).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
     }
 
     #[test]

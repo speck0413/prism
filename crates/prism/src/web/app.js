@@ -587,6 +587,7 @@ async function loadProjects() {
     const r = await (await fetch('/api/projects', { cache: 'no-store' })).json();
     app.projects = r.projects || [];
     app.root = r.root;
+    app.home = r.home || '';
     app.window = r.context_window || app.window;
   } catch (e) {
     return;
@@ -621,20 +622,27 @@ function when(s) {
   return s.last_opened > 0 ? `opened ${ago(s.last_opened * 1000)}` : 'not opened yet';
 }
 
+// Two listed projects with one name are told apart by their folder, shortened with ~ for home.
+function folderWords(path) {
+  const home = app.home || '';
+  return home && (path === home || path.startsWith(home + '/')) ? '~' + path.slice(home.length) : path;
+}
+function sameName(s) { return app.projects.filter((p) => p.name === s.name).length > 1; }
 function card(s) {
+  const dup = sameName(s);
   const st = STATE[s.state] || STATE.unknown;
   const reason = s.state === 'needs_you' && REASON[s.needs_you_reason];
   const word = s.state === 'unknown' && (s.detail || '').includes('not set up') ? 'Not set up' : st.word;
   const text = activity(s);
   return h('button', {
     class: 'ui-card app-card', type: 'button', 'data-status': st.status, 'data-state': s.state,
-    'aria-label': `Open project ${s.name}, ${word}${text ? ', ' + text : ''}`,
+    'aria-label': `Open project ${s.name}${dup ? ` (${folderWords(s.path)})` : ''}, ${word}${text ? ', ' + text : ''}`,
     onclick: () => { if (word === 'Not set up') setUpSheet(s.path, s.name); else { setProject(s.path); show('chat'); } },
   },
   h('div', { class: 'app-card-top' },
     h('span', { class: 'app-card-name' }, s.name),
     reason ? h('span', { class: 'app-badge' }, icon(reason[1]), reason[0]) : null),
-  h('div', { class: 'app-where' }, 'On this computer'),
+  h('div', { class: 'app-where' }, dup ? folderWords(s.path) : 'On this computer'),
   h('div', { class: 'app-state' }, icon(st.icon), word),
   text ? h('div', { class: 'app-card-activity' }, text) : null,
   s.context_pct !== null && s.context_pct !== undefined
@@ -672,7 +680,7 @@ function renderHome() {
   } else if (!shown.length) body = h('p', { class: 'app-empty' }, 'No projects match. Change the search or the filter.');
   else {
     body = h('div', { class: 'app-cards' }, shown.map((s) => h('div', { class: 'app-cardwrap' }, card(s),
-      h('button', { class: 'ui-btn ui-btn-quiet app-round app-cardmore', type: 'button', 'aria-label': `Project actions ${s.name}`, onclick: () => projectSheet(s) }, icon('more')))));
+      h('button', { class: 'ui-btn ui-btn-quiet app-round app-cardmore', type: 'button', 'aria-label': `Project actions ${s.name}${sameName(s) ? ` (${folderWords(s.path)})` : ''}`, onclick: () => projectSheet(s) }, icon('more')))));
   }
   const focused = document.activeElement && document.activeElement.classList.contains('app-search');
   const pos = focused ? document.activeElement.selectionStart : null;

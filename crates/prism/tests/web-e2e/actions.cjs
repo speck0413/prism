@@ -110,7 +110,7 @@ async function earlierTries(browser, url) {
 // A new browser joins the most recent live chat, including the branch above.
 // Each simulated holder needs its own first message and its own action menu.
 async function firstMessage(page, text) {
-  await page.getByRole('button', { name: /^Open project acts/ }).click();
+  await page.getByRole('button', { name: /^Open project acts \([^)]*aroot\/acts\)/ }).click();
   const box = page.getByRole('textbox', { name: 'Message' });
   await box.waitFor();
   await page.evaluate(() => newChat());
@@ -134,7 +134,7 @@ async function firstMessage(page, text) {
     page.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });
     await page.addInitScript(() => { window.copiedText = ''; });
     await page.goto(`http://127.0.0.1:${port}/`);
-    await page.getByRole('button', { name: /^Open project acts/ }).click();
+    await page.getByRole('button', { name: /^Open project acts \([^)]*aroot\/acts\)/ }).click();
     const box = page.getByRole('textbox', { name: 'Message' });
     const log = page.getByRole('log', { name: 'Conversation' });
     const mine = log.locator('.app-msg.user:not(.command)');
@@ -227,7 +227,7 @@ async function firstMessage(page, text) {
     const wide = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
     const wp = await wide.newPage();
     await wp.goto(`http://127.0.0.1:${port}/`);
-    await wp.getByRole('button', { name: /^Open project acts/ }).click();
+    await wp.getByRole('button', { name: /^Open project acts \([^)]*aroot\/acts\)/ }).click();
     await wp.locator('#transcript .app-msg.user:not(.command)').first().waitFor({ timeout: 20000 });
     await wp.locator('#transcript .app-msg.user:not(.command)').first().click({ button: 'right' });
     await wp.getByRole('menuitem', { name: /^Keep as a rule/ }).click();

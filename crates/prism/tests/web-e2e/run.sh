@@ -67,6 +67,10 @@ JSON
 echo '{"label":"Claude Code","cli_version":"9.9.9","model":"seed","input_total":1,"ts":"t"}' > "$work/cache/prism/cli-fingerprints.jsonl"
 # The browsers stay where Playwright put them (the test moves XDG_CACHE_HOME).
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/ms-playwright}"
+# This run's own config and state, so projects registered by an earlier run (or another suite)
+# never show up in it.
+export XDG_CONFIG_HOME="$work/xdg-config" XDG_STATE_HOME="$work/xdg-state"
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
 export PRISM_CLAUDE_BIN="$work/bin/claude" PRISM_PI_BIN="$work/bin/pi" PRISM_TEST_DIR="$work/t" PRISM_NO_TMUX=1 \
   PRISM_STATE_DIR="$work/state" PRISM_LINK_DIR="$work/links" PRISM_TRUST_DIR="$work/trust" \
   PRISM_CATALOGUE_URL="file://$work/catalogue.json" XDG_CACHE_HOME="$work/cache" \

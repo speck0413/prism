@@ -33,7 +33,7 @@ function check(cond, what) {
     const page = await ctx.newPage();
     page.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });
     await page.goto(`http://127.0.0.1:${port}/`);
-    await page.getByRole('button', { name: /^Open project acts/ }).tap();
+    await page.getByRole('button', { name: /^Open project acts \([^)]*iroot\/acts\)/ }).tap();
     const box = page.getByRole('textbox', { name: 'Message' });
     const log = page.getByRole('log', { name: 'Conversation' });
     const mine = log.locator('.app-msg.user:not(.command)');
@@ -199,7 +199,7 @@ function check(cond, what) {
     });
     const hp = await heic.newPage();
     await hp.goto(`http://127.0.0.1:${port}/`);
-    await hp.getByRole('button', { name: /^Open project acts/ }).tap();
+    await hp.getByRole('button', { name: /^Open project acts \([^)]*iroot\/acts\)/ }).tap();
     await hp.getByRole('textbox', { name: 'Message' }).waitFor();
     await hp.locator('#file-input').setInputFiles({ name: 'IMG_0001.HEIC', mimeType: 'image/heic', buffer: Buffer.from('not really a photo') });
     const chip = hp.locator('#attached .app-chip', { hasText: 'IMG_0001.jpg' });
@@ -225,7 +225,7 @@ function check(cond, what) {
       });
       const bp = await bare.newPage();
       await bp.goto(`http://127.0.0.1:${port}/`);
-      await bp.getByRole('button', { name: /^Open project acts/ }).tap();
+      await bp.getByRole('button', { name: /^Open project acts \([^)]*iroot\/acts\)/ }).tap();
       await bp.getByRole('textbox', { name: 'Message' }).waitFor();
       await bp.locator('#file-input').setInputFiles({ name: 'IMG_0002.heic', mimeType: 'image/heic', buffer: Buffer.from('not really a photo') });
       const bad = bp.locator('#attached .app-chip.failed', { hasText: 'IMG_0002.heic' });
