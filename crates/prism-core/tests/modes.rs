@@ -590,3 +590,21 @@ fn a_chat_prompt_names_no_tools_and_each_session_is_told_its_mode() {
     );
     assert!(!code_said.contains("Mode: Ask"), "{code_said}");
 }
+
+#[test]
+fn a_model_entry_window_sets_where_claude_compacts() {
+    use prism_core::compaction::Compaction;
+    let env = Env::new();
+    env.set_modes("[models.smallctx]\nmodel = \"haiku\"\ncontext_window = 2000");
+    let setup = Setup::load(&env.ws).unwrap();
+    let (_, req) = setup
+        .chat_session(&env.ws, Kind::Ask, Some("smallctx"), None, &[])
+        .unwrap();
+    // 70% of the entry's 2000 tokens, not the 60000 of every chat.
+    assert_eq!(req.spec.compaction, Compaction::Window(1400));
+    // A plain model keeps the configured point.
+    let (_, req) = setup
+        .chat_session(&env.ws, Kind::Ask, Some("haiku"), None, &[])
+        .unwrap();
+    assert_eq!(req.spec.compaction, Compaction::Window(60000));
+}
