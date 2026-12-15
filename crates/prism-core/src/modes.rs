@@ -516,7 +516,8 @@ impl Setup {
         );
         req.spec.agents.clear();
         // A model entry with a window of its own (a small one) compacts before that window
-        // fills: at the chat's share of it, unless the setting already asks for less.
+        // fills: at the chat's share of it, unless the setting already asks for less or that
+        // share is under the floor.
         if let (crate::compaction::Compaction::Window(n), Some(w)) = (
             req.spec.compaction,
             self.config
@@ -525,7 +526,7 @@ impl Setup {
                 .filter(|w| *w > 0),
         ) {
             let at = w * crate::compaction::CHAT_COMPACT_PERCENT / 100;
-            if at < n {
+            if at < n && at >= crate::compaction::ENTRY_COMPACT_FLOOR {
                 req.spec.compaction = crate::compaction::Compaction::Window(at);
                 req.spec.meta.compaction_source = Some(format!(
                     "{}% of [models.{setting}] context_window",

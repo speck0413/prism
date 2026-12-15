@@ -148,6 +148,10 @@ fn entry<'a>(cfg: &'a CompactionConfig, model: &str) -> Option<(&'a str, Entry)>
 
 /// Share of the context window used for Pi chats.
 pub const CHAT_COMPACT_PERCENT: u64 = 70;
+/// The lowest point a model entry's own window may move a Claude chat's compaction to: below
+/// it Claude Code compacts on every turn (its own base context is about 9k tokens), so a smaller
+/// window leaves the setting alone.
+pub const ENTRY_COMPACT_FLOOR: u64 = 30_000;
 /// The share of the window at which a handoff is suggested.
 pub const CHAT_HANDOFF_PERCENT: u64 = 60;
 
