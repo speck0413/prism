@@ -145,7 +145,16 @@ impl Bus {
     pub fn wake(&self) {
         self.send(Msg::Wake);
     }
+    /// For a chat out of sight: its news waits for a frame at most `AWAY_FRAME` away, so a
+    /// chat streaming in the background does not repaint the window at full rate.
+    pub fn send_quiet(&self, m: Msg) {
+        let _ = self.tx.send((self.ws_gen, self.chat_gen, m));
+        self.ctx.request_repaint_after(AWAY_FRAME);
+    }
 }
+
+/// How often news of chats out of sight is shown at most (the tree's state colours).
+pub(crate) const AWAY_FRAME: Duration = Duration::from_secs(1);
 
 /// A main-area tab. Dashboard, Chat and Runs are always there; Settings opens as a closable tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +274,12 @@ pub struct App {
     pub(crate) own_writes: Vec<(&'static str, Instant)>,
     pub(crate) banner: Option<Problem>,
     pub(crate) chat: ChatState,
+    /// The other open chats of this project, out of sight: each keeps its own state and its
+    /// own holder client, and keeps taking its holder's events (oldest first).
+    pub(crate) away: Vec<ChatState>,
+    /// The last chat connection number given out: unique in this window, so an event finds
+    /// its chat whether it is on screen or away.
+    pub(crate) chat_gens: u64,
     /// The sidebar's chat tree: what is open inline under a row.
     pub(crate) tree: crate::tree::TreeState,
     pub(crate) runs: RunsState,
@@ -344,6 +359,8 @@ impl App {
             own_writes: Vec::new(),
             banner: None,
             chat: ChatState::default(),
+            away: Vec::new(),
+            chat_gens: 0,
             tree: Default::default(),
             runs: RunsState::default(),
             commit_first: None,
@@ -728,6 +745,8 @@ impl App {
         self.files = Default::default();
         self.tree = Default::default();
         self.chat = ChatState::default();
+        // Their viewers close; the holders keep running, as when the window closes.
+        self.away.clear();
         self.runs = RunsState::default();
         self.context = ContextState::default();
         self.setup = SetupState::default();
@@ -870,17 +889,9 @@ impl App {
 
     fn pump(&mut self, ctx: &egui::Context) {
         while let Ok((gen, chat, m)) = self.rx.try_recv() {
-            // Holder replies and hints belong to the conversation that requested them.
-            if chat != self.bus.chat_gen
-                && matches!(
-                    m,
-                    Msg::Holder(..)
-                        | Msg::Chat(..)
-                        | Msg::ChatEnded(_)
-                        | Msg::Hints(_)
-                        | Msg::FilesPicked(_)
-                )
-            {
+            // Hints and picked files belong to the conversation that asked for them. Holder
+            // messages carry their own chat's number: they reach it on screen or away.
+            if chat != self.bus.chat_gen && matches!(m, Msg::Hints(_) | Msg::FilesPicked(_)) {
                 continue;
             }
             // Window-wide jobs survive a folder change. A late session still needs closing.
@@ -910,9 +921,9 @@ impl App {
                 }
                 Msg::Ws(e) => self.on_ws_event(e),
                 Msg::ChatStarted(g, r) => self.on_chat_started(g, r),
-                Msg::Chat(g, e) => self.on_chat_event(g, e),
-                Msg::ChatEnded(g) => self.on_chat_ended(g),
-                Msg::Holder(g, update) => self.on_holder(g, update),
+                Msg::Chat(g, e) => self.for_chat(g, |a| a.on_chat_event(g, e)),
+                Msg::ChatEnded(g) => self.for_chat(g, |a| a.on_chat_ended(g)),
+                Msg::Holder(g, update) => self.for_chat(g, |a| a.on_holder(g, update)),
                 Msg::Breakdown(r) => self.on_breakdown(r),
                 Msg::Hints(h) => self.on_hints(h),
                 Msg::Reloaded(r) => self.on_reloaded(r),
@@ -1306,6 +1317,31 @@ pub(crate) mod tests {
         let mut app = App::new(&egui::Context::default(), cfg);
         app.open_workspace(root);
         app
+    }
+
+    #[test]
+    fn news_of_a_chat_away_waits_for_a_slow_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = desktop(dir.path());
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        app.bus
+            .ctx
+            .set_request_repaint_callback(move |r| seen.lock().unwrap().push(r.delay));
+        let delay = |send: &dyn Fn()| {
+            let _ = app.bus.ctx.run_ui(Default::default(), |_| {});
+            let _ = app.bus.ctx.run_ui(Default::default(), |_| {});
+            asked.lock().unwrap().clear();
+            send();
+            asked.lock().unwrap().iter().min().copied()
+        };
+        // The chat on screen paints its news now; one away waits for a frame within a second.
+        assert_eq!(delay(&|| app.bus.send(Msg::Wake)), Some(Duration::ZERO));
+        let away = delay(&|| app.bus.send_quiet(Msg::Wake)).unwrap();
+        assert!(
+            away > Duration::from_millis(500) && away <= AWAY_FRAME,
+            "{away:?}"
+        );
     }
 
     #[test]

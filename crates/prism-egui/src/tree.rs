@@ -6,6 +6,7 @@
 use crate::app::App;
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
+use crate::views::chat::ChatState;
 use crate::widgets::*;
 use egui::{FontId, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use prism_core::topic_edit::{Editor, Target};
@@ -73,6 +74,27 @@ pub(crate) enum Edit {
     },
 }
 
+impl Edit {
+    /// The chats the edit changes.
+    fn chats(&self) -> Vec<&str> {
+        match self {
+            Edit::RenameChat(c, _)
+            | Edit::RenameTopic(c, _, _)
+            | Edit::NewTopic(c)
+            | Edit::DeleteChat(c)
+            | Edit::Extract(c, _)
+            | Edit::DeleteTopic(c, _) => vec![c],
+            Edit::Import { into, from, .. } => vec![into, from],
+            Edit::Merge { chat, .. } => vec![chat],
+            Edit::MoveTopic { chat, to, .. } => vec![chat, to],
+            Edit::Messages { chat, to, .. } => match to {
+                Target::Topic { chat: t, .. } | Target::NewTopic { chat: t, .. } => vec![chat, t],
+                _ => vec![chat],
+            },
+        }
+    }
+}
+
 enum Act {
     Toggle(String, bool),
     OpenChat(String),
@@ -83,11 +105,11 @@ enum Act {
 }
 
 /// The topics a chat shows under it: those with a name or a message.
-/// When a chat was last used, for sorting it into recent or "Earlier". The chat on screen is in
-/// use now, even before its first answer has ended (the demo video showed a new chat as
-/// "Earlier (1)" during its first answer).
-fn used(i: &Index, current: &Option<String>, now: u64) -> u64 {
-    if current.as_deref() == Some(i.chat.as_str()) {
+/// When a chat was last used, for sorting it into recent or "Earlier". A live chat (on screen
+/// or away) is in use now, even before its first answer has ended (the demo video showed a new
+/// chat as "Earlier (1)" during its first answer).
+fn used(i: &Index, live: &[String], now: u64) -> u64 {
+    if live.contains(&i.chat) {
         now
     } else {
         i.last_used()
@@ -157,13 +179,20 @@ impl App {
     /// The state of the open project: what needs the person first, then what runs, then the
     /// last known state from the dashboard's list.
     fn project_row_state(&self) -> RowState {
-        if self.claude_signed_out() || self.pending_choice().is_some() {
+        if self.claude_signed_out()
+            || self.pending_choice().is_some()
+            || self.away.iter().any(|c| c.guard_reason().is_some())
+        {
             return RowState::NeedsYou;
         }
         if self.chat.held_limit.is_some() {
             return RowState::Held;
         }
-        if self.chat.is_busy() || self.runs.started.is_some() || self.runs.answering {
+        if self.chat.is_busy()
+            || self.away.iter().any(ChatState::is_busy)
+            || self.runs.started.is_some()
+            || self.runs.answering
+        {
             return RowState::Running;
         }
         let key = self.ws_key();
@@ -174,18 +203,20 @@ impl App {
             .map_or(RowState::Idle, |s| RowState::from_dashboard(s.state))
     }
 
-    /// A chat's state: only the one on screen is known live here.
-    pub(crate) fn chat_row_state(&self, on_screen: bool) -> RowState {
-        if !on_screen {
-            RowState::Idle
-        } else if self.chat.guard_reason().is_some() {
-            RowState::NeedsYou
-        } else if self.chat.held_limit.is_some() {
-            RowState::Held
-        } else if self.chat.is_busy() {
-            RowState::Running
+    /// A chat's state, live for the chat on screen and the chats away; the rest are idle.
+    pub(crate) fn chat_row_state(&self, chat: &str, on_screen: bool) -> RowState {
+        let c = if on_screen {
+            Some(&self.chat)
         } else {
-            RowState::Idle
+            self.away.iter().find(|c| c.key() == Some(chat))
+        };
+        match c {
+            None => RowState::Idle,
+            Some(c) if c.guard_reason().is_some() => RowState::NeedsYou,
+            Some(c) if c.has_failed() => RowState::Failed,
+            Some(c) if c.held_limit.is_some() => RowState::Held,
+            Some(c) if c.is_busy() => RowState::Running,
+            Some(_) => RowState::Idle,
         }
     }
 
@@ -279,9 +310,14 @@ impl App {
         let current_topic = self.chat.topics.as_ref().map(|tp| tp.index.current.clone());
         let mut acts: Vec<Act> = Vec::new();
         let week = 7 * 24 * 3600;
+        let live: Vec<String> = current
+            .iter()
+            .cloned()
+            .chain(self.away.iter().filter_map(|c| c.key().map(String::from)))
+            .collect();
         let (recent, earlier): (Vec<&Index>, Vec<&Index>) = saved
             .iter()
-            .partition(|i| now.saturating_sub(used(i, &current, now)) < week);
+            .partition(|i| now.saturating_sub(used(i, &live, now)) < week);
         for i in recent {
             self.tree_chat(ui, t, i, saved, now, &current, &current_topic, &mut acts);
         }
@@ -325,9 +361,8 @@ impl App {
             // Topics are listed only when there is more than one: a single topic repeats the
             // chat's own title. When they are listed, the topic row carries the highlight.
             let on = on_screen && self.main == crate::app::Main::Chat && !(open && several);
-            self.tree
-                .painted
-                .push((name.clone(), self.chat_row_state(on_screen).word()));
+            let state = self.chat_row_state(&i.chat, on_screen);
+            self.tree.painted.push((name.clone(), state.word()));
             let row = tree_row(
                 ui,
                 t,
@@ -335,7 +370,9 @@ impl App {
                     title: &name,
                     when: &crate::fmt::ago(
                         now,
-                        if on_screen && i.last_used() == 0 {
+                        if i.last_used() == 0
+                            && (on_screen || self.away.iter().any(|c| c.key() == Some(&i.chat)))
+                        {
                             now
                         } else {
                             i.last_used()
@@ -347,7 +384,7 @@ impl App {
                     icon: Icon::ChatBubble,
                     name: format!("Open chat {name}"),
                     menu: true,
-                    state: Some(self.chat_row_state(on_screen)),
+                    state: Some(state),
                 },
             );
             if row.arrow_clicked {
@@ -692,10 +729,19 @@ impl App {
 
     /// Do one edit on disk, say what happened, and bring the open chat in step.
     pub(crate) fn topic_edit(&mut self, e: Edit) {
-        if self.chat.is_busy() {
+        let touched = e.chats();
+        let busy_away = self
+            .away
+            .iter()
+            .any(|c| c.is_busy() && c.key().is_some_and(|k| touched.contains(&k)));
+        if self.chat.is_busy() || busy_away {
             self.toast("Wait until the answer is finished, then try again.");
             return;
         }
+        // Chats away that the edit changes close their viewers; opened again, they read the
+        // edited topic file and their holders replay.
+        self.away
+            .retain(|c| c.key().is_none_or(|k| !touched.contains(&k)));
         let Some(ws) = self.ws().cloned() else { return };
         let Ok(cfg) = prism_core::config::Config::load(&ws) else {
             return;

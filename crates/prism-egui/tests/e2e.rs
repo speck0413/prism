@@ -1373,6 +1373,11 @@ fn a_reopened_chat_shows_its_tool_rows_and_costs() {
     wait_until(&mut h, "a new chat", |h| {
         !has(h, "Ran a command: ls") && has(h, "Open chat slow")
     });
+    // In this window the chat is still live (it comes back as it was); a new window reads it
+    // from its topic file.
+    drop(h);
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "listed again", |h| has(h, "Open chat slow"));
     click(&mut h, "Open chat slow");
     wait_until(&mut h, "its conversation", |h| {
         h.query_by_label_contains("handled slow and more").is_some()
@@ -4376,4 +4381,147 @@ fn settings_document_models_show_each_role_and_take_a_custom_file() {
     click(&mut h, "Use the default for Table structure");
     wait_until(&mut h, "back to the default", |h| !has(h, "Your model"));
     std::env::remove_var("PRISM_MODELS_CACHE");
+}
+
+// ---------------------------------------------------------------- several live chats
+
+/// The state word of the chat row called `title` in the tree, as last painted.
+fn row_state(h: &egui_kittest::Harness<'static, prism_egui::App>, title: &str) -> Option<String> {
+    h.state()
+        .tree_rows()
+        .into_iter()
+        .find(|(t, _)| t == title)
+        .map(|(_, s)| s)
+}
+
+/// Chat "stream" writes half its answer and waits for `t/go-on`; then a new chat is on screen.
+fn stream_then_new_chat(env: &Env) -> egui_kittest::Harness<'static, prism_egui::App> {
+    let mut h = open_main(env);
+    send_msg(&mut h, "stream");
+    wait_until(&mut h, "A writes", |h| {
+        h.query_by_label_contains("Half an answer").is_some()
+    });
+    wait_until(&mut h, "A listed", |h| has(h, "Open chat stream"));
+    click(&mut h, "New chat");
+    wait_until(&mut h, "a new chat on screen", |h| {
+        h.query_by_label_contains("Half an answer").is_none()
+    });
+    h
+}
+
+#[test]
+fn a_chat_keeps_running_while_another_is_on_screen_and_shows_its_answer_once() {
+    let env = Env::new();
+    let mut h = stream_then_new_chat(&env);
+    // A goes on out of sight, and the tree says so in yellow.
+    wait_until(&mut h, "A running in the tree", |h| {
+        row_state(h, "stream").as_deref() == Some("Running")
+    });
+    send_msg(&mut h, "hello");
+    wait_until(&mut h, "B answered", |h| {
+        has(h, "echo hello") && !h.state().chat_busy()
+    });
+    assert_eq!(row_state(&h, "stream").as_deref(), Some("Running"));
+    std::fs::write(env.path("t/go-on"), "").unwrap();
+    wait_until(&mut h, "A finished away", |h| {
+        row_state(h, "stream").as_deref() == Some("Idle")
+    });
+    // B's holder client is the only one on screen: A's answer never showed here.
+    assert!(h.query_by_label_contains("Half an answer").is_none());
+    click(&mut h, "Open chat stream");
+    wait_until(&mut h, "A's whole answer", |h| {
+        has(h, "Half an answer, and the rest.")
+    });
+    assert_eq!(
+        h.query_all_by_label("Half an answer, and the rest.")
+            .count(),
+        1
+    );
+    assert!(!has(&h, "echo hello"));
+    assert!(!h.state().chat_busy());
+    // A's own holder answers its next message: it was live all along, never started again.
+    send_msg(&mut h, "again");
+    wait_until(&mut h, "A answered again", |h| {
+        has(h, "echo again") && !h.state().chat_busy()
+    });
+    assert_eq!(env.t("starts").trim(), "2", "one claude per chat");
+    assert_eq!(
+        h.query_all_by_label("Half an answer, and the rest.")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_chat_away_that_needs_you_turns_red_in_the_tree() {
+    let env = Env::new();
+    let mut h = stream_then_new_chat(&env);
+    send_msg(&mut h, "slow");
+    wait_until(&mut h, "B works", |h| has(h, "Ran a command: ls"));
+    // A's turn ends over the size limit while B is on screen: A asks the person.
+    std::fs::write(env.path("t/tokens"), "100001").unwrap();
+    std::fs::write(env.path("t/go-on"), "").unwrap();
+    wait_until(&mut h, "A needs you in the tree", |h| {
+        row_state(h, "stream").as_deref() == Some("Needs you")
+    });
+    wait_until(&mut h, "B running in the tree", |h| {
+        row_state(h, "slow").as_deref() == Some("Running")
+    });
+    assert_eq!(h.state().tree_rows()[0].1, "Needs you", "the project row");
+    // The question waits in its own chat, not on the one on screen.
+    assert!(!has(&h, "Stop here"));
+    shot(&mut h, "multichat-running-and-needs-you");
+    std::fs::remove_file(env.path("t/tokens")).unwrap();
+    send_msg(&mut h, "more");
+    wait_until(&mut h, "B answered", |h| {
+        has(h, "handled slow and more") && !h.state().chat_busy()
+    });
+    click(&mut h, "Open chat stream");
+    wait_until(&mut h, "A's question", |h| has(h, "Stop here"));
+    assert_eq!(row_state(&h, "stream").as_deref(), Some("Needs you"));
+}
+
+#[test]
+fn switching_back_and_forth_between_live_chats_repeats_nothing() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    send_msg(&mut h, "first");
+    wait_until(&mut h, "A answered", |h| {
+        has(h, "echo first") && !h.state().chat_busy()
+    });
+    wait_until(&mut h, "A listed", |h| has(h, "Open chat first"));
+    click(&mut h, "New chat");
+    wait_until(&mut h, "B on screen", |h| !has(h, "echo first"));
+    send_msg(&mut h, "second");
+    wait_until(&mut h, "B answered", |h| {
+        has(h, "echo second") && !h.state().chat_busy()
+    });
+    wait_until(&mut h, "B listed", |h| has(h, "Open chat second"));
+    let once = |h: &egui_kittest::Harness<'static, prism_egui::App>, text: &str| {
+        assert_eq!(h.query_all_by_label(text).count(), 1, "{text}");
+    };
+    for _ in 0..3 {
+        click(&mut h, "Open chat first");
+        wait_until(&mut h, "A", |h| has(h, "echo first"));
+        for _ in 0..5 {
+            h.step();
+        }
+        once(&h, "echo first");
+        assert!(!has(&h, "echo second"));
+        click(&mut h, "Open chat second");
+        wait_until(&mut h, "B", |h| has(h, "echo second"));
+        for _ in 0..5 {
+            h.step();
+        }
+        once(&h, "echo second");
+        assert!(!has(&h, "echo first"));
+    }
+    click(&mut h, "Open chat first");
+    wait_until(&mut h, "A", |h| has(h, "echo first"));
+    send_msg(&mut h, "third");
+    wait_until(&mut h, "A answered again", |h| {
+        has(h, "echo third") && !h.state().chat_busy()
+    });
+    once(&h, "echo first");
+    once(&h, "echo third");
 }

@@ -27,9 +27,10 @@ impl App {
         let Some(ws) = self.ws() else { return };
         let path = ws.root.clone();
         self.chat.started_once = true;
-        self.chat.gen += 1;
+        self.chat.gen = self.next_chat_gen();
         self.chat.conn = Conn::Starting;
         let model = self.chat.model_override.clone();
+        let away = self.chat.out_of_sight.clone();
         let (bus, gen, cli) = (self.bus.clone(), self.chat.gen, self.cfg.cli.clone());
         std::thread::spawn(move || {
             let run = || -> Result<()> {
@@ -41,6 +42,7 @@ impl App {
                     model.as_deref(),
                     &bus,
                     gen,
+                    &away,
                 );
                 client.close();
                 result
@@ -95,6 +97,7 @@ impl App {
             }
             Update::Failure(why) => {
                 self.log(format!("{why:#}"));
+                self.chat.failed = true;
                 // These messages never reached the RPC client. Leave them editable,
                 // ahead of anything typed since, without resubmitting on reconnect.
                 for request in std::mem::take(&mut self.chat.waiting).into_iter().rev() {
@@ -222,7 +225,16 @@ fn watch(
     model: Option<&str>,
     bus: &Bus,
     gen: u64,
+    away: &AtomicBool,
 ) -> Result<()> {
+    // A chat out of sight takes its news without a frame for each piece.
+    let send = |m: Msg| {
+        if away.load(Ordering::Relaxed) {
+            bus.send_quiet(m)
+        } else {
+            bus.send(m)
+        }
+    };
     // As in chats.list, a live conversation without a saved index attaches by session id.
     let result;
     let id = if let Some(id) = chat.strip_prefix("live:") {
@@ -244,7 +256,7 @@ fn watch(
     let mut history = Vec::new();
     let (tx, rx) = mpsc::channel::<Request>();
     let mut tx = Some(tx);
-    let update = |u| bus.send(Msg::Holder(gen, u));
+    let update = |u| send(Msg::Holder(gen, u));
     loop {
         match stream.rx.recv_timeout(Duration::from_millis(25)) {
             Ok(Reply::Note { method, params }) => match method.as_str() {
@@ -256,7 +268,7 @@ fn watch(
                             if tx.is_some() {
                                 history.push(event);
                             } else {
-                                bus.send(Msg::Chat(gen, event));
+                                send(Msg::Chat(gen, event));
                             }
                         }
                     }
@@ -293,7 +305,7 @@ fn watch(
                 let mut result = client.call(method, params.clone());
                 if matches!(&result,Err(CallError::Rpc(e)) if e.kind==ErrorKind::SessionRetry) {
                     let text = prism_core::templates::message(None, "session_pending", &[]);
-                    bus.send(Msg::Chat(gen, Event::Note { text }));
+                    send(Msg::Chat(gen, Event::Note { text }));
                     std::thread::sleep(Duration::from_millis(200));
                     result = client.call(method, params.clone());
                 }

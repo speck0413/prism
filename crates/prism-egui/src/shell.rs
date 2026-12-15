@@ -590,7 +590,7 @@ impl App {
                     icon: Icon::ChatBubble,
                     name: format!("Open chat {title}"),
                     menu: false,
-                    state: Some(self.chat_row_state(true)),
+                    state: Some(self.chat_row_state("", true)),
                 },
             );
             if row.r.clicked() || row.more.clicked() {

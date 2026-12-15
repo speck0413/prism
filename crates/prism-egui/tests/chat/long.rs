@@ -679,7 +679,7 @@ fn project_and_chat_rows_show_running_and_needs_you() {
     let (_dir, mut h) = chat(2);
     let state = |h: &Harness<'static, App>| {
         let rows = h.state().tree_rows();
-        (rows[0].1.clone(), h.state().chat_row_state(true).word())
+        (rows[0].1.clone(), h.state().chat_row_state("", true).word())
     };
     h.step();
     assert_eq!(state(&h), ("Idle".to_string(), "Idle"));
@@ -702,4 +702,48 @@ fn project_and_chat_rows_show_running_and_needs_you() {
     });
     h.step();
     assert_eq!(state(&h), ("Needs you".to_string(), "Needs you"));
+}
+
+#[test]
+fn a_chat_away_takes_its_own_events_out_of_sight() {
+    let (_dir, mut h) = chat(2);
+    let app = h.state_mut();
+    let gen = app.next_chat_gen();
+    app.chat.gen = gen;
+    app.reset_chat();
+    // Live (starting here), so it went away instead of being dropped; its holder client reads
+    // the flag and sends without a frame for each piece.
+    assert_eq!(app.away.len(), 1);
+    assert!(app.away[0].is_away() && !app.chat.is_away());
+    let ask = Event::Ask {
+        id: "guard-1".into(),
+        text: "Stopped by a guard".into(),
+        choices: vec![],
+        option: None,
+    };
+    app.for_chat(gen, |a| a.on_chat_event(gen, ask));
+    assert_eq!(app.away[0].guard_reason(), Some("Stopped by a guard"));
+    assert!(app.chat.guard_reason().is_none() && app.chat.items.is_empty());
+    // A connection no chat has any more reaches nothing.
+    app.for_chat(gen + 100, |a| a.chat.notice("lost", true));
+    assert!(app.chat.items.is_empty());
+    assert_eq!(app.away[0].items.len(), 3);
+    app.show_away(0, None);
+    assert!(app.away.is_empty() && !app.chat.is_away());
+    assert_eq!(app.chat.guard_reason(), Some("Stopped by a guard"));
+}
+
+#[test]
+fn reopening_the_chat_on_screen_leaves_no_copy_away() {
+    let (_dir, mut h) = chat(2);
+    let app = h.state_mut();
+    let ws = app.ws().unwrap().clone();
+    let cfg = prism_core::config::Config::load(&ws).unwrap();
+    let mut topics = prism_core::topics::Topics::open(&ws, &cfg.topics, "claude", None).unwrap();
+    topics.message("plant tulips", prism_core::detached::now());
+    let id = topics.index.chat.clone();
+    app.chat.topics = Some(topics);
+    app.open_saved_chat_at(&id, None);
+    assert!(app.away.is_empty(), "the same chat is not kept twice");
+    assert_eq!(app.current_chat_id(), Some(id));
 }

@@ -14,6 +14,8 @@ use prism_core::stream::Event;
 use prism_core::words;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 mod actions;
 mod files;
@@ -179,7 +181,15 @@ pub struct ChatState {
     running: bool,
     /// The message actions (Edit, Resend, Branch, the handoff) and what they wait for.
     pub(crate) acts: actions::Acts,
+    /// The chat is away (another one is on screen); its holder client reads this too.
+    out_of_sight: Arc<AtomicBool>,
+    /// The last turn failed (the tree shows it red until the next message).
+    failed: bool,
 }
+
+/// How many chats can be away at once; past it the oldest one with nothing going on closes
+/// its viewer (its holder keeps running and replays when the chat is opened again).
+const MAX_AWAY: usize = 8;
 
 /// Picked messages, by position among the topic's messages (from 0).
 #[derive(Default)]
@@ -249,12 +259,38 @@ impl ChatState {
 
     fn working(&mut self) {
         self.held_limit = None;
+        self.failed = false;
         if !self.busy {
             self.busy_from = Some(std::time::Instant::now());
         }
         self.busy = true;
         self.last_event = Some(std::time::Instant::now());
     }
+    /// The saved chat this is, once it has one.
+    pub(crate) fn key(&self) -> Option<&str> {
+        self.topics.as_ref().map(|t| t.index.chat.as_str())
+    }
+
+    /// The last turn failed.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed
+    }
+
+    fn is_away(&self) -> bool {
+        self.out_of_sight.load(Ordering::Relaxed)
+    }
+
+    /// Something in it is going on or waits: it is not closed to make room.
+    fn needs_keeping(&self) -> bool {
+        self.busy
+            || self.failed
+            || self.open_cards() > 0
+            || self.held_limit.is_some()
+            || !self.waiting.is_empty()
+            || !self.files.is_empty()
+            || matches!(self.conn, Conn::Starting)
+    }
+
     /// How full the context is, in percent, when both numbers are known.
     pub fn context_percent(&self) -> Option<f64> {
         match (self.context_tokens, self.limit) {
@@ -476,7 +512,7 @@ impl App {
     /// `fresh`: a session of its own, the running ones stopped.
     fn start_remote_chat_as(&mut self, existing_only: bool, fresh: bool) {
         let Some(api) = self.api() else { return };
-        self.chat.gen += 1;
+        self.chat.gen = self.next_chat_gen();
         self.chat.conn = Conn::Starting;
         let (gen, bus) = (self.chat.gen, self.bus.clone());
         self.log("joining the chat on the other computer");
@@ -692,6 +728,7 @@ impl App {
                 c.cost += d.cost_usd;
 
                 let live = c.is_ready();
+                c.failed = d.model_rejected || d.is_error;
                 if d.model_rejected {
                     c.notice("Your account can't use this model. Pick another one in Settings under Models.", true);
                 } else if d.is_error {
@@ -856,7 +893,8 @@ impl App {
                 }
             }
             Event::Branched { chat, name } => {
-                if !remote && c.is_ready() && std::mem::take(&mut c.follow_branch) {
+                // A chat away stays away: its branch opens when the person goes back to it.
+                if !remote && !c.is_away() && c.is_ready() && std::mem::take(&mut c.follow_branch) {
                     let note = c.items.last().and_then(|i| {
                         if let Item::Notice { text, .. } = i {
                             Some(text.clone())
@@ -882,6 +920,7 @@ impl App {
                 }
             }
             Event::SandboxUnavailable { why } => {
+                c.failed = true;
                 c.running = false;
                 c.busy = false;
                 c.partial.clear();
@@ -894,6 +933,7 @@ impl App {
                 ));
             }
             Event::Error { message } => {
+                c.failed = true;
                 c.running = false;
                 c.busy = false;
                 c.partial.clear();
@@ -1238,13 +1278,99 @@ impl App {
         if let Conn::Ready(c) = &self.chat.conn {
             c.close();
         }
-        self.chat.gen += 1;
         // Words being typed stay in the box when a chat is opened or started.
+        let input = std::mem::take(&mut self.chat.input);
+        self.park_chat();
         self.chat = ChatState {
-            gen: self.chat.gen,
-            input: std::mem::take(&mut self.chat.input),
+            gen: self.next_chat_gen(),
+            input,
             ..ChatState::default()
         };
+    }
+
+    /// Close the local viewer of the chat on screen (its holder keeps running).
+    fn let_go(&mut self) {
+        if matches!(self.chat.conn, Conn::Local(_) | Conn::Starting) {
+            self.chat.conn = Conn::None;
+        }
+    }
+
+    /// A new connection number, unique in this window.
+    pub(crate) fn next_chat_gen(&mut self) -> u64 {
+        self.chat_gens += 1;
+        self.chat_gens
+    }
+
+    /// The chat on screen goes away when it is live here: it keeps its state and its holder
+    /// client, and keeps taking events out of sight. Otherwise it is dropped, as before.
+    fn park_chat(&mut self) {
+        if self.is_remote() || !matches!(self.chat.conn, Conn::Local(_) | Conn::Starting) {
+            return;
+        }
+        let c = std::mem::take(&mut self.chat);
+        c.out_of_sight.store(true, Ordering::Relaxed);
+        self.away.push(c);
+        while self.away.len() > MAX_AWAY {
+            let Some(i) = self.away.iter().position(|c| !c.needs_keeping()) else {
+                break;
+            };
+            self.away.remove(i);
+        }
+    }
+
+    /// Run `f` on the chat whose connection is `gen`: the one on screen, or one away, which is
+    /// on screen for the call only (nothing is drawn meanwhile). News of a connection no chat
+    /// has any more is dropped.
+    pub(crate) fn for_chat(&mut self, gen: u64, f: impl FnOnce(&mut App)) {
+        if gen == self.chat.gen {
+            return f(self);
+        }
+        let Some(i) = self.away.iter().position(|c| c.gen == gen) else {
+            return;
+        };
+        let mut c = self.away.remove(i);
+        std::mem::swap(&mut self.chat, &mut c);
+        f(self);
+        std::mem::swap(&mut self.chat, &mut c);
+        self.away.insert(i, c);
+    }
+
+    /// Put the chat away at `i` back on screen as it is now: what it took while away shows
+    /// once, as it came. `topic`: open it on that topic (when nothing runs in it).
+    fn show_away(&mut self, i: usize, topic: Option<&str>) {
+        let mut c = self.away.remove(i);
+        self.bus.chat_gen += 1;
+        let input = std::mem::take(&mut self.chat.input);
+        self.park_chat();
+        c.out_of_sight.store(false, Ordering::Relaxed);
+        if !input.is_empty() {
+            if !c.input.is_empty() {
+                c.input.push_str("\n\n");
+            }
+            c.input.push_str(&input);
+        }
+        self.chat = c;
+        if let Some(chat) = self.current_chat_id() {
+            self.remember_chat(&chat);
+        }
+        let pick = topic.filter(|id| {
+            self.chat.topics.as_mut().is_some_and(|t| {
+                t.reload() && t.index.thread(id).is_some() && t.pinned() != Some(*id)
+            })
+        });
+        if let Some(id) = pick {
+            if self.chat.is_busy() {
+                self.toast("Wait until the answer is finished, then switch topics.");
+            } else {
+                if let Some(t) = self.chat.topics.as_mut() {
+                    t.index.current = id.to_string();
+                    t.pin(Some(id));
+                }
+                self.read_blocks();
+                self.control(json!({"cmd":"refresh_topics","pin":id}));
+            }
+        }
+        self.show_main(crate::app::Main::Chat);
     }
 
     pub(crate) fn new_chat(&mut self) {
@@ -1272,6 +1398,12 @@ impl App {
     /// Reopen a saved chat on one topic (`None`: as it was, on Auto). A topic is chosen for the
     /// next messages, and the conversation shown is that topic's.
     pub(crate) fn open_saved_chat_at(&mut self, chat: &str, topic: Option<&str>) {
+        // A chat that is away comes back as it is, still live.
+        if self.current_chat_id().as_deref() != Some(chat) {
+            if let Some(i) = self.away.iter().position(|c| c.key() == Some(chat)) {
+                return self.show_away(i, topic);
+            }
+        }
         let Some(ws) = self.ws().cloned() else { return };
         let Ok(cfg) = prism_core::config::Config::load(&ws) else {
             return;
@@ -1293,6 +1425,10 @@ impl App {
             .topics
             .as_ref()
             .is_some_and(|t| t.pinned().is_some() && t.index.chat == chat);
+        if self.current_chat_id().as_deref() == Some(chat) {
+            // The same chat again (another topic): its viewer starts over, no copy goes away.
+            self.let_go();
+        }
         self.reset_chat();
         self.chat.topics = Some(topics);
         self.chat.restore_blocks = true;
@@ -1354,6 +1490,10 @@ impl App {
     }
 
     fn remember_chat(&mut self, chat: &str) {
+        // The window reopens on the chat on screen, not one taking events away.
+        if self.chat.is_away() {
+            return;
+        }
         let Some(ws) = self.ws() else { return };
         let key = ws.root.display().to_string();
         if self.settings.chats.get(&key).map(String::as_str) != Some(chat) {
@@ -1413,6 +1553,8 @@ impl App {
             return;
         };
         if !t.reload() {
+            // The chat on screen was deleted: nothing of it goes away.
+            self.let_go();
             return self.new_chat();
         }
         if let Some(pin) = t.pinned() {
