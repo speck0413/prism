@@ -139,8 +139,10 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         backend.as_ref(),
         &req,
         call.max_budget_usd,
-        |_| {},
+        // A build card tells its own writes from the person's by the agent's tool calls.
+        |e| crate::gitguard::observe(&ws.root, e),
     );
+    crate::gitguard::settle(&ws.root);
     // A run that was asked to stop does not record the killed call as a failure.
     crate::stop::checkpoint();
     result

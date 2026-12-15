@@ -436,6 +436,11 @@ pub fn run(
     opts: &Opts,
     log: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
+    // A new run edits the project: the person's own changes are committed first. A run that
+    // carries on (an answer, `--continue`) goes on with the files it already changed.
+    if !opts.cont && opts.choice.is_none() {
+        crate::gitguard::require_clean(&ws.root)?;
+    }
     run_under_lock(ws, setup, opts, log, &RunLock::take(ws)?)
 }
 
@@ -920,7 +925,9 @@ fn run_locked(
             let _ = std::fs::remove_file(report_path(ws));
             let env = [("PRISM_TESTS", report_path(ws).display().to_string())];
             crate::runstate::set_step(ws, "check");
-            let result = flow::run_check_env(ws, &cfg.sandbox, cmd, &logp, timeout, &env);
+            let result = crate::gitguard::busy(&ws.root, || {
+                flow::run_check_env(ws, &cfg.sandbox, cmd, &logp, timeout, &env)
+            });
             crate::runstate::set_step(ws, "build");
             let result = result?;
             if crate::stop::cancelled() {

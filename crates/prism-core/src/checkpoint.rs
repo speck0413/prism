@@ -94,7 +94,7 @@ fn check_id(id: &str) -> Result<()> {
 }
 
 /// The working tree as a commit (not on any branch), made with a private copy of the index.
-fn snapshot(root: &Path) -> Result<String> {
+pub(crate) fn snapshot(root: &Path) -> Result<String> {
     let dir = git(root, &["rev-parse", "--absolute-git-dir"], None)?;
     let dir = PathBuf::from(dir.trim());
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -190,7 +190,7 @@ pub fn begin(root: &Path, chat: &str, n: u64) -> Result<String> {
 }
 
 /// The files that differ between two commits (with `/` separators).
-fn changed_between(root: &Path, a: &str, b: &str) -> Result<Vec<(char, String)>> {
+pub(crate) fn changed_between(root: &Path, a: &str, b: &str) -> Result<Vec<(char, String)>> {
     let out = git(
         root,
         &[

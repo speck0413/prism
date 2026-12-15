@@ -107,6 +107,11 @@ pub trait Runner: Send {
     fn last_cost(&mut self) -> f64 {
         0.0
     }
+    /// Refuse ([`crate::gitguard::Uncommitted`]) while the project has changes nobody
+    /// committed: the person's, which a card must never undo or commit as its own.
+    fn require_clean(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// How a build ended.
@@ -312,6 +317,9 @@ fn build_cards(
         if queued {
             roll_in(ws, plan_id, r)?;
         }
+        // Nothing runs on changes nobody committed (the person edited between cards, or kept
+        // an edit made while a card ran): the build stops and asks them to commit first.
+        r.require_clean()?;
         let mut seen = 0;
         let next = edit(ws, plan_id, |p| {
             seen = p.reopens;
@@ -501,47 +509,6 @@ fn roll_in(ws: &Workspace, plan_id: &str, r: &mut dyn Runner) -> Result<()> {
     })
 }
 
-/// Throw away what a card changed in the project. Never a `reset --hard` of the whole tree: a
-/// project may track `.prism/` (the plan file holds every card's state), and a reset would take
-/// the cards that are done back to waiting.
-fn discard_changes(root: &std::path::Path) -> Result<()> {
-    let git = |args: &[&str]| -> Result<bool> {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .context("git could not be started")?;
-        if !out.status.success() && args[0] != "rev-parse" {
-            bail!(
-                "git {}: {}",
-                args[0],
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(out.status.success())
-    };
-    if git(&["rev-parse", "--verify", "-q", "HEAD"])? {
-        git(&["reset", "-q"])?;
-        git(&[
-            "checkout",
-            "-q",
-            "--",
-            ".",
-            ":(exclude).prism",
-            ":(exclude)plan",
-        ])?;
-    }
-    git(&[
-        "clean",
-        "-fdq",
-        "--",
-        ".",
-        ":(exclude).prism",
-        ":(exclude)plan",
-    ])
-    .map(|_| ())
-}
-
 // ---- the real runner --------------------------------------------------------------------
 
 /// The words of a card's run: what to build, and how a tester looks at it.
@@ -591,6 +558,8 @@ pub struct RealRunner {
     setup: crate::setup::Setup,
     cost: f64,
     base: String,
+    /// The card that runs: its start and the times Prism was writing.
+    watch: Option<crate::gitguard::Watch>,
 }
 
 impl RealRunner {
@@ -600,6 +569,7 @@ impl RealRunner {
             setup: crate::setup::Setup::load(ws)?,
             base: String::new(),
             cost: 0.0,
+            watch: None,
         })
     }
 
@@ -619,24 +589,8 @@ impl RealRunner {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 
-    fn root_has(&self, p: &str) -> bool {
-        self.ws.root.join(p).exists()
-    }
-
     fn ok(&self, args: &[&str]) -> bool {
         self.git(args).is_ok()
-    }
-
-    fn stage(&self) -> Result<()> {
-        // Not `add -- . :(exclude).prism`: git refuses a pathspec that names a path the project's
-        // own .gitignore hides (`.*` does), so Prism's folders are taken out afterwards.
-        self.git(&["add", "-A"])?;
-        for p in [".prism", "plan"] {
-            if self.root_has(p) {
-                let _ = self.git(&["reset", "-q", "--", p]);
-            }
-        }
-        Ok(())
     }
 
     fn build_base(&self, branch: &str) -> Result<String> {
@@ -683,6 +637,8 @@ impl Runner for RealRunner {
                 crate::templates::message(None, "build_subfolder", &[])
             );
         }
+        // The person's edits are committed by them, before anything is switched or run.
+        crate::gitguard::require_clean(&self.ws.root)?;
         let saved = format!("refs/prism/bases/{branch}");
         let existing = self.ok(&[
             "show-ref",
@@ -705,12 +661,9 @@ impl Runner for RealRunner {
                 self.git(&["checkout", "-q", "-b", branch])?;
             }
         }
-        // What was there before the build is committed first, so a discarded card never takes
-        // the person's own work with it.
-        self.stage()?;
-        if !self.ok(&["diff", "--cached", "--quiet"])
-            || !self.ok(&["rev-parse", "--verify", "HEAD"])
-        {
+        // A new repository gets an empty first commit to branch from; nothing is staged (the
+        // tree is clean), so nothing of the person's goes in.
+        if !self.ok(&["rev-parse", "--verify", "HEAD"]) {
             self.commit_all("Before the plan build")?;
         }
         if !existing {
@@ -749,6 +702,7 @@ impl Runner for RealRunner {
         };
         let mut log = |_: &str| {};
         self.cost = 0.0;
+        self.watch = Some(crate::gitguard::Watch::start(&self.ws.root)?);
         for _ in 0..4 {
             let out = run::run_under_lock(&self.ws, &self.setup, &opts, &mut log, run_lock)?;
             // The run checked the gate files up to its end; what is there now (with Prism's own
@@ -826,19 +780,20 @@ impl Runner for RealRunner {
     }
 
     fn changed_lines(&mut self) -> Result<u64> {
-        self.stage()?;
-        let s = self.git(&["diff", "--cached", "--numstat"])?;
-        Ok(s.lines()
-            .filter_map(|l| {
-                let mut f = l.split_whitespace();
-                Some(f.next()?.parse::<u64>().ok()? + f.next()?.parse::<u64>().ok()?)
-            })
-            .sum())
+        match &self.watch {
+            Some(w) => w.changed_lines(),
+            None => Ok(0),
+        }
     }
 
     fn commit(&mut self, card: &Ticket) -> Result<Commit> {
-        self.stage()?;
-        if self.ok(&["diff", "--cached", "--quiet"]) {
+        // Only what Prism changed during the card; an edit of the person's stays out (and
+        // uncommitted, so the build asks them before the next card).
+        let files = match self.watch.take() {
+            Some(w) => w.stage()?,
+            None => Vec::new(),
+        };
+        if files.is_empty() {
             let hash = self
                 .git(&["rev-parse", "--short", "HEAD"])
                 .unwrap_or_default()
@@ -849,7 +804,11 @@ impl Runner for RealRunner {
                 stat: "No change was needed.".into(),
             });
         }
-        self.commit_all(&format!("{} {}", card.id, card.title.trim()))?;
+        crate::gitguard::commit_paths(
+            &self.ws.root,
+            &files,
+            &format!("{} {}", card.id, card.title.trim()),
+        )?;
         let hash = self
             .git(&["rev-parse", "--short", "HEAD"])?
             .trim()
@@ -869,7 +828,15 @@ impl Runner for RealRunner {
 
     fn discard(&mut self) -> Result<()> {
         crate::runstate::RunState::clear(&self.ws);
-        discard_changes(&self.ws.root)
+        // Only Prism's own changes since the card started; the person's stay as they are.
+        if let Some(w) = self.watch.take() {
+            w.discard()?;
+        }
+        Ok(())
+    }
+
+    fn require_clean(&mut self) -> Result<()> {
+        crate::gitguard::require_clean(&self.ws.root)
     }
 
     fn split(&mut self, plan: &mut Plan, id: &str) -> Result<Vec<Ticket>> {
@@ -1025,37 +992,287 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn discarding_a_red_card_leaves_a_tracked_plan_file_alone() {
+    // ---- the person's edits: a real git project, Prism's writes made as an agent would ----
+
+    fn git_in(r: &std::path::Path, a: &[&str]) -> String {
+        let o = std::process::Command::new("git")
+            .args(a)
+            .current_dir(r)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{a:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// A committed project with a finished plan of one card.
+    fn project() -> (tempfile::TempDir, Workspace, String) {
         let d =
             tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
         let r = d.path();
-        let g = |a: &[&str]| {
-            let o = std::process::Command::new("git")
-                .args(a)
-                .current_dir(r)
-                .output()
-                .unwrap();
-            assert!(o.status.success(), "{a:?}");
-        };
-        g(&["init", "-q"]);
-        g(&["config", "user.name", "t"]);
-        g(&["config", "user.email", "t@t"]);
-        std::fs::create_dir_all(r.join(".prism/plans")).unwrap();
-        std::fs::write(r.join(".prism/plans/plan.json"), "all waiting").unwrap();
-        std::fs::write(r.join("a.py"), "1").unwrap();
-        g(&["add", "-A"]);
-        g(&["commit", "-q", "-m", "x"]);
-        std::fs::write(r.join(".prism/plans/plan.json"), "T00 done, T01 done").unwrap();
-        std::fs::write(r.join("a.py"), "2").unwrap();
-        std::fs::write(r.join("new.py"), "n").unwrap();
-        discard_changes(r).unwrap();
+        git_in(r, &["init", "-q", "-b", "main"]);
+        git_in(r, &["config", "user.name", "Person"]);
+        git_in(r, &["config", "user.email", "person@example.com"]);
+        std::fs::write(r.join("a.txt"), "one\n").unwrap();
+        std::fs::write(r.join("b.txt"), "two\n").unwrap();
+        git_in(r, &["add", "-A"]);
+        git_in(r, &["commit", "-q", "-m", "start"]);
+        crate::init::init(r).unwrap();
+        let ws = Workspace::at(r);
+        let mut p = Plan::new("a notes app");
+        p.tickets = vec![tk("T01", &[])];
+        p.save(&ws).unwrap();
+        let id = p.id.clone();
+        (d, ws, id)
+    }
+
+    /// The real runner's git side; each card's "agent" writes `src/<card>.txt` inside a tool
+    /// call, and the person may save a file in between.
+    struct Agent {
+        real: RealRunner,
+        red: Vec<String>,
+        /// (card, file, text): the person saves the file while that card runs.
+        person: Option<(String, String, String)>,
+        ran: Vec<String>,
+    }
+
+    impl Agent {
+        fn new(ws: &Workspace) -> Self {
+            Agent {
+                real: RealRunner::new(ws).unwrap(),
+                red: Vec::new(),
+                person: None,
+                ran: Vec::new(),
+            }
+        }
+    }
+
+    impl Runner for Agent {
+        fn prepare(&mut self, branch: &str) -> Result<()> {
+            self.real.prepare(branch)
+        }
+        fn run(&mut self, card: &Ticket, _: &Ctl, _: &RunLock) -> Result<Verdict> {
+            self.ran.push(card.id.clone());
+            let root = self.real.ws.root.clone();
+            self.real.watch = Some(crate::gitguard::Watch::start(&root)?);
+            let tool = |id: &str, open: bool| {
+                let e = if open {
+                    crate::stream::Event::ToolUse {
+                        id: id.into(),
+                        name: "Write".into(),
+                        input: serde_json::Value::Null,
+                    }
+                } else {
+                    crate::stream::Event::ToolResult {
+                        id: id.into(),
+                        is_error: false,
+                        preview: String::new(),
+                        chars: 0,
+                    }
+                };
+                crate::gitguard::observe(&root, &e);
+            };
+            tool("w", true);
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join(format!("src/{}.txt", card.id)), "agent\n").unwrap();
+            tool("w", false);
+            crate::gitguard::settle(&root);
+            // The person saves a file while the model thinks (a time no tool call covers).
+            let now = self.person.take_if(|(c, _, _)| *c == card.id);
+            if let Some((_, f, text)) = now {
+                std::fs::write(root.join(&f), text).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(root.join(&f))
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30))
+                    .unwrap();
+            }
+            Ok(if self.red.contains(&card.id) {
+                Verdict::Red("The check still fails.".into())
+            } else {
+                Verdict::Green("The check passed.".into())
+            })
+        }
+        fn changed_lines(&mut self) -> Result<u64> {
+            self.real.changed_lines()
+        }
+        fn commit(&mut self, card: &Ticket) -> Result<Commit> {
+            self.real.commit(card)
+        }
+        fn discard(&mut self) -> Result<()> {
+            self.real.discard()
+        }
+        fn split(&mut self, _: &mut Plan, _: &str) -> Result<Vec<Ticket>> {
+            Ok(Vec::new())
+        }
+        fn roll_in(&mut self, _: &mut Plan, _: &str) -> Result<RollIn> {
+            Ok(RollIn::default())
+        }
+        fn require_clean(&mut self) -> Result<()> {
+            self.real.require_clean()
+        }
+    }
+
+    fn refused(e: anyhow::Error) -> Vec<String> {
+        crate::gitguard::refusal(&e)
+            .unwrap_or_else(|| panic!("not a refusal: {e:#}"))
+            .files
+            .clone()
+    }
+
+    #[test]
+    fn a_build_with_uncommitted_changes_stops_before_doing_anything() {
+        type Dirty = fn(&std::path::Path);
+        let cases: [(&str, Dirty, &[&str]); 3] = [
+            (
+                "tracked",
+                |r| std::fs::write(r.join("a.txt"), "mine\n").unwrap(),
+                &["a.txt"],
+            ),
+            (
+                "untracked",
+                |r| std::fs::write(r.join("new.md"), "mine").unwrap(),
+                &["new.md"],
+            ),
+            (
+                "both",
+                |r| {
+                    std::fs::write(r.join("a.txt"), "mine\n").unwrap();
+                    std::fs::write(r.join("new.md"), "mine").unwrap();
+                },
+                &["a.txt", "new.md"],
+            ),
+        ];
+        for (what, dirty, files) in cases {
+            let (d, ws, id) = project();
+            let r = d.path();
+            dirty(r);
+            let head = git_in(r, &["rev-parse", "HEAD"]);
+            let mut agent = Agent::new(&ws);
+            let e = build(&ws, &id, &mut agent, &Ctl::quiet(), 300).unwrap_err();
+            assert_eq!(refused(e), files, "{what}");
+            assert!(agent.ran.is_empty(), "{what}: no card ran");
+            assert_eq!(git_in(r, &["rev-parse", "HEAD"]), head, "{what}");
+            assert_eq!(git_in(r, &["branch", "--show-current"]), "main", "{what}");
+            assert!(
+                git_in(r, &["branch", "--list", "prism/*"]).is_empty(),
+                "{what}"
+            );
+            if files.contains(&"a.txt") {
+                assert_eq!(std::fs::read_to_string(r.join("a.txt")).unwrap(), "mine\n");
+            }
+            if files.contains(&"new.md") {
+                assert_eq!(std::fs::read_to_string(r.join("new.md")).unwrap(), "mine");
+            }
+            assert_eq!(crate::gitguard::uncommitted(r).unwrap(), files, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_clean_project_builds_and_each_card_commits_only_its_own_files() {
+        let (d, ws, id) = project();
+        let r = d.path();
+        let mut agent = Agent::new(&ws);
         assert_eq!(
-            std::fs::read_to_string(r.join(".prism/plans/plan.json")).unwrap(),
-            "T00 done, T01 done"
+            build(&ws, &id, &mut agent, &Ctl::quiet(), 300).unwrap(),
+            End::Finished
         );
-        assert_eq!(std::fs::read_to_string(r.join("a.py")).unwrap(), "1");
-        assert!(!r.join("new.py").exists());
+        assert!(agent.ran.contains(&"T01".to_string()));
+        let shown = git_in(r, &["log", "--format=%s", "--name-only"]);
+        assert!(shown.contains("src/T01.txt"), "{shown}");
+        assert!(!shown.contains("Before the plan build"), "{shown}");
+        assert!(crate::gitguard::uncommitted(r).unwrap().is_empty());
+    }
+
+    #[test]
+    fn commit_my_changes_first_then_the_build_goes_on() {
+        let (d, ws, id) = project();
+        let r = d.path();
+        std::fs::write(r.join("a.txt"), "mine\n").unwrap();
+        std::fs::write(r.join("new.md"), "mine").unwrap();
+        let start = git_in(r, &["rev-parse", "HEAD"]);
+        let files = refused(build(&ws, &id, &mut Agent::new(&ws), &Ctl::quiet(), 300).unwrap_err());
+        crate::gitguard::commit_mine(r, &files, "Notes before the build").unwrap();
+        let mine = git_in(r, &["rev-parse", "HEAD"]);
+        assert_eq!(git_in(r, &["rev-parse", "HEAD~1"]), start);
+        assert_eq!(
+            git_in(r, &["log", "-1", "--format=%s|%an", &mine]),
+            "Notes before the build|Person"
+        );
+        let mut agent = Agent::new(&ws);
+        assert_eq!(
+            build(&ws, &id, &mut agent, &Ctl::quiet(), 300).unwrap(),
+            End::Finished
+        );
+        // The plan's branch starts at the person's own commit, which Prism did not change.
+        assert_eq!(git_in(r, &["merge-base", "HEAD", "main"]), mine);
+        assert_eq!(std::fs::read_to_string(r.join("new.md")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_failed_card_puts_back_only_prisms_writes_and_never_a_file_the_person_changed() {
+        let (d, ws, id) = project();
+        let r = d.path();
+        let mut agent = Agent::new(&ws);
+        agent.red = vec!["T01".into()];
+        agent.person = Some(("T01".into(), "b.txt".into(), "the person's edit\n".into()));
+        // T01 turns red and its write is put back; the person's save stays, and the build
+        // stops before the next card to ask them to commit it.
+        let e = build(&ws, &id, &mut agent, &Ctl::quiet(), 300).unwrap_err();
+        assert_eq!(refused(e), ["b.txt"]);
+        assert!(
+            !r.join("src/T01.txt").exists(),
+            "the card's own write is gone"
+        );
+        assert_eq!(
+            std::fs::read_to_string(r.join("b.txt")).unwrap(),
+            "the person's edit\n"
+        );
+        assert_eq!(status(&ws, &id, "T01"), Status::NeedsAttention);
+
+        // Retry: the card runs again only after the person committed; a second red run again
+        // leaves their next edit alone.
+        edit(&ws, &id, |p| p.stop_card("T01")).unwrap();
+        assert!(build(&ws, &id, &mut Agent::new(&ws), &Ctl::quiet(), 300).is_err());
+        crate::gitguard::commit_mine(r, &["b.txt".into()], "My edit").unwrap();
+        let mut again = Agent::new(&ws);
+        again.red = vec!["T01".into()];
+        again.person = Some(("T01".into(), "note.md".into(), "kept\n".into()));
+        let e = build(&ws, &id, &mut again, &Ctl::quiet(), 300).unwrap_err();
+        assert_eq!(refused(e), ["note.md"]);
+        assert_eq!(again.ran.last().map(String::as_str), Some("T01"));
+        assert_eq!(
+            std::fs::read_to_string(r.join("note.md")).unwrap(),
+            "kept\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(r.join("b.txt")).unwrap(),
+            "the person's edit\n"
+        );
+        assert!(!r.join("src/T01.txt").exists());
+    }
+
+    #[test]
+    fn a_green_card_never_commits_an_edit_the_person_made_meanwhile() {
+        let (d, ws, id) = project();
+        let r = d.path();
+        let mut agent = Agent::new(&ws);
+        agent.person = Some(("T01".into(), "b.txt".into(), "the person's edit\n".into()));
+        let e = build(&ws, &id, &mut agent, &Ctl::quiet(), 300).unwrap_err();
+        assert_eq!(refused(e), ["b.txt"]);
+        assert_eq!(status(&ws, &id, "T01"), Status::Done);
+        let card = Plan::load(&ws, &id).unwrap().card("T01").commit.clone();
+        let files = git_in(r, &["show", "--name-only", "--format=", &card]);
+        assert_eq!(files, "src/T01.txt");
+        assert_eq!(git_in(r, &["show", "HEAD:b.txt"]), "two");
+        assert_eq!(
+            std::fs::read_to_string(r.join("b.txt")).unwrap(),
+            "the person's edit\n"
+        );
     }
 
     #[test]
@@ -1726,20 +1943,24 @@ mod tests {
         git(&["add", "-A"]);
         git(&["commit", "-qm", "the project"]);
         let head = git(&["rev-parse", "HEAD"]);
-        // The person has a change that is not committed yet.
+        // The person has a change that is not committed yet: nothing is switched or committed.
         std::fs::write(root.join("notes.txt"), "mine").unwrap();
         crate::init::init(root).unwrap();
         let ws = Workspace::at(root);
         let mut r = RealRunner::new(&ws).unwrap();
+        let e = r.prepare("prism/plan-x").unwrap_err();
+        assert_eq!(crate::gitguard::refusal(&e).unwrap().files, ["notes.txt"]);
+        assert_eq!(git(&["rev-parse", "HEAD"]), head);
+        assert!(!git(&["rev-parse", "--abbrev-ref", "HEAD"]).starts_with("prism/"));
+        crate::gitguard::commit_mine(root, &["notes.txt".into()], "notes").unwrap();
+        let head = git(&["rev-parse", "HEAD"]);
         r.prepare("prism/plan-x").unwrap();
         assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"]), "prism/plan-x");
         assert_eq!(
-            git(&["rev-parse", "HEAD~1"]),
+            git(&["rev-parse", "HEAD"]),
             head,
             "the branch starts at the project's HEAD"
         );
-        assert_eq!(git(&["log", "-1", "--format=%s"]), "Before the plan build");
-        assert!(git(&["ls-files"]).contains("notes.txt"));
         assert!(
             !git(&["ls-files"]).contains(".prism"),
             "Prism's own files stay out"
@@ -1752,7 +1973,7 @@ mod tests {
 
         let base = git(&["rev-parse", "HEAD"]);
         std::fs::write(root.join("only-x"), "x").unwrap();
-        r.stage().unwrap();
+        git(&["add", "only-x"]);
         r.commit_all("first plan").unwrap();
         let x = git(&["rev-parse", "HEAD"]);
         let mut next = RealRunner::new(&ws).unwrap();
