@@ -3309,7 +3309,7 @@ const CHECK_LEVEL = {
 
 async function openSettings() {
   renderSettings();
-  if (rpc.up) await Promise.all([loadSettings(), loadRemote(), loadNotif(), loadFallback(), loadModelServers()]);
+  if (rpc.up) await Promise.all([loadSettings(), loadRemote(), loadNotif(), loadFallback(), loadModelServers(), loadDocModels()]);
 }
 // Reads overlap (opening Settings, Check again, a reconnect): only the newest one counts, so an
 // answer from before an install never stands for a check made after it.
@@ -3701,6 +3701,76 @@ function updatesSection() {
   }
   body.push(h('div', { class: 'app-actions' }, h('button', { class: 'ui-btn', type: 'button', disabled: updates.checking, 'data-updates': 'check', onclick: checkUpdates }, updates.checking ? 'Checking…' : 'Check for updates')));
   return section('updates', 'Harness updates', d ? (outdated.length ? `${outdated.length} out of date` : 'Checked') : '', settings.open.updates ?? false, body);
+}
+
+// Settings > Document models: the models that read scanned pages, page layout and tables, on the
+// computer that holds the projects. Each role shows default or custom, present or missing, and its
+// size; a missing one is downloaded only when the person presses Download (never on its own).
+const docm = { data: null, failed: false, busy: false, error: null, editing: null, draft: '', timer: 0 };
+const MB = (n) => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1e6))} MB`;
+async function loadDocModels() {
+  try { docm.data = await rpc.call('docmodels.get', {}); docm.failed = false; } catch (e) { if (e.link) return; docm.failed = true; }
+  clearTimeout(docm.timer);
+  // While a download runs, follow it once a second.
+  if (docm.data?.download?.running) docm.timer = setTimeout(() => { if (app.tab === 'settings') loadDocModels(); }, 1000);
+  if (app.tab === 'settings') renderSettings();
+}
+async function docmDo(method, params, failText) {
+  docm.busy = true; docm.error = null; renderSettings();
+  try { const r = await rpc.call(method, params); if (r.message) toast(r.message); }
+  catch (e) { if (!e.link) docm.error = { text: failText, details: e.message }; }
+  docm.busy = false;
+  await loadDocModels();
+}
+function docModelsSection() {
+  const d = docm.data;
+  if (docm.failed) return section('docmodels', 'Document models', '', settings.open.docmodels ?? false, [errorBox("The document models couldn't be read.")]);
+  // Not 'docmodels' yet: the closed placeholder must not decide whether the loaded section opens.
+  if (!d) return section('docmodels-wait', 'Document models', '', false, [h('div', { class: 'ui-skeleton' })]);
+  const dl = d.download || {};
+  const missing = d.roles.filter((r) => r.from === 'missing').length;
+  const body = [h('p', { class: 'ui-secondary' }, 'The models that read scanned pages, page layout and tables in attached documents, on the computer that holds your projects. Prism downloads them only when you press Download.')];
+  if (docm.error) body.push(errorBox(docm.error.text, docm.error.details));
+  if (dl.running) {
+    const who = d.roles.find((r) => r.role === dl.role);
+    body.push(h('div', { class: 'app-check', 'data-status': 'running', 'data-docm': 'progress' },
+      h('span', { class: 'app-check-text' }, `Downloading ${who ? who.name : 'models'}: ${MB(dl.done)}${dl.total ? ` of ${MB(dl.total)}` : ''}`),
+      dl.total ? h('progress', { max: dl.total, value: dl.done }) : null,
+      h('button', { class: 'ui-btn', type: 'button', 'data-docm': 'stop', onclick: () => docmDo('docmodels.stop', {}, "The download couldn't be stopped.") }, 'Stop')));
+  } else if (dl.error) {
+    body.push(h('div', { 'data-docm': 'failed' }, errorBox(dl.error)));
+  }
+  for (const r of d.roles) {
+    const here = r.from !== 'missing';
+    const status = here ? 'ok' : 'error';
+    const word = { custom: 'Your model', bundled: 'Installed with Prism', downloaded: 'Downloaded', missing: 'Missing' }[r.from];
+    const what = r.custom ? `Custom: ${r.custom}` : `Default: ${r.default}`;
+    const editing = docm.editing === r.role;
+    body.push(h('div', { class: 'app-check', 'data-status': status, 'data-docmodel': r.role },
+      h('span', { class: 'app-check-text' }, h('b', {}, r.name), ` · ${word}${r.size ? ` · ${MB(r.size)}` : ''}`),
+      h('span', { class: 'ui-secondary' }, `${r.purpose} ${what}`),
+      r.note ? h('span', { class: 'ui-secondary', 'data-docm': 'note' }, r.note) : null,
+      r.path ? h('details', {}, h('summary', {}, 'Details'), h('pre', {}, r.path)) : null,
+      editing ? h('form', { class: 'app-fields', 'data-docm': 'form', onsubmit: (e) => { e.preventDefault(); docm.editing = null; docmDo('docmodels.set', { role: r.role, value: docm.draft }, "That model couldn't be saved."); } },
+        h('div', { class: 'ui-field' }, h('label', { for: `docm-${r.role}` }, 'A model file on that computer, or a Hugging Face model'),
+          h('input', { id: `docm-${r.role}`, class: 'ui-input', value: docm.draft, placeholder: 'hf:owner/name/model.safetensors or /path/to/file', oninput: (e) => { docm.draft = e.target.value; } }),
+          h('span', { class: 'ui-secondary' }, 'A custom model is used as given, with no checksum.')),
+        h('div', { class: 'app-actions' },
+          h('button', { class: 'ui-btn ui-btn-primary', type: 'submit', disabled: docm.busy }, 'Save'),
+          h('button', { class: 'ui-btn', type: 'button', onclick: () => { docm.editing = null; renderSettings(); } }, 'Cancel'))) : null,
+      h('div', { class: 'app-actions' },
+        r.downloadable ? h('button', { class: 'ui-btn', type: 'button', disabled: docm.busy || dl.running, 'data-docm': 'download',
+          onclick: () => docmDo('docmodels.download', { role: r.role }, "The download couldn't start.") }, r.size ? `Download (${MB(r.size)})` : 'Download') : null,
+        editing ? null : h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'data-docm': 'custom', onclick: () => { docm.editing = r.role; docm.draft = r.custom || ''; renderSettings(); } }, 'Use my own model…'),
+        r.custom ? h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'data-docm': 'default', disabled: docm.busy,
+          onclick: () => docmDo('docmodels.set', { role: r.role, value: '' }, "The default couldn't be set.") }, 'Use the default') : null)));
+  }
+  if (d.missing_bytes > 0 && !dl.running) {
+    body.push(h('div', { class: 'app-actions' }, h('button', { class: 'ui-btn ui-btn-primary', type: 'button', 'data-docm': 'download-all', disabled: docm.busy,
+      onclick: () => docmDo('docmodels.download', {}, "The download couldn't start.") }, `Download the missing models (${MB(d.missing_bytes)})`)));
+  }
+  const sum = dl.running ? 'Downloading' : missing ? `${missing} missing` : 'Ready';
+  return section('docmodels', 'Document models', sum, settings.open.docmodels ?? (missing > 0 || !!dl.running), body);
 }
 
 function listSection(key) {
@@ -4326,13 +4396,13 @@ function renderSettings(force) {
   if (!force && ms.form && (ms.form.dirty || view.querySelector('form[data-ms=form]')?.contains(document.activeElement))) return;
   if (!app.project) {
     for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
-    setKids(view, h('div', { class: 'app-page' }, themeSetting(), remoteSection(), notifSection(), modelServersOnly(), harnessSection(), updatesSection(),
+    setKids(view, h('div', { class: 'app-page' }, themeSetting(), remoteSection(), notifSection(), modelServersOnly(), harnessSection(), updatesSection(), docModelsSection(),
       h('p', { class: 'ui-secondary' }, 'Pick a project on Home to see its settings.'),
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => show('home') }, 'Go to Home')));
     return;
   }
   for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
-  const kids = [themeSetting(), remoteSection(), notifSection(), harnessSection(), updatesSection()];
+  const kids = [themeSetting(), remoteSection(), notifSection(), harnessSection(), updatesSection(), docModelsSection()];
   if (settings.failed) kids.push(errorBox(settings.failed));
   else if (!settings.data) kids.push(h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
   else kids.push(checkupSection(), sizesSection(), modelsSection(), ...Object.keys(LISTS).map(listSection), userLevelNote());
@@ -5773,7 +5843,7 @@ rpc.onUp(async () => {
   if (chat.path) { loadChoices(); await join(); status(); }
   if (app.tab === 'runs') runsReconnected();
   if (app.tab === 'files' && files.path) openFiles();
-  if (app.tab === 'settings') { loadSettings(); loadRemote(); loadNotif(); loadFallback(); loadModelServers(); }
+  if (app.tab === 'settings') { loadSettings(); loadRemote(); loadNotif(); loadFallback(); loadModelServers(); loadDocModels(); }
   if (app.wantOpen) { const w = app.wantOpen; app.wantOpen = null; await openTarget(w); }
   if (app.wantShare) { const w = app.wantShare; app.wantShare = null; await takeShare(w); }
   if (app.tab === 'plan') { models.byPath.delete(plan.path); loadPlans(); }

@@ -11,7 +11,8 @@
 #   VIEWER_SHOTS=DIR   screenshots of the in-app viewer (default: $WEB_SHOTS/viewer)
 #   ACTS_SHOTS=DIR     screenshots of the message actions (default: $WEB_SHOTS/actions)
 #   MS_SHOTS=DIR       screenshots of Settings > Models > Model servers (default: $WEB_SHOTS/modelserver)
-#   WEB_E2E_ONLY=clean-install|main|remote|push|viewer|actions|modelserver|actions-ios  run one of the scripts
+#   DM_SHOTS=DIR       screenshots of Settings > Document models (default: $WEB_SHOTS/docmodels)
+#   WEB_E2E_ONLY=clean-install|main|remote|push|viewer|actions|modelserver|actions-ios|docmodels  run one of the scripts
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
@@ -135,7 +136,8 @@ export PRISM_BIN WEB_HOME="$work/home" WEB_ROOT="$work/root" WEB_SHOTS="${WEB_SH
 export REMOTE_SHOTS="${REMOTE_SHOTS:-$WEB_SHOTS/remote}" PUSH_SHOTS="${PUSH_SHOTS:-$WEB_SHOTS/push}" PUSH_ROOT="$work/proot"
 export VIEWER_SHOTS="${VIEWER_SHOTS:-$WEB_SHOTS/viewer}" ACTS_SHOTS="${ACTS_SHOTS:-$WEB_SHOTS/actions}" ACTS_ROOT="$work/aroot"
 export MS_SHOTS="${MS_SHOTS:-$WEB_SHOTS/modelserver}" MS_ROOT="$work/mroot" IOS_ROOT="$work/iroot"
-mkdir -p "$WEB_SHOTS" "$REMOTE_SHOTS" "$PUSH_SHOTS" "$VIEWER_SHOTS" "$ACTS_SHOTS" "$MS_SHOTS"
+export DM_SHOTS="${DM_SHOTS:-$WEB_SHOTS/docmodels}" DM_ROOT="$work/root" DM_WORK="$work"
+mkdir -p "$WEB_SHOTS" "$REMOTE_SHOTS" "$PUSH_SHOTS" "$VIEWER_SHOTS" "$ACTS_SHOTS" "$MS_SHOTS" "$DM_SHOTS"
 only="${WEB_E2E_ONLY:-}"
 if [ -z "$only" ] || [ "$only" = clean-install ]; then node "$here/clean-install.cjs"; fi
 if [ -z "$only" ] || [ "$only" = main ]; then node "$here/e2e.cjs"; fi
@@ -155,4 +157,5 @@ if [ -z "$only" ] || [ "$only" = actions-ios ]; then
   fi
 fi
 if [ -z "$only" ] || [ "$only" = modelserver ]; then node "$here/modelserver.cjs"; fi
+if [ -z "$only" ] || [ "$only" = docmodels ]; then node "$here/docmodels.cjs"; fi
 echo "screenshots: $WEB_SHOTS $REMOTE_SHOTS $PUSH_SHOTS $VIEWER_SHOTS"

@@ -371,6 +371,10 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "modelserver.remove" => modelserver_remove(c),
         "updates.check" => updates_check(c),
         "updates.run" => updates_run(c),
+        "docmodels.get" => docmodels_get(c),
+        "docmodels.set" => docmodels_set(c),
+        "docmodels.download" => docmodels_download(c),
+        "docmodels.stop" => docmodels_stop(c),
         other => Err(err(
             ErrorKind::UnknownMethod,
             format!("this prism has no method {other:?}"),
@@ -1947,6 +1951,42 @@ fn updates_run(c: &Call) -> Res {
         Ok(out) => Ok(json!({"ok": true, "output": out})),
         Err(out) => Ok(json!({"ok": false, "output": out})),
     }
+}
+
+// ---- document models (this computer's own: the user settings and model cache) ----
+
+fn docmodels_get(_c: &Call) -> Res {
+    serde_json::to_value(prism_core::docmodels::status()).map_err(internal)
+}
+
+fn doc_role(c: &Call) -> Result<prism_core::docmodels::Role, RpcError> {
+    let key = c.str("role")?;
+    prism_core::docmodels::Role::parse(key)
+        .ok_or_else(|| err(ErrorKind::BadParams, format!("{key:?} is not a model role")))
+}
+
+/// A custom model for a role: a file path or `hf:owner/name[@revision]/file`; empty for the
+/// default.
+fn docmodels_set(c: &Call) -> Res {
+    let role = doc_role(c)?;
+    let value = c.opt_str("value")?.unwrap_or("");
+    let message = prism_core::docmodels::set_custom(role, value).map_err(plain)?;
+    Ok(json!({ "message": message }))
+}
+
+/// Download what a role needs (every role without `role`): only when the person asks.
+fn docmodels_download(c: &Call) -> Res {
+    let roles = match c.opt_str("role")? {
+        Some(_) => vec![doc_role(c)?],
+        None => Vec::new(),
+    };
+    let message = prism_core::docmodels::start_download(&roles).map_err(plain)?;
+    Ok(json!({ "message": message }))
+}
+
+fn docmodels_stop(_c: &Call) -> Res {
+    prism_core::docmodels::stop_download();
+    Ok(json!({ "message": "Stopping the download." }))
 }
 
 fn fallback_get(c: &Call) -> Res {
