@@ -65,6 +65,10 @@ pub struct ModelRow {
 pub struct Settings {
     #[serde(default)]
     pub harnesses: Vec<String>,
+    /// "Harnesses I use": the other harnesses the person said they use (`[harnesses] used`);
+    /// only these are checked for sign-in.
+    #[serde(default)]
+    pub used_harnesses: Vec<String>,
     /// `prism.toml` as it is, as structured data.
     pub config: Value,
     pub show_models: bool,
@@ -139,6 +143,11 @@ pub fn read(ws: &Workspace) -> Result<Settings> {
     let answering = crate::words::answering(&config);
     let mut s = Settings {
         harnesses: crate::discovery::installed_names(&config),
+        used_harnesses: config
+            .used_harnesses()
+            .into_iter()
+            .map(String::from)
+            .collect(),
         config: structured,
         show_models: config.show_models(),
         model: config.model.clone(),
@@ -242,6 +251,16 @@ pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
                 "Model choices are now {}.",
                 if on { "shown" } else { "hidden" }
             ))
+        }
+        "harnesses_used" => {
+            let used: Vec<String> = value
+                .as_array()
+                .ok_or_else(|| anyhow!("harnesses_used is a list of names"))?
+                .iter()
+                .map(|v| v.as_str().unwrap_or_default().to_string())
+                .collect();
+            crate::harnessauth::set_used(&used)?;
+            Ok("Saved.".to_string())
         }
         "sandbox" => {
             let on = value

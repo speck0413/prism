@@ -241,6 +241,19 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
                     "sandbox",
                 ),
             ];
+            for k in prism_core::harnessauth::OTHERS {
+                let on = st.used_harnesses.iter().any(|u| u == k);
+                v.push(row(
+                    &format!(
+                        "I use {}: {}",
+                        prism_core::discovery::label(k),
+                        if on { "yes" } else { "no" }
+                    ),
+                    "Prism then checks that it is installed and signed in. Claude is always on."
+                        .to_string(),
+                    &format!("use:{k}"),
+                ));
+            }
             if st.show_models {
                 let auto = st.model == "auto";
                 // The real model: the newest of a family, a model of your own, or the id.
@@ -436,6 +449,7 @@ impl App {
                     Some("theme") => self.run_cmd(super::app::Cmd::ToggleTheme),
                     Some("sandbox") => self.setup_toggle_sandbox(),
                     Some("model") => self.setup_toggle_model_auto(),
+                    Some(k) if k.starts_with("use:") => self.setup_toggle_used(&k[4..]),
                     _ => self.setup_toggle_models(),
                 }
             }
@@ -465,6 +479,22 @@ impl App {
     pub(super) fn setup_toggle_models(&mut self) {
         let on = !self.setup.show_models();
         self.setup_set("show_models", on.into());
+    }
+
+    /// Add or drop one harness in "Harnesses I use".
+    fn setup_toggle_used(&mut self, key: &str) {
+        let mut used: Vec<String> = self
+            .setup
+            .settings
+            .as_ref()
+            .map(|s| s.used_harnesses.clone())
+            .unwrap_or_default();
+        if used.iter().any(|u| u == key) {
+            used.retain(|u| u != key);
+        } else {
+            used.push(key.to_string());
+        }
+        self.setup_set("harnesses_used", used.into());
     }
 
     /// Sandbox commands on or off.

@@ -2485,6 +2485,38 @@ fn print_model_servers() {
     }
 }
 
+/// `prism setup harnesses`: show, set or clear `[harnesses] used` in the user's settings file.
+pub fn setup_harnesses(list: Option<&str>, clear: bool) -> Result<()> {
+    use prism_core::harnessauth;
+    let used = if clear {
+        Vec::new()
+    } else if let Some(l) = list {
+        prism_core::fallback::parse_list(l)
+    } else {
+        let here = Workspace::at(prism_core::userprefs::prefs_dir());
+        let cfg = Config::load(&here)?;
+        let used = cfg.used_harnesses();
+        println!(
+            "Harnesses you use: Claude{}",
+            used.iter()
+                .map(|k| format!(", {}", prism_core::discovery::label(k)))
+                .collect::<String>()
+        );
+        println!(
+            "Set them with: prism setup harnesses \"{}\"  (or --clear for Claude only)",
+            harnessauth::OTHERS.join(", ")
+        );
+        return Ok(());
+    };
+    harnessauth::set_used(&used)?;
+    if used.is_empty() {
+        println!("Claude only: no other harness is checked.");
+    } else {
+        println!("Harnesses you use besides Claude: {}", used.join(", "));
+    }
+    Ok(())
+}
+
 /// `prism setup fallback`: show, set or clear `[fallback] order` in the user's settings file;
 /// with nothing given on a terminal, list the harnesses found here and ask for the order.
 pub fn setup_fallback(order: Option<&str>, clear: bool, show: bool) -> Result<()> {

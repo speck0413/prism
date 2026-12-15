@@ -85,6 +85,20 @@ SH
 chmod +x "$work/bin/tailscale" "$work/bin/fake-prompt"
 export PRISM_TAILSCALE="$work/bin/tailscale" PRISM_ELEVATE_WITH="$work/bin/fake-prompt" \
   FAKE_TS_LOG="$work/tailscale.log" FAKE_PROMPT_LOG="$work/prompt.log"
+# A fake codex for the sign-in check: `codex login status` answers from a file the test flips and
+# notes each call, so a Claude-only setup can be shown to run nothing.
+cat > "$work/bin/codex" <<'SH'
+#!/bin/sh
+echo "$@" >> "$FAKE_CODEX_LOG"
+if [ "$1 $2" = "login status" ]; then
+  [ "$(cat "$FAKE_CODEX_STATE" 2>/dev/null)" = out ] && { echo "Not logged in"; exit 1; }
+  echo "Logged in using ChatGPT"; exit 0
+fi
+exit 0
+SH
+chmod +x "$work/bin/codex"
+export PRISM_CODEX_BIN="$work/bin/codex" FAKE_CODEX_LOG="$work/codex.log" FAKE_CODEX_STATE="$work/codex.state"
+echo in > "$FAKE_CODEX_STATE"; : > "$FAKE_CODEX_LOG"
 # Never let a real claude on PATH take part.
 PATH=$(printf '%s' "$PATH" | tr ':' '\n' | while read -r d; do [ -e "$d/claude" ] || printf '%s:' "$d"; done)
 export PATH="${PATH%:}"

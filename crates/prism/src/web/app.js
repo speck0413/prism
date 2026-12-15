@@ -4180,6 +4180,16 @@ async function saveFallback(order) {
   }
   await loadFallback();
 }
+async function saveUsed(used) {
+  try {
+    await rpc.call('harnesses.used_set', { used });
+    fallback.error = null;
+  } catch (e) {
+    if (e.link) { toast('Reconnecting. Try again in a moment.'); return; }
+    fallback.error = { text: "The list of harnesses you use couldn't be saved.", details: e.message };
+  }
+  await loadFallback();
+}
 function harnessSection() {
   const d = fallback.data;
   const open = settings.open.harnesses ?? false;
@@ -4188,7 +4198,14 @@ function harnessSection() {
   const order = d.order || [];
   const byKey = Object.fromEntries((d.harnesses || []).map((x) => [x.key, x]));
   const words = (k) => (byKey[k] ? `${byKey[k].model} via ${byKey[k].harness}` : k);
-  const body = [h('div', { class: 'app-sub' }, 'Fallback order'),
+  const used = d.used || [];
+  const body = [h('div', { class: 'app-sub' }, 'Harnesses I use'),
+    h('p', { class: 'ui-secondary' }, "Claude is always on. Tick another harness and Prism also checks that it is installed and signed in. Left unticked, Prism never checks it. Your own setting, for every project."),
+    h('div', { class: 'app-items', 'data-used': 'list' }, (d.others || []).map((x) => h('label', { class: 'app-item', 'data-used-key': x.key },
+      h('input', { type: 'checkbox', checked: used.includes(x.key), 'aria-label': `I use ${x.name}`,
+        onchange: (ev) => saveUsed(ev.target.checked ? [...used, x.key] : used.filter((k) => k !== x.key)) }),
+      h('span', { class: 'app-item-name' }, x.name), h('span', { class: 'app-item-detail' }, x.installed ? 'Installed' : 'Not installed')))),
+    h('div', { class: 'app-sub' }, 'Fallback order'),
     h('p', { class: 'ui-secondary' }, "When a harness is out of tokens or can't be reached, Prism moves to the next one on this list. A chat asks you first; a run follows the list and logs it. Empty: no fallback. Your own setting, for every project.")];
   if (fallback.error) body.push(errorBox(fallback.error.text, fallback.error.details));
   if (!order.length) body.push(h('span', { class: 'ui-secondary', 'data-fallback': 'none' }, 'No fallback list.'));

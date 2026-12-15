@@ -208,6 +208,7 @@ pub fn run_for(
         )),
         None => {}
     }
+    out.extend(used_harness_lines(ws, &cfg, tool));
     if !ws.dir().is_dir() {
         out.push(line(
             Level::Problem,
@@ -233,6 +234,56 @@ pub fn run_for(
             say("check_check_missing", &[]),
             Some((Fix::SetCheck, "check_fix_check")),
         )),
+    }
+    out
+}
+
+/// One installed line and one sign-in line for each other harness the person said they use
+/// (`[harnesses] used`). A Claude-only setup gets none and runs no other program. `shown`: the
+/// harness whose installed line is already in the list.
+fn used_harness_lines(ws: &Workspace, cfg: &Config, shown: Option<Installer>) -> Vec<Line> {
+    use crate::harnessauth::{sign_in_command, status, Auth};
+    let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
+    let mut out = Vec::new();
+    for key in cfg.used_harnesses() {
+        let Some(tool) = installer(key).or(match key {
+            "agy" => Some(Installer {
+                key: "agy",
+                name: crate::agy::LABEL,
+                url: "",
+            }),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let found = crate::discovery::installed_for(cfg, key);
+        if !found {
+            out.push(Line {
+                level: Level::Problem,
+                text: tool.missing(),
+                fix: (!tool.url.is_empty())
+                    .then(|| (Fix::Install(tool), say("check_fix_install", &[]))),
+            });
+            continue;
+        }
+        if shown.is_none_or(|s| s.key != key) {
+            out.push(Line {
+                level: Level::Ok,
+                text: say("harness_installed", &[("name", tool.name)]),
+                fix: None,
+            });
+        }
+        let vars = [("name", tool.name), ("cmd", sign_in_command(key))];
+        let (level, key_text) = match status(cfg, key) {
+            Auth::SignedIn => (Level::Ok, "harness_signed_in"),
+            Auth::SignedOut => (Level::Problem, "harness_signed_out"),
+            Auth::Unknown => (Level::Warn, "harness_auth_unknown"),
+        };
+        out.push(Line {
+            level,
+            text: say(key_text, &vars),
+            fix: None,
+        });
     }
     out
 }
@@ -463,5 +514,59 @@ mod tests {
         // Auto is the project's own harness.
         let auto = run_for(&ws, Some("auto"), true, Some(true));
         assert_eq!(auto, run(&ws, true, Some(true)));
+    }
+
+    /// One test owns the harness program variables, so parallel tests never see them half set.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_harnesses_the_person_uses_are_checked() {
+        use crate::harnessauth::tests::fake;
+        let _g = crate::sandbox::FORCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let d = tempfile::tempdir().unwrap();
+        let mark = d.path().join("ran");
+        let spy = fake(
+            d.path(),
+            "codex",
+            &format!(
+                "touch {}; echo 'Logged in as me@example.com'; exit 0",
+                mark.display()
+            ),
+        );
+        std::env::set_var("PRISM_CODEX_BIN", &spy);
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        let some = |cfg: &str| Config::parse(cfg).unwrap();
+        // Claude only: nothing else is run or mentioned.
+        let lines = used_harness_lines(&ws, &some(""), None);
+        assert!(lines.is_empty() && !mark.exists());
+        // Signed in.
+        let cfg = some("[harnesses]\nused = [\"codex\"]\n");
+        let lines = used_harness_lines(&ws, &cfg, None);
+        assert!(mark.exists());
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.level == Level::Ok));
+        assert!(lines.iter().all(|l| !l.text.contains("example.com")));
+        // Signed out: red, with the CLI's own sign-in command.
+        let out = fake(d.path(), "codex", "echo 'Not logged in'; exit 1");
+        std::env::set_var("PRISM_CODEX_BIN", &out);
+        let lines = used_harness_lines(&ws, &cfg, installer("codex"));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].level, Level::Problem);
+        assert!(lines[0].text.contains("codex login"));
+        // Unknown: a warning that says it cannot check.
+        let weird = fake(d.path(), "codex", "exit 7");
+        std::env::set_var("PRISM_CODEX_BIN", &weird);
+        let lines = used_harness_lines(&ws, &cfg, None);
+        assert_eq!(lines[1].level, Level::Warn);
+        assert!(lines[1].text.contains("can't check"));
+        // Missing: needs installing, and nothing is run.
+        std::env::set_var("PRISM_CODEX_BIN", d.path().join("absent"));
+        let lines = used_harness_lines(&ws, &cfg, None);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].level, Level::Problem);
+        assert!(matches!(lines[0].fix, Some((Fix::Install(_), _))));
+        std::env::remove_var("PRISM_CODEX_BIN");
     }
 }

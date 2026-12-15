@@ -125,6 +125,9 @@ check_fix_install: How to install
 check_signed_in: You are signed in to Claude.
 check_signed_out: You are not signed in to Claude.
 check_fix_sign_in: Sign in
+harness_signed_in: You are signed in to {{name}}.
+harness_signed_out: You are not signed in to {{name}}. Sign in by running: {{cmd}}
+harness_auth_unknown: Prism can't check whether you are signed in to {{name}}. If a send fails, sign in by running: {{cmd}}
 check_folder_ok: This folder is set up for Prism.
 check_folder_missing: This folder is not set up yet.
 check_fix_set_up: Set up this folder

@@ -364,6 +364,7 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "push.forget" => push_forget(c),
         "fallback.get" => fallback_get(c),
         "fallback.set" => fallback_set(c),
+        "harnesses.used_set" => harnesses_used_set(c),
         "modelserver.get" => modelserver_get(c),
         "modelserver.test" => modelserver_test(c),
         "modelserver.save" => modelserver_save(c),
@@ -1942,6 +1943,12 @@ fn fallback_get(c: &Call) -> Res {
     let (ws, setup) = fallback_setup(c)?;
     Ok(json!({
         "order": setup.config.fallback.order,
+        "used": setup.config.harnesses.used,
+        "others": prism_core::harnessauth::OTHERS.map(|k| json!({
+            "key": k,
+            "name": prism_core::discovery::label(k),
+            "installed": prism_core::discovery::installed_for(&setup.config, k),
+        })),
         "harnesses": fallback::harnesses(&setup),
         "count": ws.as_ref().map(fallback::count),
     }))
@@ -1975,6 +1982,21 @@ fn fallback_set(c: &Call) -> Res {
         "order": order,
         "message": if order.is_empty() { "No fallback list.".to_string() } else { format!("Fallback order: {}", order.join(" → ")) },
     }))
+}
+
+/// Save "Harnesses I use" (the user's own settings; empty: Claude only, nothing else checked).
+fn harnesses_used_set(c: &Call) -> Res {
+    let used: Vec<String> = c
+        .params
+        .get("used")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err(ErrorKind::BadParams, "used is a list of names".to_string()))?
+        .iter()
+        .map(|v| v.as_str().unwrap_or_default().to_string())
+        .collect();
+    prism_core::harnessauth::set_used(&used)
+        .map_err(|e| err(ErrorKind::BadParams, format!("{e:#}")))?;
+    Ok(json!({ "used": used }))
 }
 
 /// Settings > Models > Model servers: the harnesses a server of your own can be given to (and why

@@ -1321,6 +1321,34 @@ impl App {
                 &prism_core::templates::message(None, "model_details_help", &[]),
             );
         });
+        let used: Vec<String> = self
+            .setup
+            .data
+            .as_ref()
+            .map(|d| d.used_harnesses.clone())
+            .unwrap_or_default();
+        section(ui, "Harnesses I use", |ui| {
+            help(
+                ui,
+                "Claude is always on. Tick another harness and Prism also checks that it is installed and signed in. Left unticked, Prism never checks it.",
+            );
+            for key in prism_core::harnessauth::OTHERS {
+                let mut on = used.iter().any(|u| u == key);
+                let name = prism_core::discovery::label(key);
+                if ui.checkbox(&mut on, name).changed() {
+                    let mut next: Vec<String> =
+                        used.iter().filter(|u| *u != key).cloned().collect();
+                    if on {
+                        next.push(key.to_string());
+                    }
+                    self.change(
+                        "Saved",
+                        move |api| api.settings_set("harnesses_used", &next.into()),
+                        "The list of harnesses you use couldn't be saved.",
+                    );
+                }
+            }
+        });
         let safety = self
             .setup
             .data

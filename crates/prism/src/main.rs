@@ -508,6 +508,15 @@ enum RemoteCommand {
 
 #[derive(Subcommand)]
 enum SetupCommand {
+    /// The other harnesses you use (codex, opencode, pi, agy), so Check setup tells you whether
+    /// each is installed and signed in. Claude is always on; nothing else is checked unless listed.
+    Harnesses {
+        /// The harnesses, e.g. "codex, pi"
+        list: Option<String>,
+        /// Claude only: no other harness is checked
+        #[arg(long)]
+        clear: bool,
+    },
     /// Where chats and runs go when a harness is out of tokens or unreachable (your own list;
     /// empty: no fallback). Asks when given nothing.
     Fallback {
@@ -761,6 +770,9 @@ fn main() -> Result<()> {
             check,
         }),
         Some(Command::Doctor) => commands::doctor(),
+        Some(Command::Setup(SetupCommand::Harnesses { list, clear })) => {
+            commands::setup_harnesses(list.as_deref(), clear)
+        }
         Some(Command::Setup(SetupCommand::Fallback { order, clear, show })) => {
             commands::setup_fallback(order.as_deref(), clear, show)
         }

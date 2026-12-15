@@ -51,6 +51,8 @@ pub struct Config {
     pub attachments: AttachmentsConfig,
     /// `[fallback]`: where a chat or run goes when its harness is unavailable (user file only).
     pub fallback: crate::fallback::FallbackConfig,
+    /// `[harnesses]`: which other harnesses this person says they use (user file only).
+    pub harnesses: crate::harnessauth::HarnessesConfig,
 }
 
 /// `[topics]`: topics in a long chat (see DESIGN.md, "Topics"). On by default; `enabled = false`
@@ -1003,6 +1005,7 @@ impl Default for Config {
             packs: PacksConfig::default(),
             attachments: AttachmentsConfig::default(),
             fallback: Default::default(),
+            harnesses: Default::default(),
         }
     }
 }

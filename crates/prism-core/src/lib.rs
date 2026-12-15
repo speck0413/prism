@@ -42,6 +42,7 @@ pub mod fingerprint;
 pub mod frontmatter;
 pub mod gate;
 pub mod gitguard;
+pub mod harnessauth;
 // Its only users are the Unix-only probe golden tests.
 pub mod cards;
 #[cfg(all(test, unix))]

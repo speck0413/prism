@@ -33,8 +33,8 @@ pub const PROTECTED_KEYS: [(&str, &str); 4] = [
 
 /// Tables only the user file may hold at all: `[remote]` (what this computer listens on),
 /// `[notify]` (which notifications this person's browsers get) and `[fallback]` (the person's own
-/// harnesses to fall back through).
-pub const PROTECTED_TABLES: [&str; 3] = ["remote", "notify", "fallback"];
+/// harnesses to fall back through) and `[harnesses]` (which harnesses this person uses).
+pub const PROTECTED_TABLES: [&str; 4] = ["remote", "notify", "fallback", "harnesses"];
 
 fn env(k: &str) -> Option<PathBuf> {
     std::env::var_os(k)

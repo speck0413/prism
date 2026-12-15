@@ -137,6 +137,29 @@ function check(cond, what) {
     await toSettings();
     await page.locator('details[data-sec=harnesses] summary').click();
     check(await page.locator('[data-fallback-add="open-cc"]').count() === 1, 'it can join the fallback order');
+    // Harnesses I use: off by default, saved in the user's file, and only a ticked one is checked.
+    const lines = async () => (await page.evaluate((p) => rpc.call('checkup', { path: p }), path.join(ROOT, 'ms'))).lines;
+    const calls = () => fs.readFileSync(process.env.FAKE_CODEX_LOG, 'utf8').split('\n').filter((l) => l.startsWith('login status')).length;
+    const tick = page.locator('[data-used-key=codex] input');
+    check(await tick.count() === 1 && !(await tick.isChecked()), 'Codex is not in "Harnesses I use" by default');
+    await lines();
+    check(calls() === 0 && !(await lines()).some((l) => /Codex/.test(l.text)), 'a Claude-only setup runs no other check');
+    await tick.check();
+    for (let i = 0; i < 100 && !fs.readFileSync(USER, 'utf8').includes('[harnesses]'); i++) await new Promise((r) => setTimeout(r, 100));
+    const saved = fs.readFileSync(USER, 'utf8');
+    check(saved.includes('[harnesses]') && /used\s*=\s*\[\s*"codex"\s*\]/.test(saved), 'the choice is in the user settings file: ' + JSON.stringify(saved.slice(-120)));
+    await page.evaluate(() => { fallback.data = null; return loadFallback(); });
+    await page.locator('[data-used-key=codex] input').waitFor();
+    check(await page.locator('[data-used-key=codex] input').isChecked(), 'the choice is read back from the host');
+    check((await lines()).some((l) => l.level === 'ok' && /signed in to Codex/.test(l.text)), 'a signed-in Codex shows as signed in');
+    fs.writeFileSync(process.env.FAKE_CODEX_STATE, 'out\n');
+    const red = (await lines()).find((l) => /not signed in to Codex/.test(l.text));
+    check(red && red.level === 'problem' && red.text.includes('codex login') && !JSON.stringify(red).includes('ChatGPT'), 'a signed-out Codex is red and names its own sign-in command');
+    await page.locator('[data-used-key=codex] input').uncheck();
+    for (let i = 0; i < 100 && fs.readFileSync(USER, 'utf8').includes('"codex"'); i++) await new Promise((r) => setTimeout(r, 100));
+    const before = calls();
+    await lines();
+    check(calls() === before && !fs.readFileSync(USER, 'utf8').includes('"codex"'), 'unticking stops the check');
     // Edit: the key stays unless asked; remove takes everything away.
     await sec.locator('[data-ms-edit=open-cc]').click();
     check(await form.locator('[data-ms=name]').isDisabled(), 'a name is not changed by Edit');
