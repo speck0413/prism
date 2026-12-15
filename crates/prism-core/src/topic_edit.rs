@@ -142,7 +142,7 @@ pub fn recent_turns(ws: &Workspace, chat: &str, topic: &str, budget: usize) -> (
     let mut turns: Vec<(String, String)> = read_blocks(ws, chat, topic)
         .into_iter()
         .filter_map(|b| match b {
-            Block::Turn { user, answer, .. } => Some((user, answer)),
+            Block::Turn { user, answer, .. } => Some((crate::modes::split_device(&user), answer)),
             Block::Note(_) => None,
         })
         .collect();
@@ -1146,6 +1146,24 @@ mod tests {
         // Not even room for the newest: it is cut.
         let (cut, older) = recent_turns(&ws, &c, "t1", 12);
         assert_eq!((cut.as_str(), older), ("User: thre …", true));
+    }
+
+    #[test]
+    fn recent_turns_leave_out_the_device_block_of_a_message() {
+        let (_d, ws, cfg) = setup();
+        let sent = crate::modes::with_device(
+            None,
+            Some(&crate::modes::Device {
+                width: 390,
+                height: 664,
+                ..Default::default()
+            }),
+            "one",
+        );
+        assert_ne!(sent, "one");
+        let c = chat(&ws, &cfg, &[("a", &[(sent.as_str(), "A1")])]);
+        let (recent, _) = recent_turns(&ws, &c, "t1", 10_000);
+        assert_eq!(recent, "User: one\n\nAssistant: A1");
     }
 
     fn file(ws: &Workspace, chat: &str, topic: &str) -> String {
