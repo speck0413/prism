@@ -75,13 +75,25 @@ pub fn set_used(used: &[String]) -> Result<()> {
 /// Run `program args`, return its exit code and the first `cap` bytes of what it printed, or
 /// `None` when it cannot start or does not finish in time.
 fn run(program: &str, args: &[&str], wait: Duration) -> Option<(i32, String)> {
-    let mut child = crate::shell::background_command(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    // "Text file busy" (ETXTBSY, 26 on Linux) is brief: another thread's fork can hold a
+    // just-written program open for writing until that child execs. Try again for a moment.
+    let mut tries = 0;
+    let mut child = loop {
+        match crate::shell::background_command(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    };
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
