@@ -182,7 +182,7 @@ impl Index {
         let path = Self::path(ws, &self.chat);
         std::fs::create_dir_all(path.parent().context("no folder")?)?;
         let _held = lock_chats(ws, &[&self.chat])?;
-        write_whole(&path, serde_json::to_string_pretty(self)?.as_bytes())?;
+        crate::statefile::write(&path, serde_json::to_string_pretty(self)?.as_bytes())?;
         Ok(())
     }
 
@@ -774,45 +774,31 @@ pub(crate) fn header(chat: &str, t: &Thread) -> String {
     )
 }
 
-/// Add one turn (`who` is `user` or `assistant`) to the thread's file and refresh its header
-/// (label, files). Plain text only: no tool calls or results.
-fn write_turn(
-    ws: &Workspace,
-    chat: &str,
-    t: &Thread,
-    who: &str,
-    text: &str,
-) -> std::io::Result<()> {
+/// Add turns (`who` is `user` or `assistant`, then the text) to the thread's file and refresh its
+/// header (label, files). Plain text only: no tool calls or results. A file that exists but cannot
+/// be read is an error and is left as it is: writing the turn alone would replace the whole
+/// conversation.
+fn write_turns(ws: &Workspace, chat: &str, t: &Thread, turns: &[(String, String)]) -> Result<()> {
     let path = topic_file(ws, chat, &t.id);
-    // The read and the write of the file under the chat's lock, as every edit of it is.
-    let _held = lock_chats(ws, &[chat]).map_err(std::io::Error::other)?;
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    // The read and the write of the file under the chat's lock, as every edit of it is. A file
+    // that cannot be read is never rewritten as if it were empty.
+    let _held = lock_chats(ws, &[chat])?;
+    let old = crate::statefile::read_text(&path)?.unwrap_or_default();
     let body = old.split_once(TURN_MARK).map_or("", |(_, b)| b);
     let mut out = format!("{}{body}", header(chat, t));
-    if !text.trim().is_empty() {
-        out.push_str(&format!("\n## {who}\n{}\n", text.trim_end()));
+    for (who, text) in turns {
+        if !text.trim().is_empty() {
+            out.push_str(&format!("\n## {who}\n{}\n", text.trim_end()));
+        }
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    write_whole(&path, out.as_bytes())
+    crate::statefile::write(&path, out.as_bytes())
 }
 
-/// Replace the file at `path` whole: written beside it under a name of this writer's own, then
-/// renamed over it, so a reader (or another writer) never sees half a file. Two writers that
-/// each read, change and write the same file can still lose one's change: the last rename wins.
+/// Replace the file at `path` whole (see [`crate::statefile::write`]: a temp file of this
+/// writer's own, synced, then renamed over it).
+#[allow(dead_code)]
 pub(crate) fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let name = path
-        .file_name()
-        .map_or_else(Default::default, |f| f.to_string_lossy().into_owned());
-    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    crate::statefile::write(path, bytes).map_err(|e| std::io::Error::other(format!("{e:#}")))
 }
 
 /// A topic's brief: the `[topics] brief` command's answer when one is set and answers, else the
@@ -1112,6 +1098,9 @@ pub struct Topics {
     /// The access line each thread's session last got: a changed one rides again, so the agent
     /// always knows the topics it may search ("we talked about ..." needs no `@`).
     told: std::collections::BTreeMap<String, String>,
+    /// Turns that could not be written to their topic's file yet (thread id, who, text): the next
+    /// write of that topic adds them first, so a file that is held for a moment loses nothing.
+    unsaved: Vec<(String, String, String)>,
 }
 
 fn k(tokens: u64) -> String {
@@ -1245,6 +1234,7 @@ impl Topics {
             judge,
             preset: None,
             told: Default::default(),
+            unsaved: Vec::new(),
         }
     }
 
@@ -1343,8 +1333,16 @@ impl Topics {
     }
 
     fn write_turn(&mut self, t: &Thread, who: &str, text: &str) {
-        if write_turn(&self.ws, &self.index.chat, t, who, text).is_err() {
-            self.save_failed();
+        self.unsaved.push((t.id.clone(), who.into(), text.into()));
+        let turns: Vec<(String, String)> = self
+            .unsaved
+            .iter()
+            .filter(|(id, ..)| *id == t.id)
+            .map(|(_, w, x)| (w.clone(), x.clone()))
+            .collect();
+        match write_turns(&self.ws, &self.index.chat, t, &turns) {
+            Ok(()) => self.unsaved.retain(|(id, ..)| *id != t.id),
+            Err(_) => self.save_failed(),
         }
     }
 
@@ -3057,6 +3055,68 @@ mod tests {
             .quiet
             .iter()
             .any(|n| n.contains("could not save this chat")));
+    }
+
+    /// A topic file that cannot be read for a moment (an antivirus or sync program holding it)
+    /// is never replaced by the turn alone: the turn waits and is written with the next one.
+    #[cfg(unix)]
+    #[test]
+    fn a_topic_file_that_cannot_be_read_keeps_its_history() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", None).unwrap();
+        for (i, m) in ["alpha question", "beta question", "gamma question"]
+            .iter()
+            .enumerate()
+        {
+            t.message(m, 10 + i as u64);
+            t.turn_done("s1", 500, &[], &format!("echo {m}"), 11 + i as u64);
+        }
+        let f = topic_file(&ws, &t.index.chat, "t1");
+        let before = std::fs::read_to_string(&f).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&f).is_ok() {
+            return; // a user that ignores permissions: nothing to show
+        }
+        t.message("delta question", 20);
+        let r = t.message("epsilon question", 22);
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            before,
+            "left as it was"
+        );
+        assert!(
+            r.quiet
+                .iter()
+                .any(|n| n.contains("could not save this chat")),
+            "{:?}",
+            r.quiet
+        );
+        // Readable again: the held turns are written, after the history.
+        t.turn_done("s1", 500, &[], "echo epsilon", 23);
+        let after = std::fs::read_to_string(&f).unwrap();
+        for m in ["alpha", "beta", "gamma", "delta", "epsilon"] {
+            assert!(
+                after.contains(&format!("## user\n{m} question\n")),
+                "{m}: {after}"
+            );
+        }
+        assert!(after.find("gamma").unwrap() < after.find("delta").unwrap());
+        assert!(after.ends_with("## assistant\necho epsilon\n"), "{after}");
+
+        // An edit (rewind, move, delete) stops with an error and changes nothing.
+        let before = std::fs::read_to_string(&f).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let ed = crate::topic_edit::Editor::new(&ws, &t.cfg);
+        assert!(ed.rewind(&t.index.chat, "t1", 0).is_err());
+        assert!(ed
+            .move_messages(&t.index.chat, "t1", &[0], crate::topic_edit::Target::Delete)
+            .is_err());
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), before);
     }
 
     #[test]

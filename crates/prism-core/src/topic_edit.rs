@@ -120,9 +120,19 @@ impl TurnMeta {
 
 /// The blocks of a topic file, oldest first. Headings are lines of their own (`## user`,
 /// `## assistant`, `## note`); an answer joins the message before it.
+/// For showing: a file that cannot be read shows as empty. Code that writes the topic back uses
+/// [`try_read_blocks`].
 pub fn read_blocks(ws: &Workspace, chat: &str, topic: &str) -> Vec<Block> {
-    let text = std::fs::read_to_string(topic_file(ws, chat, topic)).unwrap_or_default();
-    parse_blocks(text.split_once(TURN_MARK).map_or("", |(_, b)| b))
+    try_read_blocks(ws, chat, topic).unwrap_or_default()
+}
+
+/// The blocks of a topic file; a missing file has none. A file that exists and cannot be read is
+/// an error, so an edit never writes the topic back without what it could not read.
+pub fn try_read_blocks(ws: &Workspace, chat: &str, topic: &str) -> Result<Vec<Block>> {
+    let text = crate::statefile::read_text(&topic_file(ws, chat, topic))?.unwrap_or_default();
+    Ok(parse_blocks(
+        text.split_once(TURN_MARK).map_or("", |(_, b)| b),
+    ))
 }
 
 /// The latest answered turns of a topic, oldest first, as `User:` / `Assistant:` lines, that fit
@@ -322,9 +332,9 @@ impl<'a> Editor<'a> {
 
     /// Write `blocks` as the topic's file and bring the index in step: the person's messages,
     /// the count, and a brief written again.
-    fn write(&self, idx: &mut Index, topic: &str, blocks: &[Block]) {
+    fn write(&self, idx: &mut Index, topic: &str, blocks: &[Block]) -> Result<()> {
         let Some(t) = idx.threads.iter_mut().find(|t| t.id == topic) else {
-            return;
+            return Ok(());
         };
         let mut msgs: Vec<String> = turns(blocks)
             .filter_map(|b| match b {
@@ -345,18 +355,15 @@ impl<'a> Editor<'a> {
         };
         t.brief_at = t.turns;
         let path = topic_file(self.ws, &idx.chat, topic);
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         let t = t.clone();
-        let _ = crate::topics::write_whole(
+        crate::statefile::write(
             &path,
             format!("{}{}", header(&idx.chat, &t), join_blocks(blocks)).as_bytes(),
-        );
+        )
     }
 
-    fn blocks(&self, chat: &str, topic: &str) -> Vec<Block> {
-        read_blocks(self.ws, chat, topic)
+    fn blocks(&self, chat: &str, topic: &str) -> Result<Vec<Block>> {
+        try_read_blocks(self.ws, chat, topic)
     }
 
     fn new_chat_id(&self) -> String {
@@ -385,8 +392,8 @@ impl<'a> Editor<'a> {
         if first.as_deref() == Some(topic) && idx.name.is_empty() {
             idx.name = label.to_string();
         }
-        let blocks = self.blocks(chat, topic);
-        self.write(&mut idx, topic, &blocks);
+        let blocks = self.blocks(chat, topic)?;
+        self.write(&mut idx, topic, &blocks)?;
         idx.save(self.ws)
     }
 
@@ -430,7 +437,7 @@ impl<'a> Editor<'a> {
         let backend = backend_of(&idx);
         let id = add_thread(&mut idx, label.trim(), &backend);
         let blocks: Vec<Block> = Vec::new();
-        self.write(&mut idx, &id, &blocks);
+        self.write(&mut idx, &id, &blocks)?;
         idx.save(self.ws)?;
         Ok(id)
     }
@@ -468,7 +475,7 @@ impl<'a> Editor<'a> {
         if src.thread(topic).is_none() {
             bail!("no such topic");
         }
-        let blocks = self.blocks(chat, topic);
+        let blocks = self.blocks(chat, topic)?;
         let mut taken = Vec::new();
         let mut kept = Vec::new();
         let mut at = None;
@@ -529,9 +536,15 @@ impl<'a> Editor<'a> {
             self.note("topic_note_moved_out", count, &self.place(&didx, &dtopic))
         };
         kept.insert(at, note);
-        self.write(open.get(self.ws, chat)?, topic, &kept);
+        // Read where they go before the source changes, so a file that cannot be read stops the
+        // move with nothing changed.
+        let mut dest = if dchat.is_empty() {
+            Vec::new()
+        } else {
+            self.blocks(&dchat, &dtopic)?
+        };
+        self.write(open.get(self.ws, chat)?, topic, &kept)?;
         if !dchat.is_empty() {
-            let mut dest = self.blocks(&dchat, &dtopic);
             dest.push(self.note("topic_note_moved_in", count, &from_place));
             dest.extend(taken);
             let idx = open.get(self.ws, &dchat)?;
@@ -539,7 +552,7 @@ impl<'a> Editor<'a> {
                 t.moved_in = true;
                 t.last_used = t.last_used.max(now());
             }
-            self.write(idx, &dtopic, &dest);
+            self.write(idx, &dtopic, &dest)?;
         }
         open.save(self.ws)?;
         Ok(Done {
@@ -559,9 +572,9 @@ impl<'a> Editor<'a> {
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
         let a = idx.thread(from).cloned().context("no such topic")?;
         idx.thread(into).context("no such topic")?;
-        let mut dest = self.blocks(chat, into);
+        let mut dest = self.blocks(chat, into)?;
         let src: Vec<Block> = self
-            .blocks(chat, from)
+            .blocks(chat, from)?
             .into_iter()
             .filter(|b| matches!(b, Block::Turn { .. }))
             .collect();
@@ -579,7 +592,7 @@ impl<'a> Editor<'a> {
             b.moved_in |= count > 0;
             b.last_used = b.last_used.max(a.last_used);
         }
-        self.write(&mut idx, into, &dest);
+        self.write(&mut idx, into, &dest)?;
         remove_thread(&mut idx, from, Some(into));
         let _ = std::fs::remove_file(topic_file(self.ws, chat, from));
         idx.save(self.ws)?;
@@ -623,7 +636,7 @@ impl<'a> Editor<'a> {
 
     fn take_topic(&self, chat: &str, topic: &str, to: Target) -> Result<Done> {
         let _held = crate::topics::lock_chats(self.ws, &[chat])?;
-        let all: Vec<usize> = (0..turns(&self.blocks(chat, topic)).count()).collect();
+        let all: Vec<usize> = (0..turns(&self.blocks(chat, topic)?).count()).collect();
         let files = Index::load(self.ws, chat)
             .and_then(|i| i.thread(topic).map(|t| t.files.clone()))
             .unwrap_or_default();
@@ -656,8 +669,8 @@ impl<'a> Editor<'a> {
             if let Some(t) = idx.threads.iter_mut().find(|t| t.id == done.topic) {
                 t.files = files;
             }
-            let blocks = self.blocks(&done.chat, &done.topic);
-            self.write(&mut idx, &done.topic, &blocks);
+            let blocks = self.blocks(&done.chat, &done.topic)?;
+            self.write(&mut idx, &done.topic, &blocks)?;
             idx.save(self.ws)?;
         }
         self.delete_topic(chat, topic)?;
@@ -668,7 +681,7 @@ impl<'a> Editor<'a> {
     /// one empty topic (it no longer shows in the chat list).
     /// The turn `n` (from 0) of a topic: what the person wrote and its meta (when known).
     pub fn turn(&self, chat: &str, topic: &str, n: usize) -> Option<(String, Option<TurnMeta>)> {
-        turns(&self.blocks(chat, topic))
+        turns(&self.blocks(chat, topic).ok()?)
             .nth(n)
             .and_then(|b| match b {
                 Block::Turn { user, meta, .. } => Some((user.clone(), TurnMeta::parse(meta))),
@@ -684,7 +697,7 @@ impl<'a> Editor<'a> {
         let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
         let backend = idx.thread(topic).context("no such topic")?.backend.clone();
-        let blocks = self.blocks(chat, topic);
+        let blocks = self.blocks(chat, topic)?;
         let pos = blocks
             .iter()
             .enumerate()
@@ -715,7 +728,7 @@ impl<'a> Editor<'a> {
                 },
                 at: m.msg.clone(),
             });
-        self.write(&mut idx, topic, &kept);
+        self.write(&mut idx, topic, &kept)?;
         if let Some(t) = idx.threads.iter_mut().find(|t| t.id == topic) {
             t.session.clear();
             t.tokens = 0;
@@ -736,7 +749,7 @@ impl<'a> Editor<'a> {
         let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let src = Index::load(self.ws, chat).context("no such chat")?;
         let thread = src.thread(topic).context("no such topic")?.clone();
-        let blocks = self.blocks(chat, topic);
+        let blocks = self.blocks(chat, topic)?;
         let end = blocks
             .iter()
             .enumerate()
@@ -778,7 +791,7 @@ impl<'a> Editor<'a> {
             "branch_note",
             &[("place", &place), ("n", &(n + 1).to_string())],
         )));
-        self.write(&mut idx, "t1", &kept);
+        self.write(&mut idx, "t1", &kept)?;
         idx.save(self.ws)?;
         Ok(Done {
             count: n + 1,
@@ -794,7 +807,7 @@ impl<'a> Editor<'a> {
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
         idx.thread(topic).context("no such topic")?;
         let note = &safe_note(note);
-        let mut blocks = self.blocks(chat, topic);
+        let mut blocks = self.blocks(chat, topic)?;
         blocks.push(Block::Note(self.msg(
             "handoff_note_here",
             &[("note", note), ("note_break", "\n\n")],
@@ -805,7 +818,7 @@ impl<'a> Editor<'a> {
             "handoff-start",
             &[("note", note), ("path", &path.display().to_string())],
         );
-        self.write(&mut idx, topic, &blocks);
+        self.write(&mut idx, topic, &blocks)?;
         if let Some(t) = idx.threads.iter_mut().find(|t| t.id == topic) {
             t.session.clear();
             t.tokens = 0;
@@ -843,7 +856,7 @@ impl<'a> Editor<'a> {
             "handoff_note_new",
             &[("place", &place), ("note", note), ("note_break", "\n\n")],
         ))];
-        self.write(&mut idx, "t1", &blocks);
+        self.write(&mut idx, "t1", &blocks)?;
         idx.save(self.ws)?;
         Ok(Done {
             count: 0,
@@ -860,7 +873,7 @@ impl<'a> Editor<'a> {
         let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
         let topic = idx.current.clone();
-        let old = self.blocks(chat, &topic);
+        let old = self.blocks(chat, &topic)?;
         let unanswered = |b: &Block| {
             matches!(b, Block::Turn { user, answer, meta }
                 if !user.trim().is_empty() && answer.is_empty() && meta.is_empty())
