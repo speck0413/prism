@@ -112,10 +112,16 @@ impl AgyCli {
     }
 
     /// The one stream-json line agy reads: the system prompt rides in front of the first message
-    /// of a conversation (agy has no flag for it).
+    /// of a conversation (agy has no flag for it), marked as Prism's instructions so the model
+    /// does not take it for the person's words.
     fn input(spec: &CallSpec, prompt: &str) -> String {
         let text = if spec.resume.is_none() && !spec.system_prompt.trim().is_empty() {
-            format!("{}\n\n{prompt}", spec.system_prompt)
+            let marked = crate::templates::text(
+                Some(&spec.ws),
+                "instructions",
+                &[("instructions", spec.system_prompt.trim())],
+            );
+            format!("{}\n\n{prompt}", marked.trim())
         } else {
             prompt.to_string()
         };
@@ -687,7 +693,10 @@ mod tests {
         spec.tools.pop();
         let line: Value = serde_json::from_str(AgyCli::input(&spec, "hi").trim()).unwrap();
         assert_eq!(line["event"], "user");
-        assert_eq!(line["message"]["content"], "SYS\n\nhi");
+        assert_eq!(
+            line["message"]["content"],
+            "<instructions from=\"prism\">\nSYS\n</instructions>\n\nhi"
+        );
         spec.resume = Some("c1".into());
         let a = agy.args(&spec);
         let i = a.iter().position(|x| x == "--conversation").unwrap();

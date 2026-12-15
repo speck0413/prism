@@ -27,6 +27,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "mode-research",
         include_str!("defaults/prompts/mode-research.md"),
     ),
+    (
+        "instructions",
+        include_str!("defaults/prompts/instructions.md"),
+    ),
     ("mode-ask", include_str!("defaults/prompts/mode-ask.md")),
     ("mode-code", include_str!("defaults/prompts/mode-code.md")),
     ("messages", include_str!("defaults/prompts/messages.md")),

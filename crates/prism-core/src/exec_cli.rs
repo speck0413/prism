@@ -115,6 +115,12 @@ impl Backend for Cli {
             if !effort.is_empty() {
                 args.extend(["-c".into(), format!("model_reasoning_effort={effort:?}")])
             }
+            // Prism's prompt is Codex's developer instructions of a new thread (a resumed thread
+            // keeps them), not the person's words.
+            if s.resume.is_none() && !s.system_prompt.trim().is_empty() {
+                let text = toml::Value::String(s.system_prompt.clone());
+                args.extend(["-c".into(), format!("developer_instructions={text}")])
+            }
             if let Some(id) = &s.resume {
                 args.extend(["resume".into(), id.clone()])
             }
@@ -143,6 +149,16 @@ impl Backend for Cli {
             if let Some(id) = &s.resume {
                 args.extend(["--session".into(), id.clone()])
             }
+        }
+        // OpenCode adds the files its config names under `instructions` to its own system
+        // prompt: Prism's prompt is one of them, in the chat's scratch folder.
+        if h == "opencode" && !s.system_prompt.trim().is_empty() {
+            let file = tmp.dir().join("prism-instructions.md");
+            std::fs::write(&file, &s.system_prompt)?;
+            env.push((
+                "OPENCODE_CONFIG_CONTENT".into(),
+                json!({ "instructions": [file.display().to_string()] }).to_string(),
+            ));
         }
         let mut sandbox =
             crate::sandbox::AgentSandbox::resolve(&self.sandbox, &s.ws, &s.hide, &writable)
@@ -175,11 +191,8 @@ impl Backend for Cli {
             args.splice(1..1, images.iter().map(|p| flag(p)));
         }
         let (binary, argv) = sandbox.wrap(&discovery::binary(h), &args);
-        let mut input =
+        let input =
             crate::attachments::for_cli(&s.ws, &req.prompt, crate::attachments::Pictures::Flag);
-        if s.resume.is_none() && !s.system_prompt.is_empty() {
-            input = format!("{}\n\n{input}", s.system_prompt)
-        }
         let turn = engine::spawn_turn(ProcessSpec {
             ws: s.ws.clone(),
             backend: self.name.clone(),

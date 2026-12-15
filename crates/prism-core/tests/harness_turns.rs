@@ -216,6 +216,99 @@ fn chat_and_run_through_discovered_routes() {
     }
 }
 
+/// Prism's system prompt reaches Codex and OpenCode by their own instruction channels, never
+/// as the person's first message.
+#[test]
+fn the_system_prompt_goes_by_each_harness_own_instructions_not_the_message() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    for (h, key, out) in [
+        (
+            "codex",
+            "codex:swift",
+            r#"{"type":"thread.started","thread_id":"s1"}
+{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}
+{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":4}}"#,
+        ),
+        (
+            "opencode",
+            "opencode:cloud/claude-sonnet",
+            r#"{"type":"step_start","sessionID":"s1"}
+{"type":"text","part":{"text":"ok"}}
+{"type":"step_finish","part":{"reason":"stop","tokens":{"input":5,"output":4}}}"#,
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", tmp.path());
+        for key in [
+            "CODEX_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+        ] {
+            std::env::remove_var(key)
+        }
+        let ws = Workspace::at(tmp.path());
+        prism_core::init::init(tmp.path()).unwrap();
+        let bin = tmp.path().join(h);
+        let serve = r#"if [ "$1" = serve ]; then printf %s "$OPENCODE_CONFIG_CONTENT" > serve-config; echo "server listening on http://127.0.0.1:4096"; exec sleep 60; fi"#;
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n{serve}\nprintf '%s\\0' \"$@\" > argv\ncat > stdin\necho '{out}'\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var(format!("PRISM_{}_BIN", h.to_uppercase()), &bin);
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = false;
+        cfg.sandbox.fail_if_unavailable = false;
+        let setup = Setup::from_config(cfg);
+        let mut spec = setup.spec(
+            &ws,
+            Overrides {
+                model: Some(key),
+                tools: Some(&["Read".into()]),
+                ..Default::default()
+            },
+        );
+        spec.system_prompt = "SYS-MARKER \"quoted\"\nsecond line".into();
+        let backend = setup.backend(Some(&spec.backend)).unwrap();
+        let s = session::start(&backend, &SessionRequest { spec }).unwrap();
+        s.send("hi").unwrap();
+        while !matches!(
+            s.events().recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Done(_)
+        ) {}
+        let stdin = fs::read_to_string(tmp.path().join("stdin")).unwrap();
+        assert!(
+            stdin.contains("hi") && !stdin.contains("SYS-MARKER"),
+            "{h}: {stdin}"
+        );
+        if h == "codex" {
+            let argv = fs::read_to_string(tmp.path().join("argv")).unwrap();
+            let argv: Vec<&str> = argv.split('\0').collect();
+            let at = argv
+                .iter()
+                .position(|a| a.starts_with("developer_instructions="))
+                .unwrap_or_else(|| panic!("{argv:?}"));
+            assert_eq!(argv[at - 1], "-c");
+            let value: toml::Value = toml::from_str(argv[at]).unwrap();
+            assert_eq!(
+                value["developer_instructions"].as_str(),
+                Some("SYS-MARKER \"quoted\"\nsecond line")
+            );
+        } else {
+            let config = fs::read_to_string(tmp.path().join("serve-config")).unwrap();
+            let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+            let file = config["instructions"][0].as_str().unwrap();
+            assert!(fs::read_to_string(file).unwrap().starts_with("SYS-MARKER"));
+        }
+        s.close();
+    }
+}
+
 fn wait_until(ok: impl Fn() -> bool, what: &str) {
     let end = std::time::Instant::now() + Duration::from_secs(10);
     while !ok() {
