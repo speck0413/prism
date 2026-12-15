@@ -389,29 +389,49 @@ mod tests {
         );
     }
 
-    /// Several processes adding lines at once (threads with their own handles stand in) never
-    /// merge two lines into one.
+    /// Eight processes adding lines at once never merge two lines into one.
     #[test]
     fn lines_appended_at_once_never_merge() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("log.jsonl");
-        let line = format!("{{\"pad\":\"{}\"}}", "x".repeat(300));
-        let hs: Vec<_> = (0..8)
+        let children: Vec<_> = (0..8)
             .map(|_| {
-                let (p, line) = (p.clone(), line.clone());
-                std::thread::spawn(move || {
-                    for _ in 0..500 {
-                        append(&p, &line).unwrap();
-                    }
-                })
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "statefile::tests::append_many",
+                        "--ignored",
+                        "--test-threads=1",
+                    ])
+                    .env(MANY, &p)
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
             })
             .collect();
-        for h in hs {
-            h.join().unwrap();
+        for mut c in children {
+            assert!(c.wait().unwrap().success());
         }
         let text = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(text.lines().count(), 4000);
-        assert!(text.lines().all(|l| l == line));
+        assert_eq!(text.lines().count(), 8 * 500);
+        assert!(text.lines().all(|l| l == many_line()));
+    }
+
+    const MANY: &str = "PRISM_TEST_APPEND_MANY";
+
+    fn many_line() -> String {
+        format!("{{\"pad\":\"{}\"}}", "x".repeat(300))
+    }
+
+    /// Run by the test above, in each of its processes.
+    #[test]
+    #[ignore = "run by lines_appended_at_once_never_merge"]
+    fn append_many() {
+        if let Some(p) = std::env::var_os(MANY) {
+            for _ in 0..500 {
+                append(Path::new(&p), &many_line()).unwrap();
+            }
+        }
     }
 
     /// A disk that fills up part way through a line (a file-size limit in a child process stands
