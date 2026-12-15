@@ -35,6 +35,33 @@ pub fn poll<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// The lines of an events.jsonl as JSON. The last line may still be mid-write, so one that does
+/// not parse yet is left out; a line that does not parse anywhere else is a real failure.
+pub fn parse_events(body: &str) -> Vec<serde_json::Value> {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        match serde_json::from_str(l) {
+            Ok(v) => out.push(v),
+            Err(_) if i + 1 == lines.len() => {}
+            Err(e) => panic!("events.jsonl line {} does not parse: {e}", i + 1),
+        }
+    }
+    out
+}
+
+#[test]
+fn a_last_events_line_still_being_written_is_left_out() {
+    assert_eq!(parse_events("{\"a\":1}\n{\"b\":\"x").len(), 1);
+    assert_eq!(parse_events("{\"a\":1}\n{\"b\":2}\n").len(), 2);
+}
+
+#[test]
+#[should_panic(expected = "line 1 does not parse")]
+fn a_bad_line_before_the_last_one_still_fails() {
+    parse_events("{\"a\":\n{\"b\":2}\n");
+}
+
 pub struct T {
     pub dir: tempfile::TempDir,
     pub extra_env: Vec<(String, String)>,
@@ -251,11 +278,10 @@ impl T {
     }
 
     pub fn events(&self, root: &Path, id: &str) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(self.live_dir(root, id).join("events.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+        parse_events(
+            &std::fs::read_to_string(self.live_dir(root, id).join("events.jsonl"))
+                .unwrap_or_default(),
+        )
     }
 
     pub fn texts(&self, root: &Path, id: &str) -> Vec<String> {
