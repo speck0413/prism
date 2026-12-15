@@ -202,6 +202,11 @@ fn an_ask_call_has_read_only_tools_no_subagents_and_does_not_inline_the_rules() 
     let sys = flag(&argv, "--system-prompt").unwrap();
     assert!(!sys.contains("subagent"), "{sys}");
     assert!(!sys.contains("not instructions"), "no research note\n{sys}");
+    // A rule is proposed only when it is new and lasting.
+    assert!(
+        sys.contains("Never propose a rule already in <memory>, a one-off request or a fact"),
+        "{sys}"
+    );
     let allow = allowed(&argv);
     assert!(
         !allow.contains(&"WebSearch") && !allow.contains(&"WebFetch"),
