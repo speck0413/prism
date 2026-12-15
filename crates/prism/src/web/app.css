@@ -172,6 +172,7 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-need-task { flex: 1; min-width: 0; font: var(--ui-type-label); color: var(--ui-status-needs-you-fg); overflow-wrap: anywhere; }
 .app-need p { margin: 0; }
 .app-need-why { font: var(--ui-type-body); overflow-wrap: anywhere; }
+.app-commit-files ul { margin: var(--ui-space-1) 0 0; padding-left: var(--ui-space-4); font: var(--ui-type-mono, var(--ui-type-body)); overflow-wrap: anywhere; }
 .app-options { display: grid; gap: var(--ui-space-2); }
 .app-option { display: grid; gap: 2px; }
 .app-option .ui-btn { width: 100%; justify-content: center; white-space: normal; }

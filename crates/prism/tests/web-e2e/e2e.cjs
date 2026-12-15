@@ -595,8 +595,37 @@ let page;
     }
     k = nextShot();
     for (const n of [k, k + 1]) fs.writeFileSync(`${D}/reply.${n}`, 'Which bar do you mean?\\nSIGNAL: done');
-    await ask.fill('make the bar smaller');
-    await page.getByRole('button', { name: 'Start' }).click();
+    // The person has an edit and a new file nobody committed: the run does not start; the red
+    // card names the files and offers to commit them first (or Cancel).
+    {
+      const { execFileSync: ex } = require('child_process');
+      fs.writeFileSync(`${buildDir}/built`, 'my own edit\n');
+      fs.writeFileSync(`${buildDir}/notes.txt`, 'my notes\n');
+      await ask.fill('make the bar smaller');
+      await page.getByRole('button', { name: 'Start' }).click();
+      const card = page.getByRole('group', { name: 'Commit your changes first' });
+      await card.waitFor({ timeout: 20000 });
+      check(await card.evaluate((c) => c.dataset.status) === 'needsYou' && await card.getByText('Commit first', { exact: true }).isVisible(), 'the refusal is a red needs-you card named Commit first');
+      check(await card.getByText('The run did not start').isVisible(), 'the card says the run did not start');
+      const listed = await card.locator('li').allInnerTexts();
+      check(JSON.stringify(listed) === JSON.stringify(['built', 'notes.txt']), `the card lists exactly the uncommitted files (${listed})`);
+      check(await card.getByRole('textbox', { name: 'Commit message' }).inputValue() === "My changes before Prism's work", 'a commit message is offered');
+      await shot(page, 'runs-commit-first');
+      await card.getByRole('button', { name: 'Cancel' }).click();
+      await card.waitFor({ state: 'detached' });
+      check(nextShot() === k, 'Cancel starts nothing');
+      check(fs.readFileSync(`${buildDir}/built`, 'utf8') === 'my own edit\n' && ex('git', ['status', '--porcelain'], { cwd: buildDir }).toString().includes('notes.txt'), 'Cancel leaves the files as they are');
+      await page.getByRole('button', { name: 'Start' }).click();
+      await card.waitFor({ timeout: 20000 });
+      const box = card.getByRole('textbox', { name: 'Commit message' });
+      await box.fill('');
+      check(await card.getByRole('button', { name: 'Commit my changes first' }).isDisabled(), 'a commit needs a message');
+      await box.fill('My notes before the run');
+      await box.press('Enter');
+      await card.waitFor({ state: 'detached', timeout: 20000 });
+      const log = ex('git', ['log', '-1', '--format=%s', '--name-only'], { cwd: buildDir }).toString().trim().split('\n').filter(Boolean);
+      check(JSON.stringify(log) === JSON.stringify(['My notes before the run', 'built', 'notes.txt']), `Commit my changes first makes one commit of exactly those files (${log})`);
+    }
     await page.getByText('Nothing changed: the agent edited no file', { exact: false }).waitFor({ timeout: 40000 });
     const nothing = page.locator('.app-result');
     check(/Nothing changed/.test(await nothing.locator('.ui-status').innerText()) && !/Done/.test(await nothing.innerText()), 'a run that changed no file says Nothing changed, not Done');
@@ -1758,7 +1787,28 @@ let page;
     // The first card (Set up the tests) writes the project's check, which counts one test.
     fs.writeFileSync(`${D}/hook.${k0}`, `touch built; printf '%s\\n' 'test -f built || exit 1' '[ -n "$PRISM_TESTS" ] && echo "{\\"ran\\": 1, \\"skipped\\": 0}" > "$PRISM_TESTS"' 'exit 0' > prism-check.sh`);
     for (let i = 0; i < 40; i++) fs.writeFileSync(`${D}/reply.${k0 + i}`, 'SIGNAL: done made it');
-    await page.getByRole('button', { name: 'Build', exact: true }).click();
+    // The planning document is not committed: Build stops before anything starts, names it, and
+    // "Commit my changes first" commits exactly the files shown, then the build starts.
+    {
+      const { execFileSync: ex } = require('child_process');
+      const bdir = path.join(ROOT, 'build');
+      const head = ex('git', ['rev-parse', 'HEAD'], { cwd: bdir }).toString().trim();
+      const dirty = ex('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: bdir }).toString().split('\n')
+        .filter(Boolean).map((l) => l.slice(3)).filter((f) => !/^(\.prism|plan)(\/|$)/.test(f)).sort();
+      check(dirty.includes('docs/ROADMAP.md'), `the project has an uncommitted file (${dirty})`);
+      await page.getByRole('button', { name: 'Build', exact: true }).click();
+      const card = page.getByRole('group', { name: 'Commit your changes first' });
+      await card.waitFor({ timeout: 20000 });
+      check(await card.getByText('The build did not start').isVisible(), 'the card says the build did not start');
+      const listed = await card.locator('li').allInnerTexts();
+      check(JSON.stringify(listed) === JSON.stringify(dirty), `the card lists the uncommitted files (${listed})`);
+      check(nextShot() === k0 && ex('git', ['rev-parse', 'HEAD'], { cwd: bdir }).toString().trim() === head && !ex('git', ['branch'], { cwd: bdir }).toString().includes('prism/'), 'no card ran and git is untouched');
+      await shot(page, 'plan-commit-first');
+      await card.getByRole('button', { name: 'Commit my changes first' }).click();
+      await card.waitFor({ state: 'detached', timeout: 20000 });
+      const mine = ex('git', ['log', '--format=%s', '-1', head + '..HEAD', '--', 'docs/ROADMAP.md'], { cwd: bdir }).toString().trim();
+      check(mine === "My changes before Prism's work", `the person's files are their own commit (${mine})`);
+    }
     await page.locator('.app-buildbar').getByText(/Building: \d of \d cards done|The build is/).first().waitFor({ timeout: 20000 });
     await shot(page, 'plan-building');
     await page.locator('.app-plannotice').waitFor({ timeout: 90000 });

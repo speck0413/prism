@@ -45,6 +45,8 @@ pub fn call(root: &Path, method: &str, params: &Value) -> Res {
         "git.diff" => git_diff(root, text("file"), flag("full")),
         "git.log" => git_log(root),
         "git.show" => git_show(root, need("commit")?),
+        "git.uncommitted" => uncommitted(root),
+        "git.commit_mine" => commit_mine(root, params.get("files"), need("message")?),
         _ => Err(err(
             ErrorKind::BadParams,
             format!("{method} is not a file method"),
@@ -367,6 +369,54 @@ fn not_repo() -> RpcError {
 /// `git.status`: the working tree against the last commit, grouped as changed, new and
 /// deleted, with the lines added and removed of each file (`counts`: file to `[added, removed]`;
 /// a binary file has none).
+/// The person's changes that are not committed (what stops a build or run), and the commit
+/// message offered for them.
+pub fn uncommitted(root: &Path) -> Res {
+    let files = crate::gitguard::uncommitted(root)
+        .map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
+    let why = if files.is_empty() {
+        String::new()
+    } else {
+        crate::gitguard::Uncommitted {
+            files: files.clone(),
+        }
+        .to_string()
+    };
+    Ok(json!({ "files": files, "why": why, "message": crate::gitguard::default_message() }))
+}
+
+/// "Commit my changes first": one commit of exactly `files` (the list the person was shown)
+/// with their message.
+pub fn commit_mine(root: &Path, files: Option<&Value>, message: &str) -> Res {
+    let files: Vec<String> = files
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if files.is_empty() {
+        return Err(err(
+            ErrorKind::BadParams,
+            "`files` (the uncommitted files) is required",
+        ));
+    }
+    // Only files that really are uncommitted: never a path the page made up.
+    let now = crate::gitguard::uncommitted(root)
+        .map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
+    if let Some(f) = files.iter().find(|f| !now.contains(f)) {
+        return Err(err(
+            ErrorKind::BadParams,
+            format!("{f} has no uncommitted change"),
+        ));
+    }
+    let hash = crate::gitguard::commit_mine(root, &files, message)
+        .map_err(|e| err(ErrorKind::BadParams, format!("{e:#}")))?;
+    Ok(json!({ "commit": hash }))
+}
+
 pub fn git_status(root: &Path) -> Res {
     if !is_repo(root) {
         return Err(not_repo());

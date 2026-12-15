@@ -32,6 +32,8 @@ static BUSY: Mutex<BTreeSet<Key>> = Mutex::new(BTreeSet::new());
 struct Slot {
     ctl: Option<Arc<Ctl>>,
     end: Option<Result<End, String>>,
+    /// The build stopped on these uncommitted files (the person commits them first).
+    uncommitted: Vec<String>,
 }
 
 static BUILDS: Mutex<Option<HashMap<Key, Slot>>> = Mutex::new(None);
@@ -310,16 +312,19 @@ fn view(ws: &Workspace, p: &Plan) -> Value {
         Some(s) => (
             s.ctl.is_some(),
             s.ctl.as_ref().is_some_and(|c| c.stopping()),
-            s.end.clone(),
+            s.end.clone().map(|e| (e, s.uncommitted.clone())),
         ),
         None => (false, false, None),
     });
     let end = match end {
         None => Value::Null,
-        Some(Ok(End::Finished)) => json!({ "end": "finished" }),
-        Some(Ok(End::Stopped)) => json!({ "end": "stopped" }),
-        Some(Ok(End::NeedsYou)) => json!({ "end": "needs_you" }),
-        Some(Err(e)) => json!({ "end": "error", "error": e }),
+        Some((Ok(End::Finished), _)) => json!({ "end": "finished" }),
+        Some((Ok(End::Stopped), _)) => json!({ "end": "stopped" }),
+        Some((Ok(End::NeedsYou), _)) => json!({ "end": "needs_you" }),
+        Some((Err(e), files)) if !files.is_empty() => {
+            json!({ "end": "uncommitted", "error": e, "files": files })
+        }
+        Some((Err(e), _)) => json!({ "end": "error", "error": e }),
     };
     json!({
         "id": p.id,
@@ -801,6 +806,7 @@ fn start_build(ws: &Workspace, id: &str) -> Result<bool, RpcError> {
         }
         slot.ctl = Some(ctl.clone());
         slot.end = None;
+        slot.uncommitted.clear();
         true
     });
     if !fresh {
@@ -818,6 +824,11 @@ fn start_build(ws: &Workspace, id: &str) -> Result<bool, RpcError> {
         with_builds(|b| {
             let slot = b.entry(k).or_default();
             slot.ctl = None;
+            if let Err(e) = &r {
+                if let Some(u) = prism_core::gitguard::refusal(e) {
+                    slot.uncommitted = u.files.clone();
+                }
+            }
             slot.end = Some(r.map_err(|e| format!("{e:#}")));
         });
     });
@@ -829,6 +840,10 @@ pub fn build_start(ws: &Workspace, id: &str) -> Res {
     let p = load(ws, id)?;
     if p.finished.is_none() {
         return Err(err(ErrorKind::BadParams, "this plan is not done yet"));
+    }
+    // Nothing starts on the person's uncommitted changes (`git.commit_mine` commits them).
+    if let Err(e) = prism_core::gitguard::require_clean(&ws.root) {
+        return Err(err(ErrorKind::BadParams, format!("{e:#}")));
     }
     let started = start_build(ws, id)?;
     Ok(json!({ "started": started }))

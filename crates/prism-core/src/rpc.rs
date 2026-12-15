@@ -57,6 +57,8 @@ pub const METHODS: &[&str] = &[
     "git.diff",
     "git.log",
     "git.show",
+    "git.uncommitted",
+    "git.commit_mine",
     "plan.list",
     "plan.get",
     "plan.start",

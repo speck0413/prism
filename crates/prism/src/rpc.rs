@@ -332,6 +332,8 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "git.diff" => git_diff(c),
         "git.log" => git_log(c),
         "git.show" => git_show(c),
+        "git.uncommitted" => filesrpc::uncommitted(&c.ws()?.root),
+        "git.commit_mine" => git_commit_mine(c),
         "plan.list" => plan_list(c),
         "plan.get" => plan_get(c),
         "plan.start" => plan_start(c),
@@ -2152,6 +2154,10 @@ fn git_diff(c: &Call) -> Res {
 
 fn git_log(c: &Call) -> Res {
     filesrpc::git_log(&c.ws()?.root)
+}
+
+fn git_commit_mine(c: &Call) -> Res {
+    filesrpc::commit_mine(&c.ws()?.root, c.params.get("files"), c.str("message")?)
 }
 
 fn git_show(c: &Call) -> Res {

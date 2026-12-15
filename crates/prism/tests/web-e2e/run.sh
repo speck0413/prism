@@ -69,7 +69,7 @@ export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-${XDG_CACHE_HOME:-$
 export PRISM_CLAUDE_BIN="$work/bin/claude" PRISM_PI_BIN="$work/bin/pi" PRISM_TEST_DIR="$work/t" PRISM_NO_TMUX=1 \
   PRISM_STATE_DIR="$work/state" PRISM_LINK_DIR="$work/links" PRISM_TRUST_DIR="$work/trust" \
   PRISM_CATALOGUE_URL="file://$work/catalogue.json" XDG_CACHE_HOME="$work/cache" \
-  PRISM_CLAUDE_VERSIONS="$work/versions"
+  PRISM_CLAUDE_VERSIONS="$work/versions" FAKE_HOOK_TOOL=1
 # Never a real tailscale or a real password prompt: fakes that say who this computer is, log
 # what they were asked, and run nothing.
 cat > "$work/bin/tailscale" <<SH

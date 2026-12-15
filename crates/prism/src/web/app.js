@@ -3058,8 +3058,63 @@ function startNow() {
   const args = ['run', '--headless'];
   if (runs.check.trim()) args.push('--check', runs.check.trim());
   args.push(request);
-  runs.request = '';
-  beginRun(args);
+  // A new run starts only on committed files: the person commits theirs first, or cancels.
+  whenCommitted(runs.path, 'runs', () => { runs.request = ''; beginRun(args); });
+}
+
+// ---- uncommitted changes: a build or run never starts on them (never undone, never mixed in)
+const commitFirst = { path: null, where: '', files: [], message: '', then: null, busy: false, error: '' };
+function commitFirstShow() {
+  if (commitFirst.where === 'runs') { if (app.tab === 'runs') renderRuns(); } else if (app.tab === 'plan') renderPlan();
+}
+function askCommitFirst(path, where, files, message, then) {
+  Object.assign(commitFirst, { path, where, files, message: message || "My changes before Prism's work", then, busy: false, error: '' });
+  commitFirstShow();
+}
+async function whenCommitted(path, where, then) {
+  let r = null;
+  // A host without the check still refuses on its side; the start goes ahead here.
+  try { r = await rpc.call('git.uncommitted', { path }); } catch (e) { if (e.link) { toast('Reconnecting. Try again in a moment.'); return; } }
+  if (r && r.files && r.files.length) { askCommitFirst(path, where, r.files, r.message, then); return; }
+  commitFirst.path = null;
+  await then();
+}
+function cancelCommitFirst() { const where = commitFirst.where; commitFirst.path = null; commitFirst.where = where; commitFirstShow(); }
+async function commitMine() {
+  const c = commitFirst;
+  if (c.busy || !c.message.trim()) return;
+  c.busy = true; c.error = ''; commitFirstShow();
+  try {
+    await rpc.call('git.commit_mine', { path: c.path, files: c.files, message: c.message.trim() });
+  } catch (e) {
+    c.busy = false; c.error = `The commit did not work: ${e.message}`; commitFirstShow(); return;
+  }
+  const then = c.then;
+  c.path = null; c.busy = false; commitFirstShow();
+  if (then) await then();
+}
+function commitFirstCard(where) {
+  const c = commitFirst;
+  if (!c.path || c.where !== where) return null;
+  const n = c.files.length;
+  const go = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', id: 'commit-first', disabled: c.busy || !c.message.trim(), onclick: commitMine }, c.busy ? 'Committing…' : 'Commit my changes first');
+  const input = h('input', {
+    class: 'ui-input', type: 'text', id: 'commit-first-message', 'aria-label': 'Commit message', value: c.message, enterkeyhint: 'go', disabled: c.busy,
+    oninput: (e) => { c.message = e.target.value; go.disabled = !c.message.trim(); },
+    onkeydown: (e) => { if (e.key === 'Enter' && !e.isComposing && c.message.trim()) { e.preventDefault(); commitMine(); } },
+  });
+  const list = h('details', { class: 'app-commit-files' }, h('summary', {}, `${n} file${n === 1 ? '' : 's'} not committed`),
+    h('ul', {}, c.files.map((f) => h('li', {}, f))));
+  list.open = n <= 10;
+  return h('div', { class: 'ui-card app-need', id: 'commit-first-card', 'data-status': 'needsYou', role: 'group', 'aria-label': 'Commit your changes first' },
+    h('div', { class: 'app-card-top' },
+      h('span', { class: 'app-badge' }, icon('person'), 'Commit first'),
+      h('span', { class: 'app-need-task' }, where === 'runs' ? 'The run did not start' : 'The build did not start')),
+    h('p', { class: 'app-need-why' }, 'These files have changes that are not committed yet. Prism only works on committed files, so it never undoes your edits or mixes them into its own work.'),
+    list,
+    h('label', { class: 'ui-label', for: 'commit-first-message' }, 'Commit message'), input,
+    c.error ? h('p', { class: 'app-need-why', role: 'alert' }, c.error) : null,
+    h('div', { class: 'app-actions' }, go, h('button', { class: 'ui-btn', type: 'button', id: 'commit-first-cancel', disabled: c.busy, onclick: cancelCommitFirst }, 'Cancel')));
 }
 function answerNow(id, text) {
   const args = ['run', '--headless', '--continue', '--option', id];
@@ -3223,7 +3278,7 @@ function renderRuns() {
       rows.slice(0, runs.shown).map(callRow),
       more > 0 ? h('button', { class: 'ui-btn', type: 'button', onclick: () => { runs.shown += 25; renderRuns(); } }, `Show older (${more} more)`) : null);
   }
-  setKids(view, h('div', { class: 'app-page' }, needsYouCard(), runBox(), list));
+  setKids(view, h('div', { class: 'app-page' }, commitFirstCard('runs'), needsYouCard(), runBox(), list));
   renderRunning();
   const ta = $('#run-request');
   if (ta && ta.value) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight + 2, 160) + 'px'; }
@@ -4728,13 +4783,18 @@ function setCur(v) {
   plan.cur = v;
   clearTimeout(plan.poll);
   if ((v.busy && !plan.sending) || v.build.running) plan.poll = setTimeout(refreshPlan, v.build.running ? 1200 : 2000);
-  if (was && was.running && !v.build.running && v.build.last) plan.notice = buildEnd(v.build.last);
+  if (was && was.running && !v.build.running && v.build.last) {
+    plan.notice = buildEnd(v.build.last);
+    // It stopped before a card on files nobody committed (an edit made while it ran).
+    if (v.build.last.end === 'uncommitted') askCommitFirst(plan.path, 'plan', v.build.last.files, '', startBuild);
+  }
 }
 function buildEnd(last) {
   return {
     finished: 'The build is finished: every card is done.',
     stopped: 'The build is stopped. Resume build carries on from the first card that is not done.',
     needs_you: 'Some cards need you; the rest are built. Retry, reopen or hold the red ones, then resume.',
+    uncommitted: 'The build stopped before the next card: some files have changes nobody committed.',
     error: `The build could not run: ${last.error || ''}`,
   }[last.end] || '';
 }
@@ -5273,7 +5333,7 @@ function planBody() {
   const scroll = h('div', { class: 'app-planscroll', id: 'plan-scroll', onscroll: () => { plan.scrolled = Date.now(); } });
   if (plan.tab === 'conversation') scroll.append(h('div', { class: 'app-planlog' }, planMessages(p, false)));
   else scroll.append(...cardsView());
-  setKids(el, done, seg, plan.tab === 'cards' ? buildBar() : null, scroll);
+  setKids(el, done, seg, commitFirstCard('plan'), plan.tab === 'cards' ? buildBar() : null, scroll);
   scroll.scrollTop = pos;
   followBuild();
 }
@@ -5301,10 +5361,15 @@ function buildBar() {
 }
 async function startBuild() {
   plan.notice = '';
-  try {
-    await rpc.call('build.start', { path: plan.path, plan: plan.cur.id });
-  } catch (e) { planFailed(e, "The build couldn't start."); plan.notice = plan.error ? plan.error.text : ''; plan.error = null; }
-  await refreshPlan();
+  // The build starts only on committed files: the person commits theirs first, or cancels.
+  await whenCommitted(plan.path, 'plan', async () => {
+    try {
+      await rpc.call('build.start', { path: plan.path, plan: plan.cur.id });
+    } catch (e) { planFailed(e, "The build couldn't start."); plan.notice = plan.error ? plan.error.text : ''; plan.error = null; }
+    await refreshPlan();
+    const b = plan.cur && plan.cur.build;
+    if (b && !b.running && b.last && b.last.end === 'uncommitted' && !commitFirst.path) askCommitFirst(plan.path, 'plan', b.last.files, '', startBuild);
+  });
 }
 async function stopBuild(now) {
   if (now && !(await confirmIt('Stop the build now?', 'The card that is running stops and goes back to waiting. Resume build carries on later.', 'Stop now'))) return;
