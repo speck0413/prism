@@ -1430,6 +1430,17 @@ fn session_control(c: &Call) -> Res {
                 .map_err(retry)?;
             Ok(json!({ "ok": true }))
         }
+        // The chat's model (and effort) from its next message on, in order with the messages:
+        // the same as `session.model`, for a connection that sends its choices as controls.
+        "model" => {
+            let model = c.opt_str("model")?.unwrap_or("auto");
+            let effort = effort_param(c)?;
+            sessions::update_old_holder(&ws, &paths);
+            let (_lock, state) = accepting_input(&ws, &paths, &c.received, || c.starting())?;
+            require_choices(&state)?;
+            paths.set_model(model, effort).map_err(retry)?;
+            Ok(json!({ "ok": true }))
+        }
         "stop" => {
             let message = sessions::stop_in(&ws, c.session_id()?).map_err(internal)?;
             Ok(json!({ "ok": true, "message": message }))

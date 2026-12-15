@@ -2192,6 +2192,50 @@ fn the_effort_of_a_chat_is_set_in_order_with_its_messages() {
 }
 
 #[test]
+fn the_model_of_a_chat_is_set_as_a_control_in_order_with_its_messages() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path":p,"chat":"new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // An effort that is no level is refused; so is a model of the wrong type.
+    assert_eq!(
+        r.fail(
+            "session.control",
+            json!({"path":p,"id":id,"cmd":"model","model":"haiku","effort":"loud"})
+        )
+        .0,
+        "bad_params"
+    );
+    r.call(
+        "session.control",
+        json!({"path":p,"id":id,"cmd":"model","model":"haiku","effort":"low"}),
+    );
+    r.call(
+        "session.send",
+        json!({"path":p,"id":id,"text":"after","cid":"m-1"}),
+    );
+    let inbox = std::fs::read_to_string(t.live_dir(&t.proj(), &id).join("inbox.jsonl")).unwrap();
+    let lines: Vec<Value> = inbox
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let at = |f: &dyn Fn(&Value) -> bool| lines.iter().position(f).unwrap();
+    let set = at(&|l| l["set_model"]["model"] == "haiku");
+    assert_eq!(lines[set]["set_model"]["effort"], "low");
+    assert!(set < at(&|l| l["text"] == "after"), "{inbox}");
+    // Without a model it is Auto again.
+    r.call(
+        "session.control",
+        json!({"path":p,"id":id,"cmd":"model","model":"auto"}),
+    );
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    r.close();
+}
+
+#[test]
 fn a_draft_is_claimed_once_and_only_by_its_chat() {
     let t = T::new();
     let mut r = Rpc::open(&t);

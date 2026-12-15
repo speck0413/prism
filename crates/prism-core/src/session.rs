@@ -24,6 +24,9 @@ pub enum Cmd {
     /// The chat's effort level from its next message on (empty: the model's default), for a
     /// session whose holder runs on another machine.
     Effort(String),
+    /// The chat's model (`auto`, a family or a model of the host's own) and effort from its
+    /// next message on, for a session whose holder runs on another machine.
+    Model(String, Option<String>),
     /// A message with routing options for a session that routes on another machine; sessions
     /// that run here treat it as a plain `Send`.
     SendRouted(String, crate::modes::SendOpts),
@@ -66,6 +69,13 @@ impl SessionControl {
     /// The effort of a chat that runs on another machine, from its next message on.
     pub fn set_effort(&self, level: &str) -> bool {
         self.tx.send(Cmd::Effort(level.into())).is_ok()
+    }
+
+    /// The model (and effort) of a chat that runs on another machine, from its next message on.
+    pub fn set_model(&self, model: &str, effort: Option<&str>) -> bool {
+        self.tx
+            .send(Cmd::Model(model.into(), effort.map(String::from)))
+            .is_ok()
     }
 
     /// A message with routing options for a remote session.
@@ -240,7 +250,9 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                 return;
             }
             match mrx.recv() {
-                Ok(Msg::Cmd(Cmd::SandboxAnswer(..) | Cmd::Choose(..) | Cmd::Effort(..))) => {}
+                Ok(Msg::Cmd(
+                    Cmd::SandboxAnswer(..) | Cmd::Choose(..) | Cmd::Effort(..) | Cmd::Model(..),
+                )) => {}
                 Ok(Msg::Cmd(Cmd::Send(t) | Cmd::HolderSend(t) | Cmd::SendRouted(t, _))) => {
                     queue.push(t)
                 }

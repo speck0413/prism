@@ -757,13 +757,19 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
                         // A choice is tied to one question. Never retry an interrupt
                         // that might have reached the host and stopped its turn.
                         Err(CallError::Lost)
-                            if params["cmd"] == "choose" || params["cmd"] == "effort" =>
+                            if matches!(
+                                params["cmd"].as_str(),
+                                Some("choose" | "effort" | "model")
+                            ) =>
                         {
                             control = Some(params);
                             lost = true;
                         }
                         Err(CallError::Rpc(e))
-                            if params["cmd"] == "choose" || params["cmd"] == "effort" =>
+                            if matches!(
+                                params["cmd"].as_str(),
+                                Some("choose" | "effort" | "model")
+                            ) =>
                         {
                             let _ = w.events.send(Event::Error {
                                 message: client::clean(&e.message),
@@ -885,6 +891,10 @@ fn take_cmds(
             }
             Ok(Cmd::Effort(level)) => {
                 *control = Some(json!({"cmd":"effort", "level":level}));
+                return Gone::No;
+            }
+            Ok(Cmd::Model(model, effort)) => {
+                *control = Some(json!({"cmd":"model", "model":model, "effort":effort}));
                 return Gone::No;
             }
             Ok(Cmd::Close) => return Gone::Detach,
