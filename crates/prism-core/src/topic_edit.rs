@@ -881,6 +881,26 @@ impl<'a> Editor<'a> {
         // The messages at the end that have no answer (the one that was running, and any sent
         // after it that waited).
         let cut = old.iter().rev().take_while(|b| unanswered(b)).count();
+        // A holder writes a message into the record before it records the message as taken: one
+        // stopped in between leaves it both at the end of the record and untaken. Those first
+        // untaken messages that are the record's last unanswered ones are there already.
+        let tail: Vec<&str> = old[old.len() - cut..]
+            .iter()
+            .filter_map(|b| match b {
+                Block::Turn { user, .. } => Some(user.trim()),
+                Block::Note(_) => None,
+            })
+            .collect();
+        let known = (0..=tail.len().min(unsent.len()))
+            .rev()
+            .find(|&k| {
+                tail[tail.len() - k..]
+                    .iter()
+                    .zip(&unsent[..k])
+                    .all(|(a, b)| *a == b.trim())
+            })
+            .unwrap_or(0);
+        let unsent = &unsent[known..];
         if cut == 0 && unsent.iter().all(|u| u.trim().is_empty()) {
             return Ok(false);
         }
@@ -1513,5 +1533,29 @@ mod tests {
         // Opened again: nothing more to say.
         assert!(!ed.mark_unanswered(&c, &[], "cut off").unwrap());
         assert_eq!(read_blocks(&ws, &c, "t1").len(), 7);
+    }
+
+    /// A holder stopped after it wrote a message into the record but before it noted the
+    /// message as taken: the message is shown once, not twice.
+    #[test]
+    fn a_message_already_in_the_record_is_not_added_again() {
+        let (_d, ws, cfg) = setup();
+        let c = chat(
+            &ws,
+            &cfg,
+            &[("Main", &[("one", "answer one"), ("hang", "")])],
+        );
+        let ed = Editor::new(&ws, &cfg);
+        assert!(ed
+            .mark_unanswered(&c, &["hang".into(), "lost".into()], "cut off")
+            .unwrap());
+        let users: Vec<String> = read_blocks(&ws, &c, "t1")
+            .into_iter()
+            .filter_map(|b| match b {
+                Block::Turn { user, .. } => Some(user),
+                Block::Note(_) => None,
+            })
+            .collect();
+        assert_eq!(users, ["one", "hang", "lost"]);
     }
 }
