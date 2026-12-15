@@ -763,6 +763,15 @@ fn pump(
                 }
             }
         }
+        // A harness that reports no duration (Codex, OpenCode) gets the call's measured one.
+        let began = watch.turn_start.lock().ok().and_then(|t| *t);
+        for e in &mut events {
+            if let Event::Done(d) = e {
+                if d.duration_ms == 0 {
+                    d.duration_ms = began.map_or(0, |t| t.elapsed().as_millis() as u64);
+                }
+            }
+        }
         if let Some(price) = price {
             for e in &mut events {
                 if let Event::Done(d) = e {
@@ -803,6 +812,9 @@ fn pump(
                 });
             }
         }
+        // A size limit is there to stop a turn that keeps growing: one whose result came on the
+        // same line (Codex reports its usage only with it) has already finished, so it stands.
+        let finished = events.iter().any(|e| matches!(e, Event::Done(_)));
         for event in events {
             if let Some(live) = &live {
                 track(live, &event);
@@ -825,7 +837,9 @@ fn pump(
                     continue;
                 }
             }
-            let trip = tracker.observe(&event);
+            let trip = tracker
+                .observe(&event)
+                .filter(|t| !(finished && crate::guard::size_limit(t.rule)));
             ext.fire_event(&event);
             let _ = tx.send(event);
             if let Some(trip) = trip {
