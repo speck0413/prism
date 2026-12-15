@@ -332,6 +332,72 @@ async function firstMessage(page, text) {
     await hp.waitForFunction(() => rpc.up && rpc.ws !== window.__old && !chat.outbox.length, null, { timeout: 20000 });
     check(true, 'the page finds the dead socket, reconnects, and the action is delivered');
     await half.close();
+
+    // The Share sheet of the phone (manifest share_target): a multipart POST to /share. The service
+    // worker keeps it and the app asks which chat gets it; files become attachments and the text
+    // and link go in the message box. (iOS Safari has no share_target; Chromium does.)
+    const manifest = await (await fetch(`http://127.0.0.1:${port}/manifest.webmanifest`)).json();
+    check(manifest.share_target && manifest.share_target.action === '/share' && manifest.share_target.method === 'POST'
+      && manifest.share_target.enctype === 'multipart/form-data' && manifest.share_target.params.files[0].name === 'files', 'the manifest declares a share target that takes files by POST');
+    const sharer = await browser.newContext({ ...devices['Pixel 7'], colorScheme: 'light' });
+    const sp1 = await sharer.newPage();
+    await sp1.goto(`http://127.0.0.1:${port}/`);
+    await sp1.getByRole('button', { name: /^Open project garden/ }).click();
+    await sp1.getByRole('textbox', { name: 'Message' }).waitFor();
+    await sp1.evaluate(() => navigator.serviceWorker.ready);
+    await sp1.waitForFunction(() => !!navigator.serviceWorker.controller, null, { timeout: 10000 });
+    const share = (page, fields) => page.evaluate((fields) => {
+      const f = document.createElement('form');
+      f.method = 'post'; f.action = '/share'; f.enctype = 'multipart/form-data';
+      for (const [k, v] of Object.entries(fields.text)) { const i = document.createElement('input'); i.type = 'hidden'; i.name = k; i.value = v; f.append(i); }
+      const input = document.createElement('input');
+      input.type = 'file'; input.name = 'files'; input.multiple = true;
+      const dt = new DataTransfer();
+      for (const [name, type, body] of fields.files) dt.items.add(new File([body], name, { type }));
+      input.files = dt.files;
+      f.append(input);
+      document.body.append(f);
+      f.submit();
+    }, fields);
+    const files = [['notes.txt', 'text/plain', 'shared notes'], ['photo.png', 'image/png', 'png-ish']];
+    await share(sp1, { text: { title: 'A page', text: 'look at this', url: 'https://example.com/page' }, files });
+    const sheetEl = sp1.getByRole('dialog', { name: 'Send this to…' });
+    await sheetEl.waitFor({ timeout: 15000 });
+    check(sp1.url() === `http://127.0.0.1:${port}/`, 'the app drops the share id from the address');
+    const said = await sheetEl.textContent();
+    check(/notes\.txt, photo\.png/.test(said) && /look at this/.test(said), 'the sheet says what was shared');
+    const shareRows = await sheetEl.getByRole('menuitem').allTextContents();
+    check(shareRows[0].startsWith('New chat'), `the sheet offers New chat first (${shareRows.join(' | ')})`);
+    await shot(sp1, 'share-sheet');
+    await sheetEl.getByRole('menuitem', { name: /^New chat/ }).click();
+    const text = await sp1.getByRole('textbox', { name: 'Message' }).inputValue();
+    check(text === 'look at this\nhttps://example.com/page', `the text and link are in the message box, unsent (${JSON.stringify(text)})`);
+    await sp1.waitForFunction(() => chat.attach.length === 2 && chat.attach.every((a) => a.state === 'done'), null, { timeout: 15000 });
+    const chips = await sp1.locator('#attached .app-chip').allTextContents();
+    check(chips.some((c) => c.includes('notes.txt')) && chips.some((c) => c.includes('photo.png')), `both files are attachments of the draft (${chips.join(' | ')})`);
+    check(await sp1.evaluate(() => !chat.id && !document.querySelector('#transcript .app-msg.user')), 'nothing was sent: it is a draft');
+    await shot(sp1, 'share-draft');
+    // The share is gone from the phone once read, and a second share can pick an existing chat.
+    check(await sp1.evaluate(async () => (await (await caches.open('prism-share')).keys()).length === 0), 'a read share is removed from the phone');
+    await share(sp1, { text: { title: '', text: 'second one', url: '' }, files: [] });
+    await sheetEl.waitFor({ timeout: 15000 });
+    const existing = sheetEl.getByRole('menuitem').nth(1);
+    if (await existing.count()) {
+      await existing.click();
+      await sp1.waitForFunction(() => document.querySelector('#message').value.includes('second one'), null, { timeout: 15000 });
+      check(true, 'picking an existing chat puts the shared text in its message box');
+    } else {
+      await sheetEl.getByRole('menuitem', { name: /^New chat/ }).click();
+    }
+    await sharer.close();
+    // No worker took the POST (a browser with none): the server sends the app back and it says so.
+    const noWorker = await browser.newContext({ ...devices['Pixel 7'], serviceWorkers: 'block' });
+    const pp = await noWorker.newPage();
+    await pp.goto(`http://127.0.0.1:${port}/`);
+    await share(pp, { text: { title: 't', text: 'x', url: '' }, files });
+    await pp.locator('.ui-toast', { hasText: /share didn't reach Prism/ }).waitFor({ timeout: 15000 });
+    check(true, 'a share no service worker took is answered by the server and the app says so');
+    await noWorker.close();
   } finally {
     await browser.close();
     if (server) server.kill();

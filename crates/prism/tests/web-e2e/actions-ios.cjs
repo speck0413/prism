@@ -100,7 +100,7 @@ function check(cond, what) {
     await open(1);
     await acts.getByRole('menuitem', { name: /^Edit/ }).tap();
     await acts.waitFor({ state: 'hidden', timeout: 3000 });
-    check((await box.inputValue()) === 'two' && await page.locator('#editbar').isVisible(), 'a tap on Edit puts the message in the box with the edit bar');
+    check((await box.inputValue()) === 'two' && await page.locator('#editbar').isVisible(), `a tap on Edit puts the message in the box with the edit bar (${JSON.stringify(await box.inputValue())})`);
     await page.locator('#editbar').getByRole('button', { name: 'Cancel' }).tap();
     await box.fill('');
     // Resend: one tap, then the later ones are asked about.
@@ -180,6 +180,61 @@ function check(cond, what) {
     await acts.getByRole('menuitem', { name: /^Branch from here/ }).tap();
     await page.locator('.app-note', { hasText: /branch|Branch/ }).first().waitFor({ timeout: 20000 });
     check(true, 'a tap on Branch from here makes a new chat');
+
+    // An iPhone photo (HEIC) is turned into a JPEG by the browser before it is uploaded. This
+    // WebKit has no HEIC decoder, so the decode is a stand-in that draws a picture; the canvas,
+    // the JPEG, the upload and the chip are real.
+    const heic = await browser.newContext({ ...devices['iPhone 15'], colorScheme: 'light' });
+    await heic.addInitScript(() => {
+      const real = window.createImageBitmap.bind(window);
+      window.createImageBitmap = (blob, ...rest) => {
+        if (blob && /hei[cf]/.test(blob.type)) {
+          if (window.__heicBroken) return Promise.reject(new Error('no decoder'));
+          const c = document.createElement('canvas'); c.width = 64; c.height = 32;
+          const x = c.getContext('2d'); x.fillStyle = '#c33'; x.fillRect(0, 0, 64, 32);
+          return real(c);
+        }
+        return real(blob, ...rest);
+      };
+    });
+    const hp = await heic.newPage();
+    await hp.goto(`http://127.0.0.1:${port}/`);
+    await hp.getByRole('button', { name: /^Open project acts/ }).tap();
+    await hp.getByRole('textbox', { name: 'Message' }).waitFor();
+    await hp.locator('#file-input').setInputFiles({ name: 'IMG_0001.HEIC', mimeType: 'image/heic', buffer: Buffer.from('not really a photo') });
+    const chip = hp.locator('#attached .app-chip', { hasText: 'IMG_0001.jpg' });
+    await chip.waitFor({ timeout: 15000 });
+    await hp.waitForFunction(() => chat.attach.length === 1 && chat.attach[0].state === 'done', null, { timeout: 15000 });
+    const sent = await hp.evaluate(async () => {
+      const a = chat.attach[0];
+      const b = new Uint8Array(await a.file.arrayBuffer());
+      return { type: a.file.type, name: a.name, path: a.path, magic: [b[0], b[1]] };
+    });
+    check(sent.type === 'image/jpeg' && sent.magic[0] === 0xff && sent.magic[1] === 0xd8 && sent.name === 'IMG_0001.jpg' && /IMG_0001\.jpg$/.test(sent.path),
+      `a HEIC photo is converted to a JPEG in the browser and uploaded as one (${JSON.stringify(sent)})`);
+    check(!(await chip.getAttribute('class')).includes('failed'), 'the converted photo chip is not an error');
+    await heic.close();
+    if (process.platform !== 'darwin') {
+      // No decoder at all: the original goes up and the computer, which cannot read it either,
+      // says so on the chip, with how to share a JPEG.
+      const bare = await browser.newContext({ ...devices['iPhone 15'], colorScheme: 'light' });
+      await bare.addInitScript(() => { window.__heicBroken = true; });
+      await bare.addInitScript(() => {
+        const real = window.createImageBitmap.bind(window);
+        window.createImageBitmap = (blob, ...rest) => (blob && /hei[cf]/.test(blob.type) ? Promise.reject(new Error('no decoder')) : real(blob, ...rest));
+      });
+      const bp = await bare.newPage();
+      await bp.goto(`http://127.0.0.1:${port}/`);
+      await bp.getByRole('button', { name: /^Open project acts/ }).tap();
+      await bp.getByRole('textbox', { name: 'Message' }).waitFor();
+      await bp.locator('#file-input').setInputFiles({ name: 'IMG_0002.heic', mimeType: 'image/heic', buffer: Buffer.from('not really a photo') });
+      const bad = bp.locator('#attached .app-chip.failed', { hasText: 'IMG_0002.heic' });
+      await bad.waitFor({ timeout: 15000 });
+      check(/Can't read HEIC\. Share it as JPEG\./.test(await bad.textContent()), 'a HEIC photo that cannot be read says so on its chip and how to share a JPEG');
+      await bp.locator('.ui-toast', { hasText: /JPEG/ }).first().waitFor({ timeout: 5000 });
+      check(true, 'the message names the way out (Photos, Share, Options, Most Compatible)');
+      await bare.close();
+    }
   } finally {
     await browser.close();
     if (server) server.kill();

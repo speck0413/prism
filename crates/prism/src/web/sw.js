@@ -1,5 +1,5 @@
-// Prism's service worker: only notifications. It caches nothing (the page always comes from the
-// computer). A push carries {kind, title, body, url, tag}, encrypted end to end; tapping the
+// Prism's service worker: notifications, and the share target. It caches no page (the page always
+// comes from the computer); a share is held only until the app has read it. A push carries {kind, title, body, url, tag}, encrypted end to end; tapping the
 // notification opens `url` (a path of this app) in the app that is open, or opens the app.
 'use strict';
 
@@ -45,4 +45,46 @@ self.addEventListener('notificationclick', (e) => {
   e.notification.close();
   const done = openIt(target(e.notification.data && e.notification.data.url));
   try { e.waitUntil(done); } catch (x) { /* a test's synthetic event cannot wait */ }
+});
+
+// Share target: the phone's Share sheet sends a multipart POST to /share. The worker keeps the
+// files and text under a new id (nothing leaves the phone), and sends the app to /?share=<id>,
+// where the person picks the chat. The app deletes the share once it has read it; one it never
+// read (the app was closed) is removed by the next share after a day.
+const SHARES = 'prism-share';
+const SHARE_KEEP_MS = 24 * 60 * 60 * 1000;
+async function pruneShares(cache) {
+  for (const req of await cache.keys()) {
+    if (!req.url.endsWith('/meta')) continue;
+    try {
+      const meta = await (await cache.match(req)).json();
+      if (Date.now() - meta.at > SHARE_KEEP_MS) {
+        const base = req.url.slice(0, -'meta'.length);
+        for (const k of await cache.keys()) if (k.url.startsWith(base)) await cache.delete(k);
+      }
+    } catch (x) { await cache.delete(req); }
+  }
+}
+async function takeShare(request) {
+  const back = (id) => Response.redirect(`${self.location.origin}/?share=${id}`, 303);
+  try {
+    const form = await request.formData();
+    const id = (self.crypto.randomUUID ? self.crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2)).replace(/[^a-z0-9-]/gi, '');
+    const files = form.getAll('files').filter((f) => typeof f !== 'string' && f.size > 0);
+    const word = (k) => { const v = form.get(k); return typeof v === 'string' ? v : ''; };
+    const cache = await caches.open(SHARES);
+    await pruneShares(cache);
+    for (let i = 0; i < files.length; i++) {
+      await cache.put(`${self.location.origin}/__share/${id}/${i}`, new Response(files[i], { headers: { 'content-type': files[i].type || 'application/octet-stream' } }));
+    }
+    const meta = { at: Date.now(), title: word('title'), text: word('text'), url: word('url'), files: files.map((f) => ({ name: f.name, type: f.type })) };
+    await cache.put(`${self.location.origin}/__share/${id}/meta`, new Response(JSON.stringify(meta), { headers: { 'content-type': 'application/json' } }));
+    return back(id);
+  } catch (x) {
+    return back('lost');
+  }
+}
+self.addEventListener('fetch', (e) => {
+  const u = new URL(e.request.url);
+  if (e.request.method === 'POST' && u.origin === self.location.origin && u.pathname === '/share') e.respondWith(takeShare(e.request));
 });

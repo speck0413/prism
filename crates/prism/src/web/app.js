@@ -1849,11 +1849,47 @@ function attachDraw() {
   const box = $('#message');
   updateSend();
 }
+// An iPhone photo is HEIC, which the model cannot read. Safari (and so the phone's Home Screen app)
+// decodes it, so it is drawn to a canvas and sent as a JPEG. A browser that cannot decode it sends
+// the original, and the computer converts it where it can (a Mac) or says how to share a JPEG.
+const HEIC = /\.hei[cf]$/i;
+const isHeic = (file) => HEIC.test(file.name || '') || /^image\/hei[cf]/i.test(file.type || '');
+const HEIC_MAX_SIDE = 4096;
+async function heicToJpeg(file) {
+  let source;
+  try {
+    source = await createImageBitmap(file);
+  } catch (e) {
+    const url = URL.createObjectURL(file);
+    try {
+      source = await new Promise((ok, no) => { const img = new Image(); img.onload = () => ok(img); img.onerror = no; img.src = url; });
+    } finally { URL.revokeObjectURL(url); }
+  }
+  const w = source.naturalWidth || source.width;
+  const h = source.naturalHeight || source.height;
+  if (!w || !h) throw new Error('empty picture');
+  const k = Math.min(1, HEIC_MAX_SIDE / Math.max(w, h));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(w * k));
+  canvas.height = Math.max(1, Math.round(h * k));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+  if (source.close) source.close();
+  const blob = await new Promise((ok) => canvas.toBlob(ok, 'image/jpeg', 0.9));
+  if (!blob || !blob.size) throw new Error('no jpeg');
+  return new File([blob], (file.name || 'photo.heic').replace(HEIC, '') + '.jpg', { type: 'image/jpeg' });
+}
 async function attachFiles(list) {
   if (!chat.path) return;
   const gen = chat.gen;
-  for (const file of list) {
+  for (let file of list) {
     if (gen !== chat.gen) return;
+    if (isHeic(file)) {
+      try { file = await heicToJpeg(file); } catch (e) { /* sent as it is: the computer converts it or says how to share a JPEG */ }
+      if (gen !== chat.gen) return;
+    }
     const name = file.name || (file.type.startsWith('image/') ? `image.${(file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}` : 'file');
     if (file.size > MAX_UPLOAD) { toast(`${name} is over 20 MB.`); continue; }
     if (!file.size) { toast(`${name} is empty.`); continue; }
@@ -1875,7 +1911,7 @@ async function uploadOne(a, gen) {
   } catch (e) {
     if (gen !== chat.gen) return;
     a.state = 'error';
-    a.error = 'Failed';
+    a.error = isHeic(a.file) ? "Can't read HEIC. Share it as JPEG." : 'Failed';
     // A message waiting for this file stays in the box; the red chip says what to fix.
     if (chat.waiting) { chat.waiting = false; updateSend(); }
     toast(e.message && e.message !== 'Failed to fetch' ? e.message : `${a.name} couldn't be uploaded.`);
@@ -4118,6 +4154,75 @@ function harnessSection() {
   return section('harnesses', 'Harnesses', order.length ? order.join(' → ') : 'No fallback', open, body);
 }
 
+// ---- the phone's Share sheet: the service worker kept what was shared (see sw.js) and opened
+// the app at /?share=<id>. The person picks the chat; the files become attachments and the text
+// and link go in the message box, unsent.
+async function readShare(id) {
+  if (!/^[a-z0-9-]+$/i.test(id) || !window.caches) return null;
+  const cache = await caches.open('prism-share');
+  const metaRes = await cache.match(`/__share/${id}/meta`);
+  if (!metaRes) return null;
+  const meta = await metaRes.json();
+  const files = [];
+  for (let i = 0; i < (meta.files || []).length; i++) {
+    const r = await cache.match(`/__share/${id}/${i}`);
+    if (!r) continue;
+    const f = meta.files[i];
+    files.push(new File([await r.blob()], f.name || `shared-${i + 1}`, { type: f.type || '' }));
+  }
+  for (const k of await cache.keys()) if (k.url.includes(`/__share/${id}/`)) await cache.delete(k);
+  const text = [meta.text, meta.url].map((x) => (x || '').trim()).filter(Boolean);
+  // Many apps put the link in the text as well: it goes in once.
+  if (text.length === 2 && text[0].includes(text[1])) text.pop();
+  return { text: text.join('\n') || (meta.title || '').trim(), files };
+}
+async function takeShare(id) {
+  if (id === 'lost') { toast("That share didn't reach Prism. Open Prism, then share again."); return; }
+  let got = null;
+  try { got = await readShare(id); } catch (e) { /* said below */ }
+  if (!got || (!got.text && !got.files.length)) { toast("That share couldn't be read. Share it again."); return; }
+  shareSheet(got);
+}
+function shareSummary(got) {
+  const names = got.files.map((f) => f.name);
+  const parts = [];
+  if (names.length) parts.push(names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', '));
+  if (got.text) parts.push(got.text.length > 80 ? `${got.text.slice(0, 80)}…` : got.text);
+  return parts.join(' · ');
+}
+// Which project: the one you are in; with none, a list of projects first.
+async function shareSheet(got) {
+  const path = app.project;
+  const proj = app.projects.find((p) => p.path === path && !p.missing);
+  if (!proj) {
+    const rows = app.projects.filter((p) => !p.missing).map((p) => h('button', { class: 'ui-menu-item app-choice', type: 'button', role: 'menuitem',
+      onclick: () => { $('#share-sheet').close(); setProject(p.path); shareSheet(got); } }, h('span', { class: 'app-choice-main' }, h('span', {}, p.name))));
+    sheet('share-sheet', 'Send this to…', h('div', {}, h('p', { class: 'ui-secondary' }, shareSummary(got)),
+      rows.length ? h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Projects' }, rows) : h('p', { class: 'ui-secondary' }, 'Add a project on Home first.')));
+    return;
+  }
+  let chats = [];
+  try { chats = ((await rpc.call('chats', { path: proj.path })).chats || []).slice().sort((a, b) => b.last_used - a.last_used); } catch (e) { /* New chat still works */ }
+  const pick = async (c) => {
+    $('#share-sheet').close();
+    navShow(false);
+    if (c) await navChat(proj.path, c);
+    else { setProject(proj.path); if (app.tab !== 'chat') show('chat'); await openChat(); newChat(); }
+    if (got.text) {
+      const box = $('#message');
+      box.value = box.value.trim() ? `${box.value.trim()}\n${got.text}` : got.text;
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    if (got.files.length) await attachFiles(got.files);
+  };
+  const row = (label, cap, c, cls) => h('button', { class: 'ui-menu-item app-choice' + (cls ? ` ${cls}` : ''), type: 'button', role: 'menuitem', onclick: () => pick(c) },
+    h('span', { class: 'app-choice-main' }, h('span', {}, label), cap ? h('span', { class: 'app-choice-cap' }, cap) : null));
+  sheet('share-sheet', 'Send this to…', h('div', {},
+    h('p', { class: 'ui-secondary' }, shareSummary(got)),
+    h('div', { class: 'ui-menu-heading' }, proj.name),
+    h('div', { class: 'ui-menu', role: 'menu', 'aria-label': `Chats of ${proj.name}` }, row('New chat', '', null, 'app-sharenew'), chats.map((c) => row(c.title, c.state === 'running' ? 'Running' : '', c)))));
+}
+
 // A notification's tap opens what it is about: a project's chat, its runs or a plan.
 async function openTarget(href) {
   let q;
@@ -5588,6 +5693,7 @@ rpc.onUp(async () => {
   if (app.tab === 'files' && files.path) openFiles();
   if (app.tab === 'settings') { loadSettings(); loadRemote(); loadNotif(); loadFallback(); loadModelServers(); }
   if (app.wantOpen) { const w = app.wantOpen; app.wantOpen = null; await openTarget(w); }
+  if (app.wantShare) { const w = app.wantShare; app.wantShare = null; await takeShare(w); }
   if (app.tab === 'plan') { models.byPath.delete(plan.path); loadPlans(); }
   if (app.tab === 'board' && typeof loadBoard === 'function') loadBoard();
 });
@@ -5596,6 +5702,11 @@ setInterval(() => { if (rpc.up && app.tab === 'home' && !document.hidden) loadPr
 // Opened from a notification (`/?open=...`): go there once connected, and keep the address plain.
 if (new URLSearchParams(location.search).get('open')) {
   app.wantOpen = location.href;
+  history.replaceState(null, '', '/');
+}
+// Opened by the Share sheet (`/?share=ID`): the sheet that asks which chat comes once connected.
+if (new URLSearchParams(location.search).get('share')) {
+  app.wantShare = new URLSearchParams(location.search).get('share');
   history.replaceState(null, '', '/');
 }
 if (window.isSecureContext && 'serviceWorker' in navigator) {

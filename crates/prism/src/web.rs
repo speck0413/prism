@@ -366,6 +366,27 @@ fn handle(mut sock: TcpStream, ctx: &Ctx) -> Result<()> {
     if req.path == "/api/view" {
         return view_start(&mut sock, &req, root);
     }
+    // A share that no service worker took (the app was never opened here, or the browser
+    // keeps none): back to the app, which says so.
+    if req.method == "POST" && req.path == "/share" {
+        // Read the body first, or the browser sees a broken connection instead of the redirect.
+        let len: u64 = req
+            .header("Content-Length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        sock.set_read_timeout(Some(UPLOAD_TIMEOUT))?;
+        std::io::copy(
+            &mut (&mut reader).take(len.min(64 << 20)),
+            &mut std::io::sink(),
+        )?;
+        return respond_with(
+            &mut sock,
+            "303 See Other",
+            "text/plain; charset=utf-8",
+            "Location: /?share=lost\r\n",
+            b"",
+        );
+    }
     if req.method == "POST" {
         return respond(
             &mut sock,
