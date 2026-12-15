@@ -106,6 +106,93 @@ pub(crate) fn own_group(cmd: &mut Command) {
 #[cfg(not(unix))]
 pub(crate) fn own_group(_: &mut Command) {}
 
+/// Ends an agent's processes when the program that started them ends, however it ends (killed
+/// with -9 too), so an orphan never goes on editing files or spending with no record. Drop it
+/// once the agent has been reaped (its group is killed then anyway), not before.
+///
+/// Unix: a small watchdog shell in a group of its own reads a pipe that only this program
+/// writes to. Dropped here, it is told `done` and ends; when this program is gone the pipe
+/// closes with no word and it kills the agent's process group (the agent was started as the
+/// leader of its own group, see [`own_group`]). Windows: the agent is put in a job object that
+/// kills its processes when its last handle closes, which is when this program ends.
+pub(crate) struct ChildGuard {
+    #[cfg(unix)]
+    watchdog: Child,
+}
+
+#[cfg(unix)]
+pub(crate) fn guard_child(child: &Child) -> Option<ChildGuard> {
+    let pgid = child.id();
+    if !may_signal_group(pgid, own_pgid()) {
+        return None;
+    }
+    let script =
+        format!("read -r word; [ \"$word\" = done ] || kill -s KILL -- -{pgid} 2>/dev/null");
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    own_group(&mut c);
+    match c.spawn() {
+        Ok(watchdog) => Some(ChildGuard { watchdog }),
+        Err(e) => {
+            eprintln!("prism: no watchdog for process {pgid}: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut w) = self.watchdog.stdin.take() {
+            let _ = w.write_all(b"done\n");
+        }
+        let _ = self.watchdog.wait();
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn guard_child(child: &Child) -> Option<ChildGuard> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::*;
+    // One job for the whole program, its handle never closed: the system closes it when the
+    // program ends, and that ends every process in it.
+    static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let job = *JOB.get_or_init(|| {
+        // SAFETY: plain Win32 calls on a handle this function owns; `info` outlives the call.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return 0;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return 0;
+            }
+            job as usize
+        }
+    });
+    if job == 0 {
+        return None;
+    }
+    // SAFETY: both handles are valid for the call: the job is never closed, and `child` owns
+    // its process handle.
+    let ok =
+        unsafe { AssignProcessToJobObject(job as HANDLE, child.as_raw_handle() as HANDLE) } != 0;
+    ok.then_some(ChildGuard {})
+}
+
 /// Optional labels the caller attaches to a dispatch record.
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
@@ -369,6 +456,8 @@ fn spawn(
         .spawn()
         .with_context(|| format!("starting {}", spec.binary))?;
     crate::stop::track(child.id());
+    // Disarmed by the reaper once the process has ended (see `reap_group`).
+    let guard = guard_child(&child);
     let stdout = child.stdout.take().context("no stdout")?;
     let mut stderr = child.stderr.take().context("no stderr")?;
     let stdin = child.stdin.take();
@@ -396,7 +485,10 @@ fn spawn(
         reaped.clone(),
         watch.clone(),
     );
-    thread::spawn(move || reap_group(&monitored, &seen, &flag, one_shot, &w));
+    thread::spawn(move || {
+        reap_group(&monitored, &seen, &flag, one_shot, &w);
+        drop(guard);
+    });
     let in_flight = InFlight::new();
     let reader = thread::spawn(move || {
         let _in_flight = in_flight;
@@ -1296,6 +1388,46 @@ mod tests {
         super::kill_group(super::own_pgid());
         super::kill_group(0);
         super::kill_group(1);
+    }
+
+    // Audit B, problem 7: an agent outlived its holder. The watchdog's pipe closing without a
+    // word is what the holder's end (however it ends) looks like to it.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_and_what_it_started_end_when_its_program_does_and_not_otherwise() {
+        let start = || {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "sleep 30 & sleep 30; wait"]);
+            super::own_group(&mut c);
+            c.spawn().unwrap()
+        };
+        let alive = |pid: u32| {
+            // SAFETY: signal 0 only asks whether the group has a process.
+            unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 }
+        };
+        let reaped_or_gone = |c: &mut Child| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end {
+                if c.try_wait().unwrap().is_some() && !alive(c.id()) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+        // The program ends: the pipe closes, the whole group goes.
+        let mut agent = start();
+        let mut guard = super::guard_child(&agent).unwrap();
+        drop(guard.watchdog.stdin.take());
+        assert!(reaped_or_gone(&mut agent), "the agent outlived its program");
+        let _ = guard.watchdog.wait();
+        // Disarmed (the agent ended and was reaped): nothing is killed.
+        let mut agent = start();
+        drop(super::guard_child(&agent).unwrap());
+        thread::sleep(Duration::from_millis(200));
+        assert!(agent.try_wait().unwrap().is_none() && alive(agent.id()));
+        super::kill_group(agent.id());
+        assert!(reaped_or_gone(&mut agent));
     }
     use super::*;
 

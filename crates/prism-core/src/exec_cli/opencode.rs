@@ -47,6 +47,8 @@ pub(crate) struct Server {
     pub url: String,
     pub password: String,
     child: Mutex<Child>,
+    /// Ends the server if this program ends without stopping it (dropped after `stop`).
+    _guard: Option<crate::engine::ChildGuard>,
 }
 
 impl Server {
@@ -162,6 +164,7 @@ pub(crate) fn server(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("starting {binary} serve"))?;
+    let guard = crate::engine::guard_child(&child);
     let Some(stdout) = child.stdout.take() else {
         end(&mut child);
         bail!("no output from {binary} serve");
@@ -187,6 +190,7 @@ pub(crate) fn server(
                 url,
                 password,
                 child: Mutex::new(child),
+                _guard: guard,
             });
             s.server = Some(server.clone());
             Ok(server)
