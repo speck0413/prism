@@ -87,3 +87,7 @@ crates/prism/src/commands.rs :: Claude only: no other harness is checked
 # `/effort` in line chat answers the person at the terminal.
 crates/prism/src/commands.rs :: Effort: {now}. This model takes
 crates/prism/src/commands.rs :: Effort: {now}. Choose with
+
+# Settings > Document models: role descriptions, custom-model hints and download messages that a
+# person reads; the HTTP request line of the model download is protocol, not prose.
+crates/prism-core/src/docmodels/ :: *
