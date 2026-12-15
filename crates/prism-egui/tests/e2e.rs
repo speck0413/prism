@@ -2357,7 +2357,10 @@ fn a_card_in_progress_offers_stop_and_no_edit() {
     click_secondary(&mut h, "Card Set up the tests");
     assert!(has(&h, "Stop"));
     assert!(!has(&h, "Do next") && !has(&h, "Hold"));
-    assert!(h.query_by_label_contains("has started").is_some());
+    assert!(h
+        .query_all_by_label_contains("This card is running. Stop it first to edit or move it.")
+        .next()
+        .is_some());
     h.key_press(egui::Key::Escape);
     h.run_ok();
     click(&mut h, "Stop now");
