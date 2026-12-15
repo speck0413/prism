@@ -1253,6 +1253,35 @@ echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"
 }
 
 #[test]
+fn chat_effort_is_chosen_with_a_slash_command_and_the_next_session_runs_with_it() {
+    let env = Env::live();
+    let mut chat = env.chat(&[]);
+    chat.send("/effort");
+    chat.wait_for("Effort: Default. Choose with /effort low, medium, high, xhigh, max");
+    chat.send("/effort turbo");
+    chat.wait_for("error: effort is one of low, medium, high, xhigh, max or default");
+    chat.send("/effort high");
+    chat.wait_for("Effort: High from your next message.");
+    chat.send("hi");
+    chat.wait_for("echo hi");
+    let argv = env.read(&format!("t/argv.{}", env.read("t/starts").trim()));
+    assert!(argv.contains("--effort\0high"), "{argv:?}");
+    // A change once a session runs restarts it (resuming) with the new level.
+    chat.send("/effort low");
+    chat.wait_for("Effort: Low from your next message.");
+    chat.send("again");
+    chat.wait_for("echo again");
+    let argv = env.read(&format!("t/argv.{}", env.read("t/starts").trim()));
+    assert!(
+        argv.contains("--effort\0low") && argv.contains("--resume"),
+        "{argv:?}"
+    );
+    chat.send("/effort");
+    chat.wait_for("Effort: Low.");
+    chat.finish();
+}
+
+#[test]
 fn chat_turns_one_after_another_write_one_record_each() {
     let env = Env::live();
     let mut chat = env.chat(&[]);

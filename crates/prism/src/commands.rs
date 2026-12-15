@@ -546,6 +546,8 @@ struct Chat {
     enabled: Vec<String>,
     /// `--model`, or the model a fallback chose.
     model_override: Option<String>,
+    /// The effort the person chose (`/effort`); `None`: the setting's.
+    effort_override: Option<String>,
     /// The session id given with `--resume`.
     resume: Option<String>,
     /// A turn of this session has completed (so `--resume` has something to resume).
@@ -621,6 +623,9 @@ impl Chat {
                 },
             ),
         };
+        if let Some(e) = &self.effort_override {
+            req.spec.effort = e.clone();
+        }
         // The wall between chats is the sandbox's: other chats' topic folders are hidden from the
         // agent (and from its Read tool) unless imported.
         if let Some(t) = &self.topics {
@@ -754,6 +759,59 @@ impl Chat {
             .map(|t| t.index.chat.clone())
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| LINE_CHAT.into())
+    }
+
+    /// `/effort [level]`: how hard the model thinks, from the next message. The levels are the
+    /// ones the chat's model takes (the same list the other apps' picker shows).
+    fn effort(&mut self, arg: &str) -> Result<()> {
+        let cfg = &self.rl.setup.config;
+        let model = prism_core::autoroute::chat_setting(cfg, self.picked());
+        let levels = prism_core::settings::read(&self.ws)
+            .map(|s| prism_core::settings::effort_levels(&s.config, &model))
+            .unwrap_or_default();
+        let arg = arg.trim().to_lowercase();
+        if arg.is_empty() {
+            let now = prism_core::words::effort(
+                self.effort_override.as_deref().unwrap_or(&cfg.chat.effort),
+            );
+            println!(
+                "{}",
+                if levels.is_empty() {
+                    format!("Effort: {now}. This model takes no effort level.")
+                } else {
+                    format!(
+                        "Effort: {now}. Choose with /effort {} or /effort default.",
+                        levels.join(", ")
+                    )
+                }
+            );
+            return Ok(());
+        }
+        let level = if arg == "default" { String::new() } else { arg };
+        if !level.is_empty() && !levels.contains(&level) {
+            println!(
+                "error: {}",
+                if levels.is_empty() {
+                    "this model takes no effort level".to_string()
+                } else {
+                    format!("effort is one of {} or default", levels.join(", "))
+                }
+            );
+            return Ok(());
+        }
+        if self.live.as_ref().is_some_and(|l| l.control.is_busy()) {
+            println!("error: wait until the answer is finished, then change the effort");
+            return Ok(());
+        }
+        self.effort_override = Some(level.clone());
+        if self.live.is_some() {
+            self.restart()?;
+        }
+        println!(
+            "Effort: {} from your next message.",
+            prism_core::words::effort(&level)
+        );
+        Ok(())
     }
 
     /// `/attach PATH`: start saving the file for the next message.
@@ -1227,6 +1285,7 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
         live: None,
         enabled: Vec::new(),
         model_override: model,
+        effort_override: None,
         resume,
         succeeded: Arc::new(AtomicBool::new(false)),
         model: String::new(),
@@ -1430,6 +1489,8 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
                 c.interrupt();
                 println!("[interrupted]");
             }
+        } else if line == "/effort" || line.starts_with("/effort ") {
+            chat.effort(line.strip_prefix("/effort").unwrap_or_default())?;
         } else if line == "/attach" || line.starts_with("/attach ") {
             chat.attach(line.strip_prefix("/attach").unwrap_or_default());
         } else if line == "/detach" || line.starts_with("/detach ") {
