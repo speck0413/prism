@@ -1763,7 +1763,8 @@ fn a_rule_kept_mid_chat_reaches_the_same_chats_next_turn() {
         .to_string();
     r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
     t.wait_text(&t.proj(), &id, "echo one");
-    assert!(!argv(&t, 1).join(" ").contains("<memory>"));
+    // No memory block (the rule note may name the tag).
+    assert!(!argv(&t, 1).join(" ").contains("<memory>\n"));
     // Nothing changed: no restart.
     r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
     t.wait_text(&t.proj(), &id, "echo two");
@@ -1781,14 +1782,14 @@ fn a_rule_kept_mid_chat_reaches_the_same_chats_next_turn() {
     assert_eq!(t.fake_calls(), 2);
     let b = argv(&t, 2);
     assert!(b.iter().any(|x| x == "--resume"), "{b:?}");
-    assert!(!b.join(" ").contains("<memory>"));
+    assert!(!b.join(" ").contains("<memory>\n"));
     let input: Value = serde_json::from_str(&tfile(&t, "live-input")).unwrap();
     let text = input["message"]["content"].as_str().unwrap();
     assert!(
         text.contains("<memory>\n- totals show two decimals\n</memory>"),
         "{text}"
     );
-    assert!(text.ends_with("</cwd>\n\nthree"));
+    assert!(text.contains("</cwd>\n\nthree\n\nMode: "), "{text}");
     r.call(
         "session.control",
         json!({"path": p, "id": id, "cmd": "stop"}),
@@ -3255,16 +3256,14 @@ fn compact_on_pi_forks_its_session_for_the_summary_and_starts_fresh() {
     );
     t.wait_status(&t.proj(), &id, "idle");
     r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
+    // The summary and the latest messages lead the fresh session's first message.
     poll("pi call 3", || {
-        (!tfile(&t, "pi-argv.3").is_empty()).then_some(())
+        let prompt = tfile(&t, "pi-stdin.3");
+        (prompt.contains("handoff note:\n\npi says hi")
+            && prompt.contains("User: one\n\nAssistant: pi says hi"))
+        .then_some(())
     });
     assert_eq!(pi_flag(&t, 3, "--session"), None, "a fresh session");
-    let prompt = tfile(&t, "pi-stdin.3");
-    assert!(
-        prompt.contains("handoff note:\n\npi says hi")
-            && prompt.contains("User: one\n\nAssistant: pi says hi"),
-        "{prompt}"
-    );
     r.call(
         "session.control",
         json!({"path": p, "id": id, "cmd": "stop"}),
@@ -4414,7 +4413,7 @@ if [ "$*" = "debug models" ]; then
   echo '{"models":[{"slug":"swift","display_name":"Swift","supported_reasoning_levels":["ultra"]}]}'
   exit
 fi
-echo "$*" >> .calls
+echo "$*" | tr '\n' ' ' >> .calls; echo >> .calls
 cat >/dev/null
 case "$*" in *resume*) reply=second;; *) reply=first;; esac
 echo '{"type":"thread.started","thread_id":"s1"}'
