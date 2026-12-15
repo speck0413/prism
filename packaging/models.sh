@@ -19,7 +19,7 @@ for m in $models; do
   out=$dest/$place
   mkdir -p "$(dirname "$out")"
   if [ -n "${PRISM_MODELS:-}" ]; then
-    cp "$PRISM_MODELS/$place" "$out"
+    rm -f "$out"; install -m 644 "$PRISM_MODELS/$place" "$out"
   else
     case $hub in
       hf) base=${HF_ENDPOINT:-https://huggingface.co} ;;
