@@ -49,7 +49,7 @@ for a in "$@"; do [ "$prev" = --model ] && model=$a; prev=$a; done
 # A family word resolves in the CLI: "$D/reports-model" is the model it then reports.
 [ -f "$D/reports-model" ] && model=$(cat "$D/reports-model")
 inited=0
-content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/;s/\\n\\nMode: .*//'; }
+content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\(\(\\.\|[^"\\]\)*\)".*/\1/;s/\\n\\nMode: .*//'; }
 while IFS= read -r line; do
   printf '%s\n' "$line" > "$D/live-input"
   full=$(content "$line")

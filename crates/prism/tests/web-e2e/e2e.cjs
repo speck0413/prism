@@ -517,7 +517,7 @@ let page;
     const later = log.locator('.app-ask').last();
     await later.getByRole('button', { name: 'Delete the later ones' }).click();
     // The fake has no message ids, so the session starts fresh, told where the earlier messages are.
-    await log.locator('.app-msg.assistant', { hasText: /read it if you need it\.\s*gamma/ }).waitFor({ timeout: 20000 });
+    await log.locator('.app-msg.assistant', { hasText: /Earlier in this conversation[\s\S]*\[New message\]\s*gamma/ }).waitFor({ timeout: 20000 });
     await page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
     const left = await mine.evaluateAll((els) => els.map((e) => e.dataset.text));
     check(left.join('|') === 'second|gamma' && await log.getByText('echo beta').count() === 0, 'only the edited path stays: ' + left.join(', '));
