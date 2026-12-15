@@ -1423,9 +1423,17 @@ fn a_run_on_uncommitted_changes_asks_to_commit_them_first() {
     t.key(KeyCode::Enter);
     t.wait_frame("The run finished and its check passed.");
     assert_eq!(
-        git(&["log", "-1", "--format=%s", "--name-only"])
-            .split_whitespace()
-            .collect::<Vec<_>>(),
+        // The person's commit (the run then makes its own on top).
+        git(&[
+            "log",
+            "-1",
+            "--format=%s",
+            "--name-only",
+            "-F",
+            "--grep=My edits"
+        ])
+        .split_whitespace()
+        .collect::<Vec<_>>(),
         ["My", "edits", "a.txt", "notes.md"]
     );
 }

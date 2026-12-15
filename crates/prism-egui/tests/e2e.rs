@@ -3938,9 +3938,17 @@ fn commit_project(root: &std::path::Path) {
     git_in(root, &["commit", "-q", "-m", "start"]);
 }
 
+/// The newest commit with the person's default message (a run then makes its own on top).
 fn last_commit(root: &std::path::Path) -> String {
     let o = std::process::Command::new("git")
-        .args(["log", "-1", "--format=%s", "--name-only"])
+        .args([
+            "log",
+            "-1",
+            "--format=%s",
+            "--name-only",
+            "-F",
+            "--grep=My changes before Prism's work",
+        ])
         .current_dir(root)
         .output()
         .unwrap();
