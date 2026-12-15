@@ -192,19 +192,19 @@ impl Draft {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn failed_now(&self) -> bool {
         matches!(self.state, State::Failed(_))
     }
 
     /// Saved (a message may carry it).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn path_ready(&self) -> bool {
         matches!(self.state, State::Done(_))
     }
 
     /// A draft still saving, and the way to finish it with a saved path (or a failure).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn held(name: &str) -> (Draft, impl FnOnce(Result<String, String>)) {
         let (tx, rx) = mpsc::channel();
         let draft = Draft {
