@@ -638,6 +638,8 @@ fn verified(
 
 /// A Code turn while it runs: its checkpoint (none outside git) and the gate files before it.
 pub struct CodeTurn {
+    /// The project's folder: a write that does not carry its text is read here just after it.
+    root: std::path::PathBuf,
     pending: BTreeMap<String, Edit>,
     edits: Vec<Edit>,
     pub checkpoint: Option<String>,
@@ -700,6 +702,7 @@ impl CodeTurn {
             None
         };
         let turn = CodeTurn {
+            root: ws.root.clone(),
             pending: BTreeMap::new(),
             edits: Vec::new(),
             checkpoint,
@@ -722,11 +725,43 @@ impl CodeTurn {
             Event::ToolResult { id, is_error, .. } => {
                 if let Some(edit) = self.pending.remove(id) {
                     if !is_error {
+                        let edit = self.replayable(edit);
                         self.edits.push(edit);
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    /// A write whose input does not say what it wrote (agy's `edit_file` names only the file):
+    /// the file as it is just after the agent's own call stands for what it wrote, so the turn's
+    /// end counts as the agent's only when the file is still exactly that.
+    fn replayable(&self, edit: Edit) -> Edit {
+        let (path, name, input) = &edit;
+        let text = |k: &str| input.get(k).is_some_and(|v| v.is_string());
+        let carries = match name.as_str() {
+            "write" => text("content"),
+            "edit" | "multiedit" => {
+                input["edits"].is_array()
+                    || (text("old_string") || text("oldText"))
+                        && (text("new_string") || text("newText"))
+            }
+            _ => true,
+        };
+        if carries {
+            return edit;
+        }
+        match std::fs::read(self.root.join(path))
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+        {
+            Some(now) => (
+                path.clone(),
+                "write".into(),
+                serde_json::json!({ "content": now }),
+            ),
+            None => edit,
         }
     }
 
@@ -957,6 +992,52 @@ mod tests {
             b"after + editor"
         );
         assert!(!root.join("own").exists());
+    }
+
+    /// agy's `edit_file` names only its file: what the file holds just after the call stands for
+    /// what it wrote, so the edit can be undone, and a later change by someone else cannot.
+    #[test]
+    fn an_edit_that_names_only_its_file_is_undoable_as_written() {
+        use crate::stream::Event;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        sh(root, &["init", "-q"]);
+        let ws = Workspace::at(root);
+        std::fs::write(root.join(".git/info/exclude"), ".prism/\n").unwrap();
+        std::fs::write(root.join("edit.txt"), "colour = green\n").unwrap();
+        std::fs::write(root.join("other.txt"), "one\n").unwrap();
+        let (mut turn, _) = CodeTurn::begin(&ws, "chat", &mut Default::default());
+        for (id, file, after) in [
+            ("s4", "edit.txt", "colour = purple\n"),
+            ("s6", "other.txt", "two\n"),
+        ] {
+            turn.observe(&Event::ToolUse {
+                id: id.into(),
+                name: "Edit".into(),
+                input: serde_json::json!({"Path": root.join(file), "file_path": root.join(file)}),
+            });
+            std::fs::write(root.join(file), after).unwrap();
+            turn.observe(&Event::ToolResult {
+                id: id.into(),
+                is_error: false,
+                preview: String::new(),
+                chars: 0,
+            });
+        }
+        // Someone else changes other.txt after the agent's edit.
+        std::fs::write(root.join("other.txt"), "two, then mine\n").unwrap();
+        let end = turn.end(&ws, "chat");
+        assert!(end.warning.as_ref().unwrap().contains("other.txt"));
+        let files = undo(root, "chat", &end.undoable().unwrap()).unwrap();
+        assert_eq!(files, ["edit.txt"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("edit.txt")).unwrap(),
+            "colour = green\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("other.txt")).unwrap(),
+            "two, then mine\n"
+        );
     }
 
     #[test]
