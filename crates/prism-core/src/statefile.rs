@@ -159,17 +159,33 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// process dies), so read-modify-write cycles of one file never interleave, in this process or
 /// across processes.
 pub fn locked<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
-    }
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".lock");
+    locked_with(&path.with_file_name(name), path, f)
+}
+
+/// [`locked`] for a file of a project's own `.prism` folder (settings, rules, MCP servers): the
+/// lock lives in `.prism/runs/locks/`, which git ignores, so it never shows as a new file.
+pub fn locked_in_project<T>(
+    ws: &crate::workspace::Workspace,
+    path: &Path,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    locked_with(&ws.runs_dir().join("locks").join(name), path, f)
+}
+
+fn locked_with<T>(lock: &Path, path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if let Some(d) = lock.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+    }
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path.with_file_name(name))
+        .open(lock)
         .with_context(|| format!("locking {}", path.display()))?;
     lock.lock()
         .with_context(|| format!("locking {}", path.display()))?;

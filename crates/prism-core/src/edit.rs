@@ -163,7 +163,7 @@ fn edit_project(
 ) -> Result<()> {
     use crate::statefile;
     let path = ws.config_path();
-    statefile::locked(&path, || {
+    statefile::locked_in_project(ws, &path, || {
         let before = statefile::read_text(&path)?.unwrap_or_default();
         let after = change(&before)?;
         statefile::write(&path, after.as_bytes())?;

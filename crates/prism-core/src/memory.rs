@@ -85,7 +85,7 @@ pub fn add(ws: &Workspace, fact: &str) -> Result<()> {
     if fact.is_empty() || fact.contains('\n') {
         bail!("a rule is one non-empty line");
     }
-    crate::statefile::locked(&ws.memory_path(), || {
+    crate::statefile::locked_in_project(ws, &ws.memory_path(), || {
         let mut text = read(ws)?;
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -110,7 +110,7 @@ fn check_cap(ws: &Workspace, text: &str) -> Result<()> {
 
 /// Remove line `n` (1-based) and return it.
 pub fn forget(ws: &Workspace, n: usize) -> Result<String> {
-    crate::statefile::locked(&ws.memory_path(), || forget_locked(ws, n))
+    crate::statefile::locked_in_project(ws, &ws.memory_path(), || forget_locked(ws, n))
 }
 
 fn forget_locked(ws: &Workspace, n: usize) -> Result<String> {
@@ -207,5 +207,33 @@ mod tests {
         assert!(warning(&ws).is_none());
         std::fs::write(ws.memory_path(), "- aaaaaaaaaa\n- bbbbbbbbbb\n").unwrap();
         assert!(warning(&ws).unwrap().contains("left out"));
+    }
+
+    /// Rules added at once are all kept, and the lock that keeps them apart stays out of the
+    /// project's own files (git sees nothing new in `.prism`).
+    #[test]
+    fn rules_added_at_once_are_all_kept_and_no_lock_file_shows() {
+        let (_t, ws) = ws();
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let hs: Vec<_> = (0..8)
+            .map(|i| {
+                let ws = ws.clone();
+                std::thread::spawn(move || add(&ws, &format!("rule {i}")).unwrap())
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(read(&ws).unwrap().lines().count(), 8);
+        let top: Vec<String> = std::fs::read_dir(ws.dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !top.iter()
+                .any(|n| n.ends_with(".lock") || n.ends_with(".tmp")),
+            "{top:?}"
+        );
     }
 }

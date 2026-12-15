@@ -54,7 +54,7 @@ fn servers_mut(value: &mut Value) -> Result<&mut Map<String, Value>> {
 }
 
 fn insert(ws: &Workspace, name: &str, entry: Value) -> Result<()> {
-    crate::statefile::locked(&ws.mcp_path(), || insert_locked(ws, name, entry))
+    crate::statefile::locked_in_project(ws, &ws.mcp_path(), || insert_locked(ws, name, entry))
 }
 
 fn insert_locked(ws: &Workspace, name: &str, entry: Value) -> Result<()> {
@@ -90,7 +90,7 @@ pub fn add_http(ws: &Workspace, name: &str, url: &str) -> Result<()> {
 
 /// Remove a server; errors if it does not exist.
 pub fn remove(ws: &Workspace, name: &str) -> Result<()> {
-    crate::statefile::locked(&ws.mcp_path(), || {
+    crate::statefile::locked_in_project(ws, &ws.mcp_path(), || {
         let mut value = read(ws)?;
         if servers_mut(&mut value)?.remove(name).is_none() {
             bail!("no MCP server named {name}");
