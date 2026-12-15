@@ -3898,6 +3898,43 @@ fn the_sidebar_has_a_project_level_with_state_and_other_projects_open_from_it() 
     assert_eq!(h.state().tree_rows()[0].0, "orchard");
 }
 
+#[test]
+fn dashboard_cards_of_same_named_projects_name_their_folder() {
+    let env = Env::new();
+    let _chat = two_topic_chat(&env);
+    env.sign_in();
+    let mut dirs = Vec::new();
+    for parent in ["north", "south", "lone"] {
+        let d = env
+            .path(parent)
+            .join(if parent == "lone" { "pear" } else { "orchard" });
+        std::fs::create_dir_all(&d).unwrap();
+        prism_core::init::init(&d).unwrap();
+        prism_core::registry::Registry::at(&env.path("state"))
+            .touch_at(
+                &prism_core::registry::Entry::local(d.display().to_string()),
+                1000,
+            )
+            .unwrap();
+        dirs.push(d);
+    }
+    let mut h = env.sized(env.config(true), (1440.0, 900.0));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    click(&mut h, "Dashboard");
+    // Each same-named card carries its own folder in its accessible name.
+    for d in &dirs[..2] {
+        let want = format!("Open project orchard ({}), ", prism_egui::fmt::home_path(d));
+        wait_until(&mut h, "a clashing card", |h| {
+            h.query_by_label_contains(&want).is_some()
+        });
+    }
+    // A name nobody else has stays plain.
+    wait_until(&mut h, "the lone card", |h| {
+        h.query_by_label_contains("Open project pear, ").is_some()
+    });
+    assert!(h.query_by_label_contains("Open project pear (").is_none());
+}
+
 // ---------------------------------------------------------------- the Files screen
 
 fn git_in(dir: &std::path::Path, args: &[&str]) {

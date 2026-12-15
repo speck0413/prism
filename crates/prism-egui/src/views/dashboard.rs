@@ -407,6 +407,16 @@ impl App {
         let now = prism_core::detached::now();
         // The project that is open now, as a card names it (host, path).
         let open_key = self.api().map(|a| (a.host(), a.path()));
+        // Names that more than one listed project has: those cards show their folder.
+        let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for s in self.dash.list.iter().flatten() {
+            *seen.entry(s.name.as_str()).or_default() += 1;
+        }
+        let clashes: std::collections::HashSet<String> = seen
+            .into_iter()
+            .filter(|(_, n)| *n > 1)
+            .map(|(k, _)| k.to_string())
+            .collect();
         let mut pick: Option<Pick> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -441,6 +451,7 @@ impl App {
                                 size: egui::vec2(cw, h),
                                 now,
                                 open_now: open_key == Some((s.host.clone(), s.path.clone())),
+                                clash: clashes.contains(&s.name),
                             };
                             if let Some(p) = workspace_card(ui, s, &look, &t) {
                                 pick = Some(p);
@@ -662,6 +673,17 @@ struct CardLook {
     now: u64,
     /// This project is the one open in the window.
     open_now: bool,
+    /// Another listed project has the same name: show the folder to tell them apart.
+    clash: bool,
+}
+
+/// Where a project lives, as a person writes it: the folder with `~` for home.
+fn folder_words(s: &Summary) -> String {
+    let dir = crate::fmt::home_path(std::path::Path::new(&s.path));
+    match &s.host {
+        Some(h) => format!("{h}: {dir}"),
+        None => dir,
+    }
 }
 
 /// The sentence under a card's state, when there is one to say (N-02: no backticks).
@@ -805,6 +827,7 @@ fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Opti
         .galley(Pos2::new(left, y), name, t.text_primary);
     y += 20.0;
     let place = match &s.host {
+        _ if look.clash => folder_words(s),
         Some(h) => format!("On {h}"),
         None => "On this computer".to_string(),
     };
@@ -1029,14 +1052,14 @@ fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Opti
     };
     egui::Popup::menu(&mr).show(&mut menu);
     egui::Popup::context_menu(&resp).show(&mut menu);
+    let who = if look.clash {
+        format!("{} ({})", s.name, folder_words(s))
+    } else {
+        s.name.clone()
+    };
     let mut cname = match s.needs_you_reason.filter(|_| needs) {
-        Some(r) => format!(
-            "Open project {}, {}, {}",
-            s.name,
-            word,
-            status::reason_word(r)
-        ),
-        None => format!("Open project {}, {}", s.name, word),
+        Some(r) => format!("Open project {}, {}, {}", who, word, status::reason_word(r)),
+        None => format!("Open project {}, {}", who, word),
     };
     if let Some(m) = &look.facts.model {
         cname.push_str(&format!(", Model {m}"));
