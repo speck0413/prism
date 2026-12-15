@@ -1,5 +1,6 @@
 //! `prism` command line.
 
+mod attach;
 mod buildcmd;
 mod chatinput;
 mod commands;

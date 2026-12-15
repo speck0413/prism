@@ -568,6 +568,12 @@ struct Chat {
     code: CodeSlot,
     /// Gate files a Code turn changed, until the person answers.
     gates: Arc<Mutex<Option<GateCopy>>>,
+    /// Files attached to the next message (`/attach`, a pasted path).
+    files: Vec<crate::attach::Draft>,
+    /// The model Auto switched the chat to (`None`: the one the settings give).
+    auto_model: Option<String>,
+    /// Auto asked whether to switch for this message; S or K answers.
+    switch_card: Option<(prism_core::autoroute::Offer, String)>,
 }
 
 type CodeSlot = Arc<Mutex<Option<CodeTurn>>>;
@@ -596,7 +602,7 @@ impl Chat {
                     .chat_session(
                         &self.ws,
                         m.mode.kind(),
-                        self.model_override.as_deref(),
+                        self.picked(),
                         resume.as_deref(),
                         &self.enabled,
                     )?
@@ -607,7 +613,7 @@ impl Chat {
                 Overrides {
                     model: Some(&prism_core::autoroute::checked_chat_setting(
                         &setup.config,
-                        self.model_override.as_deref(),
+                        self.picked(),
                     )?),
                     resume: resume.as_deref(),
                     enabled_mcp: &self.enabled,
@@ -668,6 +674,174 @@ impl Chat {
     /// Send one message: the extensions may edit it, and what the user forced (`/skill:` ...)
     /// goes in front. Model and tools of a running session cannot change; only the prompt is.
     fn send_message(&mut self, line: &str, forced: &mut Vec<String>) -> Result<()> {
+        // On Auto the router may ask first; the message waits for the answer.
+        if self.auto_hold(line)? {
+            return Ok(());
+        }
+        self.deliver(line, forced)
+    }
+
+    /// The model the chat runs on by hand: the one chosen, else the one Auto switched to.
+    fn picked(&self) -> Option<&str> {
+        self.model_override
+            .as_deref()
+            .or(self.auto_model.as_deref())
+    }
+
+    /// On Auto, ask the router which size fits the message (what the terminal window and the
+    /// other apps do): switch without asking when nothing is carried yet, ask when something is,
+    /// or stay. True: a question is up and the message waits for S or K.
+    fn auto_hold(&mut self, text: &str) -> Result<bool> {
+        use prism_core::autoroute::{self, Decision};
+        let cfg = self.rl.setup.config.clone();
+        if !autoroute::is_auto(&cfg, self.model_override.as_deref())
+            || cfg.chat.router.trim() == "off"
+            || self.live.as_ref().is_some_and(|l| l.control.is_busy())
+            || self.mode.as_ref().map(|m| m.mode) == Some(Mode::Plan)
+        {
+            return Ok(false);
+        }
+        let topic = self.topics.as_ref().map(|t| t.index.current().clone());
+        let recent = topic
+            .as_ref()
+            .map(|t| autoroute::recent(&t.messages, text))
+            .unwrap_or_default();
+        let facts = autoroute::Facts {
+            model: autoroute::current(&cfg, self.auto_model.as_deref()),
+            tokens: topic.as_ref().map_or(0, |t| t.tokens),
+            cache_age_secs: topic
+                .as_ref()
+                .filter(|t| t.last_used > 0)
+                .map(|t| topics::now().saturating_sub(t.last_used)),
+            ..Default::default()
+        };
+        match autoroute::route(&self.ws, &cfg, text, &recent, &facts) {
+            Some(Decision::Switch(to)) => {
+                self.auto_model = Some(to);
+                self.restart()?;
+                Ok(false)
+            }
+            Some(Decision::Ask(offer)) => {
+                println!("{}", offer.text);
+                println!("{}", offer.keys);
+                self.switch_card = Some((offer, text.to_string()));
+                Ok(true)
+            }
+            Some(Decision::Stay) | None => Ok(false),
+        }
+    }
+
+    /// The answer to Auto's question (`s` switch, anything else keeps): the held message goes.
+    fn answer_switch(&mut self, switch: bool, forced: &mut Vec<String>) -> Result<()> {
+        let Some((offer, text)) = self.switch_card.take() else {
+            return Ok(());
+        };
+        if switch {
+            self.auto_model = Some(offer.to.clone());
+            self.restart()?;
+        }
+        println!(
+            "{}",
+            prism_core::autoroute::answered(Some(&self.ws), &offer, switch)
+        );
+        self.deliver(&text, forced)
+    }
+
+    /// The key the chat's saved files and mode go under.
+    fn chat_key(&self) -> String {
+        self.topics
+            .as_ref()
+            .map(|t| t.index.chat.clone())
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| LINE_CHAT.into())
+    }
+
+    /// `/attach PATH`: start saving the file for the next message.
+    fn attach(&mut self, arg: &str) {
+        let base = std::env::current_dir().unwrap_or_else(|_| self.ws.root.clone());
+        match crate::attach::existing_file(arg, &base) {
+            Some(path) => self.attach_path(path),
+            None if arg.trim().is_empty() => println!(
+                "give the file after /attach (Tab completes the path): PDF, Office, pictures and text, up to 20 MB each"
+            ),
+            None => println!("error: {} is not a file I can read", arg.trim()),
+        }
+    }
+
+    fn attach_path(&mut self, path: std::path::PathBuf) {
+        let target = crate::attach::Target::Local(self.ws.clone());
+        let name = path
+            .file_name()
+            .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        self.files.push(crate::attach::Draft::start(target, path));
+        println!("attaching {name}: it goes with your next message (an empty line sends it alone; /detach takes it off)");
+    }
+
+    /// `/detach [number]`.
+    fn detach(&mut self, arg: &str) {
+        let n = self.files.len();
+        let at = match arg.trim() {
+            _ if n == 0 => return println!("no file is attached"),
+            "" => n,
+            a => match a.parse::<usize>() {
+                Ok(i) if (1..=n).contains(&i) => i,
+                _ => return println!("error: choose 1 to {n}"),
+            },
+        };
+        let gone = self.files.remove(at - 1);
+        println!("took {} off", gone.name());
+    }
+
+    /// The message with the attached files named in front of it (they join this chat's library
+    /// first). Waits for the files to be saved and converted, saying how far it is. `None`: a
+    /// file failed, nothing was sent, and the files stay so one can be taken off.
+    fn with_files(&mut self, line: &str) -> Option<String> {
+        if self.files.is_empty() {
+            return Some(line.to_string());
+        }
+        let mut last = String::new();
+        loop {
+            let mut busy = false;
+            let mut chips = Vec::new();
+            for d in self.files.iter_mut() {
+                if d.failed() {
+                    println!("{}", d.chip(false));
+                    println!("{}", prism_core::attachments::words("attach_fix"));
+                    return None;
+                }
+                busy |= d.busy();
+                chips.push(d.chip(false));
+            }
+            let now = chips.join("\n");
+            if now != last && busy {
+                println!("{now}");
+                last = now;
+            }
+            if !busy {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let drafts = std::mem::take(&mut self.files);
+        let names: Vec<String> = drafts.iter().map(crate::attach::Draft::name).collect();
+        let paths: Vec<String> = drafts
+            .into_iter()
+            .filter_map(crate::attach::Draft::into_path)
+            .collect();
+        match crate::attach::claim_all(&self.ws, &self.chat_key(), &paths) {
+            Ok(claimed) => {
+                println!("[attached {}]", names.join(", "));
+                Some(modes::with_attachments(Some(&self.ws), &claimed, line))
+            }
+            Err(e) => {
+                println!("error: {e:#}");
+                None
+            }
+        }
+    }
+
+    /// One turn's message, as it is: the extensions may edit it, `forced` goes in front.
+    fn deliver(&mut self, line: &str, forced: &mut Vec<String>) -> Result<()> {
         let mut turn = Turn {
             prompt: line.to_string(),
             model: self.model.clone(),
@@ -1066,6 +1240,9 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
         mode: modes::kept_mode(&ws, LINE_CHAT),
         code: Arc::new(Mutex::new(None)),
         gates: Arc::new(Mutex::new(None)),
+        files: Vec::new(),
+        auto_model: None,
+        switch_card: None,
     };
     if chat.rl.setup.config.topics.enabled {
         chat.topics = Some(Topics::open(
@@ -1192,10 +1369,19 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
                 if let Some(t) = chat.topics.as_mut() {
                     t.message_here(&text);
                 }
-                chat.send_message(&text, &mut forced)?;
+                chat.deliver(&text, &mut forced)?;
                 continue;
             }
             if line.eq_ignore_ascii_case("stop") || line.eq_ignore_ascii_case("continue") {
+                continue;
+            }
+        }
+        // Auto asked whether to switch: S switches, K keeps; anything else keeps and is read as
+        // the next message.
+        if chat.switch_card.is_some() {
+            let switch = line.eq_ignore_ascii_case("s");
+            chat.answer_switch(switch, &mut forced)?;
+            if switch || line.eq_ignore_ascii_case("k") {
                 continue;
             }
         }
@@ -1244,6 +1430,10 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
                 c.interrupt();
                 println!("[interrupted]");
             }
+        } else if line == "/attach" || line.starts_with("/attach ") {
+            chat.attach(line.strip_prefix("/attach").unwrap_or_default());
+        } else if line == "/detach" || line.starts_with("/detach ") {
+            chat.detach(line.strip_prefix("/detach").unwrap_or_default());
         } else if let Some(fact) = line.strip_prefix("/remember ") {
             match memory::add(&ws, fact) {
                 Ok(()) => println!("remembered"),
@@ -1283,13 +1473,28 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
                 Ok(text) => println!("{text}"),
                 Err(e) => println!("error: {e:#}"),
             }
-        } else if !line.is_empty() {
-            match chat.topics.as_mut() {
-                Some(t) if !line.starts_with('/') => {
-                    let reply = t.message(line, topics::now());
-                    chat.apply(reply, &mut forced)?;
+        } else if let Some(path) = Some(line).and_then(|l| {
+            let base = std::env::current_dir().unwrap_or_default();
+            crate::attach::pasted_path(l, &base)
+        }) {
+            // A file path on a line of its own (pasted or dragged in) is attached.
+            chat.attach_path(path);
+        } else if !line.is_empty() || !chat.files.is_empty() {
+            // Attached files go with this message once they are saved and converted.
+            let text = if line.starts_with('/') {
+                Some(line.to_string())
+            } else {
+                chat.with_files(line)
+            };
+            if let Some(text) = text {
+                let text = text.as_str();
+                match chat.topics.as_mut() {
+                    Some(t) if !text.starts_with('/') => {
+                        let reply = t.message(text, topics::now());
+                        chat.apply(reply, &mut forced)?;
+                    }
+                    _ => chat.send_message(text, &mut forced)?,
                 }
-                _ => chat.send_message(line, &mut forced)?,
             }
         }
     }

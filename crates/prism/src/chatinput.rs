@@ -86,6 +86,15 @@ pub fn row_view(editor: &Editor, width: usize) -> (String, usize) {
     (shown, cursor - start)
 }
 
+/// Tab after `/attach `: the line with its path completed as far as the folder's entries agree,
+/// and the entries to show when there is more than one. `None`: not an `/attach` line.
+pub fn complete_attach(typed: &str, base: &std::path::Path) -> Option<(String, Vec<String>)> {
+    let rest = typed.strip_prefix("/attach ")?;
+    let (names, full) = crate::attach::complete(rest, base);
+    let shown = if names.len() > 1 { names } else { Vec::new() };
+    Some((format!("/attach {full}"), shown))
+}
+
 /// Terminal state while a line is being read: raw mode, bracketed paste and, where the terminal
 /// supports it, key disambiguation (needed to tell Shift+Enter from Enter).
 struct RawGuard {
@@ -187,6 +196,19 @@ impl Reader {
                 _ => None,
             };
             let Some(key) = key else { continue };
+            if key == Key::Char('\t') {
+                let base = std::env::current_dir().unwrap_or_default();
+                if let Some((line, shown)) = complete_attach(&self.editor.text(), &base) {
+                    if !shown.is_empty() {
+                        let mut out = std::io::stdout();
+                        let _ = write!(out, "\r\n{}\r\n", shown.join("  "));
+                        let _ = out.flush();
+                    }
+                    self.editor.set_text(&line);
+                    self.draw().ok()?;
+                    continue;
+                }
+            }
             match self.editor.apply(key) {
                 Action::Edit => self.draw().ok()?,
                 Action::Submit(text) => {
@@ -286,5 +308,22 @@ mod tests {
         let (shown, col) = row_view(&long, 10); // room for 7 columns
         assert_eq!(shown, "abcdef".to_string());
         assert_eq!(col, 6);
+    }
+
+    #[test]
+    fn tab_completes_an_attach_path_and_lists_the_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["spec-a.pdf", "spec-b.pdf"] {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        let (line, shown) = complete_attach("/attach sp", dir.path()).unwrap();
+        assert_eq!(line, "/attach spec-");
+        assert_eq!(shown, ["spec-a.pdf", "spec-b.pdf"]);
+        let (line, shown) = complete_attach("/attach spec-a", dir.path()).unwrap();
+        assert_eq!(
+            (line.as_str(), shown.is_empty()),
+            ("/attach spec-a.pdf", true)
+        );
+        assert!(complete_attach("hello", dir.path()).is_none());
     }
 }

@@ -5602,3 +5602,146 @@ fn docs_commands_read_a_chats_library_and_one_chats_turns_are_json() {
     assert_eq!(json["turns"][0]["cache_read_tokens"], 100);
     assert_eq!(json["total"]["cost_usd"], 0.01);
 }
+
+// ---- line chat: attachments and Auto ----
+
+fn sheet_pdf(env: &Env) -> PathBuf {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../prism-core/tests/fixtures/attachments/sheet.pdf");
+    let to = env.path("sheet.pdf");
+    std::fs::copy(from, &to).unwrap();
+    to
+}
+
+#[test]
+fn line_chat_attaches_a_pdf_converts_it_and_sends_it_with_the_message() {
+    let env = Env::topics(false);
+    let pdf = sheet_pdf(&env);
+    let mut chat = env.chat(&[]);
+    chat.send(&format!("/attach {}", pdf.display()));
+    chat.wait_for("attaching sheet.pdf");
+    // A path on a line of its own is attached too; a bare word is text.
+    chat.send("/detach");
+    chat.wait_for("took sheet.pdf off");
+    chat.send(&pdf.display().to_string());
+    chat.wait_for("attaching sheet.pdf");
+    chat.send("what is in it?");
+    chat.wait_for("[attached sheet.pdf]");
+    chat.wait_for("echo The user attached the file");
+    let raw = env.read("t/raw.log");
+    assert!(
+        raw.contains(".prism/chats/line/uploads/") && raw.contains("sheet.pdf"),
+        "{raw}"
+    );
+    assert!(raw.contains("what is in it?"), "{raw}");
+    chat.finish();
+    // The original and its converted pages are in this chat's library.
+    let ws = env.workspace();
+    let lib = ws.join(".prism/chats/line/library.docs");
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let hits = prism_core::attachments::library::search(
+            &lib,
+            "Datasheet",
+            &prism_core::attachments::library::Find {
+                doc: None,
+                pages: None,
+                kind: None,
+                limit: 5,
+            },
+        );
+        if hits.as_ref().is_ok_and(|h| h.contains("Datasheet")) {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "{hits:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn line_chat_says_when_an_attached_file_cannot_be_read_and_keeps_the_message_unsent() {
+    let env = Env::topics(false);
+    let bad = env.path("tool.exe");
+    std::fs::write(&bad, b"MZ\0\0").unwrap();
+    let mut chat = env.chat(&[]);
+    chat.send(&format!("/attach {}", bad.display()));
+    chat.wait_for("attaching tool.exe");
+    chat.send("look at this");
+    chat.wait_for("Retry or remove the failed file before sending.");
+    chat.send("/detach");
+    chat.wait_for("took tool.exe off");
+    chat.send("look at this");
+    chat.wait_for("echo look at this");
+    chat.finish();
+    assert!(!env.read("t/raw.log").contains("attached the file"));
+}
+
+/// A workspace on Auto whose router is a shell command answering the traits in `t/traits`.
+fn auto_chat_env() -> Env {
+    let env = Env::topics(true);
+    env.catalogue(CATALOGUE);
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let text = text
+        .replacen("model = \"sonnet\"", "model = \"auto\"", 1)
+        .replacen("\njump = 2", "\njump = 1", 1);
+    assert!(text.contains("jump = 1"), "{text}");
+    std::fs::write(&cfg, text).unwrap();
+    // A command that runs is the person's own setting, never the project's.
+    let prefs = env.path("state/prefs");
+    std::fs::create_dir_all(&prefs).unwrap();
+    std::fs::write(
+        prefs.join("prism.toml"),
+        "[chat]\nrouter = \"cat >/dev/null; cat \\\"$PRISM_TEST_DIR/traits\\\"\"\n",
+    )
+    .unwrap();
+    env.file("traits", "TRAITS: ");
+    env
+}
+
+#[test]
+fn line_chat_on_auto_asks_before_it_switches_models_and_s_switches() {
+    let env = auto_chat_env();
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, "hi", "live-1");
+    // Something carried, a bigger model wanted: the question comes first, nothing is sent.
+    env.file("traits", "TRAITS: design=yes");
+    chat.send("design the schema");
+    chat.wait_for("S1 is the ideal model");
+    chat.wait_for("S = switch | K = keep H1");
+    assert_eq!(env.read("t/starts").trim(), "1");
+    chat.send("s");
+    chat.wait_for("Now on S1.");
+    chat.wait_for("echo design the schema");
+    assert_eq!(env.read("t/starts").trim(), "2");
+    let argv = env.read("t/argv.2");
+    assert!(
+        argv.contains("claude-sonnet-9-1") || argv.contains("\0sonnet\0"),
+        "{argv:?}"
+    );
+    assert!(argv.contains("--resume"), "{argv:?}");
+    chat.finish();
+}
+
+#[test]
+fn line_chat_on_auto_keeps_the_model_with_k_and_never_asks_when_off_auto() {
+    let env = auto_chat_env();
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, "hi", "live-1");
+    env.file("traits", "TRAITS: design=yes");
+    chat.send("design the schema");
+    chat.wait_for("S = switch | K = keep H1");
+    chat.send("k");
+    chat.wait_for("echo design the schema");
+    assert_eq!(env.read("t/starts").trim(), "1");
+    chat.finish();
+    // A model chosen by hand is never routed.
+    let env = auto_chat_env();
+    let mut chat = env.chat(&["--model", "haiku"]);
+    turn(&mut chat, "hi", "live-1");
+    env.file("traits", "TRAITS: design=yes");
+    chat.send("design the schema");
+    chat.wait_for("echo design the schema");
+    assert!(!chat.seen.contains("ideal model"), "{}", chat.seen);
+    chat.finish();
+}
