@@ -39,6 +39,8 @@ crates/prism/src/commands.rs :: Nothing to clean: the prism has no leftover
 crates/prism/src/commands.rs :: No project has a missing folder
 crates/prism/src/commands.rs :: Removed {} from the list
 
+# The request that interrupts a run on OpenCode's own server (protocol text, no model reads it).
+crates/prism-core/src/exec_cli/opencode.rs :: POST /api/session/
 # HTTP response headers of `prism web` (protocol text for the browser, not words for a model).
 crates/prism/src/web.rs :: HTTP/1.1
 

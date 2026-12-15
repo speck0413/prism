@@ -210,9 +210,40 @@ pub(crate) fn server(
     }
 }
 
+/// Ask the server to stop the session's run, so OpenCode ends the answer as stopped (and keeps it
+/// so) instead of writing it on: killing the client alone does not stop it. Best effort, briefly.
+pub(crate) fn interrupt(server: &Server, session: &str) {
+    use std::io::{Read, Write};
+    let safe = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if session.is_empty() || !session.chars().all(safe) {
+        return;
+    }
+    let Some(host) = server.url.strip_prefix("http://") else {
+        return;
+    };
+    let Ok(addr) = host.parse::<std::net::SocketAddr>() else {
+        return;
+    };
+    let Ok(mut tcp) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+        return;
+    };
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+    let auth = crate::rpc::b64_encode(format!("opencode:{}", server.password).as_bytes());
+    let request = format!(
+        "POST /api/session/{session}/interrupt HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {auth}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if tcp.write_all(request.as_bytes()).is_ok() {
+        // Wait for the answer, so the run has stopped before the server is.
+        let mut answer = [0u8; 512];
+        let _ = tcp.read(&mut answer);
+    }
+}
+
 /// Forward a turn's events. A turn with no event within the time allowed is stopped with one
-/// plain sentence; a turn that ends without its result (Stop, a crash) stops the server, so no
-/// work goes on behind the chat's back. The next turn starts a new one.
+/// plain sentence; a turn that ends without its result (Stop, a crash) has its run interrupted on
+/// the server and stops the server, so no work goes on behind the chat's back. The next turn
+/// starts a new one.
 pub(crate) fn watch(
     turn: TurnHandle,
     server: Arc<Server>,
@@ -239,9 +270,16 @@ pub(crate) fn watch(
             server.stop();
         };
         let mut finished = false;
+        let mut session = String::new();
+        let mut seen = |e: &Event| {
+            if let Event::Init { session_id, .. } = e {
+                session.clone_from(session_id);
+            }
+            matches!(e, Event::Done(_))
+        };
         match inner.recv_timeout(Duration::from_secs(wait)) {
             Ok(e) => {
-                finished |= matches!(e, Event::Done(_));
+                finished |= seen(&e);
                 let _ = tx.send(e);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -260,10 +298,11 @@ pub(crate) fn watch(
             Err(mpsc::RecvTimeoutError::Disconnected) => {}
         }
         for e in inner {
-            finished |= matches!(e, Event::Done(_));
+            finished |= seen(&e);
             let _ = tx.send(e);
         }
         if !finished {
+            interrupt(&server, &session);
             retire();
         }
     });
