@@ -559,7 +559,7 @@ impl App {
                 let host = self.api().and_then(|a| a.host()).unwrap_or_default();
                 self.chat.notice(
                     format!(
-                        "The chat on {host} couldn't start. {e} Send your message again to retry."
+                        "The chat on {host} couldn't start. Send your message again to try once more. If it keeps failing, check that the computer is still on."
                     ),
                     true,
                 );

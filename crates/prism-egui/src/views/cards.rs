@@ -780,7 +780,10 @@ impl App {
             Ok(End::Finished) => "The build is finished: every card is done.".to_string(),
             Ok(End::Stopped) => "The build is stopped. Resume build carries on from the first card that is not done.".to_string(),
             Ok(End::NeedsYou) => "Some cards need you; the rest are built. Retry, reopen or hold the red ones, then resume.".to_string(),
-            Err(e) => format!("The build could not run: {e}"),
+            Err(e) => {
+                self.log(format!("the build could not run: {e:#}"));
+                "The build couldn't start. Check that you can write to the project folder, then press Resume build.".to_string()
+            }
         });
         if let (Some(ws), Some(id)) = (
             self.ws().cloned(),

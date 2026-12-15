@@ -56,7 +56,11 @@ impl Starter for Helpers {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| anyhow!("Prism's command line could not start: {e}"))?;
+            .map_err(|_| {
+                anyhow!(
+                    "Sharing couldn't start. Close Prism and open it again, then try once more."
+                )
+            })?;
         let stdin = child.stdin.take();
         // Keep the last thing it said, without ever letting its pipe fill up.
         let said = Arc::new(Mutex::new(String::new()));

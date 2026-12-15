@@ -268,7 +268,7 @@ impl App {
                 }
                 self.setup.dirty = true;
             }
-            Err(e) => self.problem(Problem::new("Reloading didn't work.", e)),
+            Err(e) => self.problem(Problem::new("Your settings couldn't be reloaded. The old ones are still in use. Close and reopen the project to try again.", e)),
         }
     }
 
@@ -774,7 +774,9 @@ impl App {
                     self.log(format!("adding a folder: {e}"));
                     self.toast("That folder couldn't be added.");
                 }
-                Err(e) => self.toast(e.to_string()),
+                Err(Refusal::Missing(_)) => {
+                    self.toast("That folder isn't there any more. Pick another one.")
+                }
             }
         }
     }

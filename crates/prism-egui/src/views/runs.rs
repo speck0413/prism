@@ -502,8 +502,14 @@ impl App {
                 self.runs.sandbox_card = Some(e[SANDBOX_MARK.len()..].to_string());
             }
             Err(e) => {
-                self.runs.result = Some((false, "The run could not start or go on.".into()));
-                self.problem(Problem::new("The run could not start or go on.", e));
+                self.runs.result = Some((
+                    false,
+                    "The run couldn't start or carry on. Try again from Runs.".into(),
+                ));
+                self.problem(Problem::new(
+                    "The run couldn't start or carry on. Try again from Runs.",
+                    e,
+                ));
             }
         }
     }

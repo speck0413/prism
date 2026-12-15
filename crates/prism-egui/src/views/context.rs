@@ -274,7 +274,7 @@ impl App {
         let new = prism_core::compaction::set_window(&text, model, tokens);
         if let Err(e) = prism_core::config::Config::parse(&new) {
             self.problem(Problem::new(
-                "That setting couldn't be saved because it would break prism.toml.",
+                "That setting couldn't be saved because it would make your project settings invalid. Pick another value.",
                 format!("{e:#}"),
             ));
             return;
@@ -288,7 +288,7 @@ impl App {
                 self.context.dirty = true;
             }
             Err(e) => self.problem(Problem::new(
-                "prism.toml couldn't be written.",
+                "Your project settings couldn't be saved. Check that you can write to the project folder, then try again.",
                 format!("{e}"),
             )),
         }
