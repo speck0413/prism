@@ -12,7 +12,7 @@
 
 use crate::templates;
 use crate::workspace::Workspace;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -523,11 +523,10 @@ impl Plan {
     }
 
     pub fn save(&self, ws: &Workspace) -> Result<()> {
-        let p = Self::path(ws, &self.id);
-        std::fs::create_dir_all(p.parent().unwrap())?;
-        let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(&tmp, &p).with_context(|| format!("saving {}", p.display()))
+        crate::statefile::write(
+            &Self::path(ws, &self.id),
+            serde_json::to_string_pretty(self)?.as_bytes(),
+        )
     }
 
     pub fn load(ws: &Workspace, id: &str) -> Option<Self> {
@@ -2038,6 +2037,30 @@ fn finish(ws: &Workspace, plan: &mut Plan, reason: &str, tickets: Vec<Ticket>) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saving_one_plan_at_once_never_fails() {
+        use super::Plan;
+        let d = tempfile::tempdir().unwrap();
+        let ws = crate::workspace::Workspace::at(d.path());
+        let plan = Plan::new("an idea");
+        plan.save(&ws).unwrap();
+        let hs: Vec<_> = (0..8)
+            .map(|_| {
+                let (ws, mut plan) = (ws.clone(), plan.clone());
+                std::thread::spawn(move || {
+                    for i in 0..40 {
+                        plan.updated = i;
+                        plan.save(&ws).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert!(Plan::load(&ws, &plan.id).is_some());
+    }
+
     #[test]
     fn the_agents_wording_reads_agents_call() {
         assert_eq!(shown("Your call. Your call"), "Agent's call. Agent's call");

@@ -297,19 +297,17 @@ pub fn unavailable() -> Vec<String> {
 
 /// Record the outcome of a call on `id`.
 pub fn mark(id: &str, available: bool) {
-    let mut map = read_availability();
-    map.insert(
-        id.to_string(),
-        serde_json::json!({
-            "status": if available { "available" } else { "unavailable" },
-            "ts": crate::engine::now_iso(),
-        }),
-    );
+    let entry = serde_json::json!({
+        "status": if available { "available" } else { "unavailable" },
+        "ts": crate::engine::now_iso(),
+    });
+    // A cache: one that does not parse starts again (nothing a person wrote is in it).
     let path = availability_path();
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::create_dir_all(cache_dir())
-        .and_then(|()| std::fs::write(&tmp, Value::Object(map).to_string()))
-        .and_then(|()| std::fs::rename(&tmp, &path));
+    let _ = crate::statefile::locked(&path, || {
+        let mut map = read_availability();
+        map.insert(id.to_string(), entry);
+        crate::statefile::write(&path, Value::Object(map).to_string().as_bytes())
+    });
 }
 
 #[cfg(test)]

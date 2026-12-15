@@ -262,16 +262,9 @@ impl RunState {
     }
 
     pub fn save(&self, ws: &Workspace) {
-        let path = state_path(ws);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(text) = serde_json::to_string_pretty(self) {
             // Written whole and renamed, so a stop in the middle leaves the old file.
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            let _ = crate::statefile::write(&state_path(ws), text.as_bytes());
         }
     }
 

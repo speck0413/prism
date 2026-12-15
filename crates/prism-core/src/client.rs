@@ -197,20 +197,14 @@ pub mod hosts {
     }
 
     pub fn record(host: &str, os: HostOs, arch: &str, launch: Launch) {
-        let mut map = read();
         let new = json!({ "os": os, "arch": arch, "launch": launch });
-        if map.get(host) == Some(&new) {
+        if read().get(host) == Some(&new) {
             return;
         }
-        map.insert(host.to_string(), new);
-        let dir = crate::registry::state_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(text) = serde_json::to_string(&map) {
-            let tmp = dir.join(format!("remote-hosts.json.{}.tmp", std::process::id()));
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, file());
-            }
-        }
+        let _ =
+            crate::statefile::update_json(&file(), false, |map: &mut BTreeMap<String, Value>| {
+                map.insert(host.to_string(), new);
+            });
     }
 }
 

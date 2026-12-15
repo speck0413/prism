@@ -190,18 +190,14 @@ pub fn set_chat_mode(ws: &Workspace, chat: &str, mode: &ChatMode) {
     if chat.is_empty() {
         return;
     }
-    let mut all = read_modes(ws);
-    all.insert(chat.to_string(), mode.clone());
+    // Under the file's lock, read whole: holders that keep their chats' modes at once never
+    // lose each other's, and a file that does not parse is left as it is.
     let path = mode_path(ws);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&all) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
+    let _ = crate::statefile::locked(&path, || {
+        let mut all: BTreeMap<String, ChatMode> = crate::statefile::read_json_or_default(&path)?;
+        all.insert(chat.to_string(), mode.clone());
+        crate::statefile::write(&path, &serde_json::to_vec_pretty(&all)?)
+    });
 }
 
 /// Switch the chat `key` to the mode `word` (`ask`, `code`, `plan`; a word after `plan` says
@@ -592,15 +588,12 @@ pub fn save(ws: &Workspace, session_id: &str, saved: &Saved) {
     if session_id.is_empty() {
         return;
     }
-    let mut all = read_all(ws);
-    all.insert(session_id.to_string(), saved.clone());
     let path = store_path(ws);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&all) {
-        let _ = std::fs::write(path, text);
-    }
+    let _ = crate::statefile::locked(&path, || {
+        let mut all: BTreeMap<String, Saved> = crate::statefile::read_json_or_default(&path)?;
+        all.insert(session_id.to_string(), saved.clone());
+        crate::statefile::write(&path, &serde_json::to_vec_pretty(&all)?)
+    });
 }
 
 /// What was saved for the session, if anything.
@@ -734,5 +727,43 @@ mod tests {
         save(&ws, "s2", &Saved::default());
         assert_eq!(recall(&ws, "s1").unwrap().profile, Some(Kind::Research));
         assert_eq!(recall(&ws, "s2").unwrap().profile, None);
+    }
+
+    #[test]
+    fn chats_keeping_their_modes_at_once_lose_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        let hs: Vec<_> = (0..8)
+            .map(|t| {
+                let ws = ws.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        set_chat_mode(&ws, &format!("c{t}-{i}"), &ChatMode::default());
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let kept = (0..8)
+            .flat_map(|t| (0..25).map(move |i| format!("c{t}-{i}")))
+            .filter(|c| kept_mode(&ws, c).is_some())
+            .count();
+        assert_eq!(kept, 200);
+    }
+
+    #[test]
+    fn a_mode_file_that_does_not_parse_is_left_as_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        set_chat_mode(&ws, "a", &ChatMode::default());
+        let torn = "{\"a\": {";
+        std::fs::write(mode_path(&ws), torn).unwrap();
+        set_chat_mode(&ws, "b", &ChatMode::default());
+        assert_eq!(std::fs::read_to_string(mode_path(&ws)).unwrap(), torn);
+        std::fs::write(store_path(&ws), torn).unwrap();
+        save(&ws, "s1", &Saved::default());
+        assert_eq!(std::fs::read_to_string(store_path(&ws)).unwrap(), torn);
     }
 }

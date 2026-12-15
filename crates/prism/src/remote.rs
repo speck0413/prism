@@ -691,16 +691,16 @@ mod seq {
     }
 
     /// Write the map atomically: a temp file in the same directory, then a rename.
+    /// Under the file's lock, so the saver thread and `finish` (and other clients) never lose
+    /// each other's numbers; a file that does not parse is left as it is.
     pub fn save(t: &Target, id: &str, n: u64) {
-        let mut map = read();
-        map.insert(key(t, id), n);
-        let _ = std::fs::create_dir_all(state_dir());
-        if let Ok(text) = serde_json::to_string(&map) {
-            let tmp = state_dir().join(format!("remote-seq.json.{}.tmp", std::process::id()));
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, file());
-            }
-        }
+        let _ = prism_core::statefile::update_json(
+            &file(),
+            false,
+            |map: &mut BTreeMap<String, u64>| {
+                map.insert(key(t, id), n);
+            },
+        );
     }
 
     /// Records the last seen sequence number as events arrive: written at most once a second
