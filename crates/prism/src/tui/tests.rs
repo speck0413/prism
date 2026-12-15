@@ -75,8 +75,15 @@ case "$*" in
     elif [ -f "$D/run.$text" ]; then
       # A Code turn's edit: an Edit call, and the script makes the change.
       echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"a.txt","old_string":"before","new_string":"after"}}],"usage":{}}}'
+      # A second edited file when the test asks for one (`second_file` holds its name).
+      if [ -f "$D/second_file" ]; then
+        cat "$D/second_file"
+      fi
       bash "$D/run.$text"
       echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e1","content":"ok"}]}}'
+      if [ -f "$D/second_file" ]; then
+        echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e2","content":"ok"}]}}'
+      fi
       reply="edited it"
     else
       reply="echo $text"
@@ -2553,4 +2560,208 @@ fn effort_is_chosen_with_a_slash_command_and_the_next_session_runs_with_it() {
         argv.contains("--effort\0low") && argv.contains("--resume"),
         "{argv:?}"
     );
+}
+
+// ---------------------------------------------------------------- the model of a host's chat, the fallback card, the diff pager
+
+/// Lines of the inbox of the host's one live session.
+fn host_inbox(h: &host::FakeHost) -> String {
+    let id = h.session_id().unwrap();
+    std::fs::read_to_string(h.live_dir(&id).join("inbox.jsonl")).unwrap_or_default()
+}
+
+#[test]
+fn a_remote_chat_picks_its_model_on_the_host_in_order_with_its_messages() {
+    let (mut t, h) = remote_t();
+    t.key(KeyCode::F(2));
+    send(&mut t, "first");
+    t.poll_frame("echo first");
+    // A name that is not one of the host's choices is refused in words.
+    send(&mut t, "/model nonesuch");
+    t.poll_frame("The host has no model called nonesuch");
+    // The bare command opens the picker with Auto first and the host's models after it.
+    send(&mut t, "/model");
+    let frame = t.poll_frame("┌ Model");
+    assert!(frame.contains("1 Auto"), "{frame}");
+    assert!(frame.contains("(now)"), "{frame}");
+    t.shot("chat-remote-model-card");
+    let haiku = t
+        .app
+        .chat
+        .model_card
+        .as_ref()
+        .unwrap()
+        .iter()
+        .position(|(m, _)| m == "haiku")
+        .expect("the host offers haiku");
+    t.key(KeyCode::Char(
+        char::from_digit(haiku as u32 + 1, 10).unwrap(),
+    ));
+    t.poll_frame("from your next message.");
+    t.assert_not_frame("┌ Model");
+    send(&mut t, "second");
+    t.poll_frame("echo second");
+    // The host got the choice as a line of its inbox, between the two messages.
+    let inbox = host_inbox(&h);
+    let at = |needle: &str| {
+        inbox
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {inbox}"))
+    };
+    assert!(
+        at("first") < at("\"model\":\"haiku\"") && at("\"model\":\"haiku\"") < at("second"),
+        "{inbox}"
+    );
+    // Esc closes the picker without a choice.
+    send(&mut t, "/model");
+    t.poll_frame("┌ Model");
+    t.key(KeyCode::Esc);
+    t.assert_not_frame("┌ Model");
+    h.stop_all();
+}
+
+/// A second model of the project's own whose server is down, and a fallback list that ends on Claude.
+fn fallback_list(t: &mut T, port: u16) {
+    let prefs = t.path("state/prefs");
+    std::fs::create_dir_all(&prefs).unwrap();
+    std::fs::write(
+        prefs.join("prism.toml"),
+        format!(
+            "[fallback]\norder = [\"shed\", \"claude\"]\n\n[models.shed]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:{port}\"\nmodel = \"shed\"\n"
+        ),
+    )
+    .unwrap();
+    t.app.reload(&prism_core::reload::Item::ALL);
+}
+
+#[test]
+fn the_unreachable_card_offers_the_fallback_list_and_f_moves_the_chat_and_sends() {
+    let mut t = T::new();
+    fallback_list(&mut t, free_port());
+    send(&mut t, "/model shed");
+    send(&mut t, "hello shed");
+    let frame = t.wait_frame("can't be reached");
+    assert!(frame.contains("R = Try again"), "{frame}");
+    assert!(frame.contains("F = Continue on "), "{frame}");
+    assert!(frame.contains("S = Stop here"), "{frame}");
+    t.shot("chat-model-unreachable-fallback");
+    assert!(!t.path("t/starts").exists());
+    t.key(KeyCode::Char('f'));
+    // Counted like the other apps do, said in words, and the held message went to the next entry.
+    t.wait_frame("Fallback 1:");
+    t.wait_frame("echo hello shed");
+    assert_eq!(prism_core::fallback::count(&t.app.ws), 1);
+    assert_eq!(t.app.chat.model_override.as_deref(), Some("sonnet"));
+    t.assert_not_frame("F = Continue on");
+}
+
+#[test]
+fn without_a_fallback_list_the_card_has_only_retry_and_stop() {
+    let mut t = T::new();
+    own_model(&mut t, free_port());
+    send(&mut t, "/model shed");
+    send(&mut t, "hello");
+    let frame = t.wait_frame("can't be reached");
+    assert!(!frame.contains("F = "), "{frame}");
+    // F is not a key of this card: the card stays.
+    t.key(KeyCode::Char('f'));
+    t.assert_frame("R = Try again | S = Stop here");
+}
+
+#[test]
+fn diff_lists_the_files_of_the_last_code_turn_and_pages_a_coloured_patch() {
+    let mut t = T::new();
+    let root = t.ws.root.clone();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(root.join(".git/info/exclude"), ".prism/\n").unwrap();
+    let long: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(root.join("a.txt"), "before\n").unwrap();
+    std::fs::write(root.join("b.txt"), &long).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "one"]);
+    // No turn yet: nothing to review.
+    send(&mut t, "/diff");
+    t.wait_frame("Nothing to undo");
+    let edited: String = (1..=60)
+        .map(|n| match n {
+            1 => "line one\n".to_string(),
+            10..=50 => format!("changed {n}\n"),
+            _ => format!("line {n}\n"),
+        })
+        .collect();
+    std::fs::write(t.path("t/edited.txt"), &edited).unwrap();
+    std::fs::write(
+        t.path("t/run.edit"),
+        format!(
+            "echo after > a.txt; cp {} b.txt\n",
+            t.path("t/edited.txt").display()
+        ),
+    )
+    .unwrap();
+    let write = serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"e2","name":"Write","input":{"file_path":"b.txt","content":edited}}],"usage":{}}});
+    std::fs::write(t.path("t/second_file"), format!("{write}\n")).unwrap();
+    send(&mut t, "/code");
+    t.wait_frame("Code mode: it can edit files");
+    send(&mut t, "edit");
+    t.wait_frame("Changed 2 file(s): a.txt, b.txt.");
+    t.wait("the turn", |a| !a.chat_busy());
+    send(&mut t, "/diff");
+    let frame = t.wait_frame("changed 2 files");
+    assert!(
+        frame.contains("a.txt") && frame.contains("b.txt"),
+        "{frame}"
+    );
+    assert!(frame.contains("+1") && frame.contains("-1"), "{frame}");
+    t.shot("chat-diff-files");
+    // Down, Enter: b.txt's patch, with its added and removed lines coloured.
+    t.key(KeyCode::Down);
+    t.key(KeyCode::Enter);
+    let frame = t.wait_frame("┌ b.txt");
+    assert!(
+        frame.contains("+line one") && frame.contains("-line 1"),
+        "{frame}"
+    );
+    let (x, y) = t.find("+line one");
+    assert_eq!(
+        t.last[(x, y)].fg,
+        t.app.theme.fg(super::theme::Tok::Ok).fg.unwrap_or_default()
+    );
+    let (x, y) = t.find("-line 1");
+    assert_eq!(
+        t.last[(x, y)].fg,
+        t.app
+            .theme
+            .fg(super::theme::Tok::Error)
+            .fg
+            .unwrap_or_default()
+    );
+    t.shot("chat-diff-patch");
+    // The second change is below the first screen: paging reaches it, Home goes back.
+    t.assert_not_frame("+changed 50");
+    t.key(KeyCode::PageDown);
+    t.key(KeyCode::PageDown);
+    t.wait_frame("+changed 50");
+    t.key(KeyCode::Home);
+    t.wait_frame("+line one");
+    // p goes to the previous file (a.txt), Esc to the list, Esc closes.
+    t.key(KeyCode::Char('p'));
+    t.wait_frame("┌ a.txt");
+    t.assert_frame("+after");
+    t.key(KeyCode::Esc);
+    t.wait_frame("changed 2 files");
+    t.key(KeyCode::Esc);
+    t.assert_not_frame("changed 2 files");
+    t.assert_frame("Message");
 }

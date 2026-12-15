@@ -13,6 +13,10 @@ pub(in crate::tui) struct ProbeCard {
     model: String,
     why: String,
     held: Held,
+    /// The next entry of `[fallback] order`, when the list has one left (the same rule the
+    /// host's chat uses), and the entries tried so far in this chain.
+    next: Option<prism_core::fallback::Target>,
+    tried: Vec<String>,
 }
 
 impl App {
@@ -33,9 +37,19 @@ impl App {
             return false;
         }
         let Err(why) = prism_core::reach::check(cfg, &model) else {
+            self.chat.probe_tried.clear();
             return false;
         };
+        // The fallback list, as the host's chat reads it: the next entry not tried yet.
+        let current = prism_core::fallback::key_of(cfg, &model);
+        if !self.chat.probe_tried.contains(&current) {
+            self.chat.probe_tried.push(current.clone());
+        }
+        let tried = self.chat.probe_tried.clone();
+        let next = prism_core::fallback::next(&self.rl.setup, &current, &tried);
         self.chat.probe_card = Some(ProbeCard {
+            next,
+            tried,
             model: prism_core::words::model_name(&model),
             why,
             held: Held {
@@ -47,8 +61,9 @@ impl App {
         true
     }
 
-    /// Keys of the unreachable-model card: R tries again, S (or Esc) stops. They are the card's
-    /// only while the message line is empty.
+    /// Keys of the unreachable-model card: R tries again, F goes on with the next entry of the
+    /// fallback list (when there is one), S (or Esc) stops. They are the card's only while the
+    /// message line is empty.
     pub(super) fn probe_card_key(&mut self, k: KeyEvent) -> bool {
         if self.chat.probe_card.is_none() || !self.chat.input.is_empty() || !k.modifiers.is_empty()
         {
@@ -61,8 +76,21 @@ impl App {
                 }
                 true
             }
+            KeyCode::Char('f' | 'F')
+                if self
+                    .chat
+                    .probe_card
+                    .as_ref()
+                    .is_some_and(|c| c.next.is_some()) =>
+            {
+                if let Some(card) = self.chat.probe_card.take() {
+                    self.probe_fallback(card);
+                }
+                true
+            }
             KeyCode::Char('s' | 'S') | KeyCode::Esc => {
                 if let Some(card) = self.chat.probe_card.take() {
+                    self.chat.probe_tried.clear();
                     let said = self.upkeep_words("probe_stopped", &[("model", &card.model)]);
                     self.chat_note(said);
                 }
@@ -70,6 +98,40 @@ impl App {
             }
             _ => false,
         }
+    }
+
+    /// Move the chat to the fallback entry, count it, and send the held message there.
+    fn probe_fallback(&mut self, card: ProbeCard) {
+        use prism_core::fallback;
+        let Some(to) = card.next else { return };
+        let cfg = &self.rl.setup.config;
+        let from_key = card.tried.last().cloned().unwrap_or_default();
+        let from = fallback::display_name(cfg, &from_key);
+        let u = fallback::Unavailable {
+            reason: fallback::UNREACHABLE.into(),
+            detail: card.why.clone(),
+            ..Default::default()
+        };
+        let why = fallback::why_words(Some(&self.ws), &from, &u);
+        let n = match fallback::record(&self.ws, "chat", &from_key, &to, &u, true) {
+            prism_core::stream::Event::Fallback { n, .. } => n,
+            _ => 0,
+        };
+        let said = self.upkeep_words(
+            "fallback_moved",
+            &[
+                ("n", &n.to_string()),
+                ("why", &why),
+                ("model", &to.model),
+                ("harness", &to.harness),
+            ],
+        );
+        self.chat_note(said);
+        self.chat.model_override = Some(to.setting.clone());
+        self.chat.auto_model = None;
+        self.refresh_model();
+        self.chat_restart_when_idle();
+        self.chat_send_held(card.held);
     }
 
     pub(super) fn probe_card_lines(&self, width: usize) -> Vec<Line<'static>> {
@@ -101,14 +163,17 @@ impl App {
             super::super::widgets::trunc(&format!("Your message: {shown}"), w),
             th.dim(),
         ));
-        out.push(bar(
-            format!(
-                "R = {} | S = {}",
-                self.upkeep_words("probe_retry", &[]),
-                self.upkeep_words("probe_stop", &[])
-            ),
-            th.fg(Tok::Accent),
-        ));
+        let mut keys = format!("R = {}", self.upkeep_words("probe_retry", &[]));
+        if let Some(to) = &card.next {
+            keys.push_str(&format!(
+                " | F = {}",
+                self.upkeep_words("fallback_yes", &[("model", &to.model)])
+            ));
+        }
+        keys.push_str(&format!(" | S = {}", self.upkeep_words("probe_stop", &[])));
+        for l in wrap(&keys, w) {
+            out.push(bar(l, th.fg(Tok::Accent)));
+        }
         out
     }
 

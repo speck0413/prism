@@ -333,9 +333,7 @@ impl App {
                     c.interrupt();
                 }
             }
-            "model" => self.chat_note(
-                "The host picks the model by its own settings; see Settings there.".into(),
-            ),
+            "model" => self.remote_model(args),
             _ if self.api.is_remote() && name.starts_with("mcp:") => {
                 let server = name.trim_start_matches("mcp:");
                 if self
@@ -424,6 +422,10 @@ impl App {
                     }
                     let _ = tx.send(Msg::SessionEnded { gen });
                 });
+                // A model chosen before the session was there goes first, in order with the messages.
+                if let Some(m) = &self.chat.model_override {
+                    a.control.set_model(m, self.chat.effort_override.as_deref());
+                }
                 for (text, opts) in std::mem::take(&mut self.chat.held) {
                     let _ = a.control.send_routed(&text, opts);
                 }

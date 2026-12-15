@@ -319,6 +319,62 @@ pub struct TurnDiff {
     pub cut: bool,
 }
 
+/// One file of a turn's patch: its path, the counts and the patch lines after the header
+/// (hunk headers, context, additions, removals).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiff {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub lines: Vec<String>,
+}
+
+impl TurnDiff {
+    /// The patch split by file, in the order git wrote it. A file with no hunk (a binary or a
+    /// mode change) has no lines.
+    pub fn by_file(&self) -> Vec<FileDiff> {
+        let mut out: Vec<FileDiff> = Vec::new();
+        for line in self.diff.lines() {
+            if let Some(head) = line.strip_prefix("diff --git ") {
+                // `a/<path> b/<path>`: the path is what follows the last ` b/`.
+                let path = head
+                    .rfind(" b/")
+                    .map_or(head, |i| &head[i + 3..])
+                    .to_string();
+                out.push(FileDiff {
+                    path,
+                    added: 0,
+                    removed: 0,
+                    lines: Vec::new(),
+                });
+                continue;
+            }
+            let Some(f) = out.last_mut() else { continue };
+            if f.lines.is_empty() && !line.starts_with("@@") {
+                continue;
+            }
+            if line.starts_with('+') {
+                f.added += 1;
+            } else if line.starts_with('-') {
+                f.removed += 1;
+            }
+            f.lines.push(line.to_string());
+        }
+        // A file git listed but the (cut) patch does not reach still has a row.
+        for name in &self.files {
+            if !out.iter().any(|f| &f.path == name) {
+                out.push(FileDiff {
+                    path: name.clone(),
+                    added: 0,
+                    removed: 0,
+                    lines: Vec::new(),
+                });
+            }
+        }
+        out
+    }
+}
+
 pub fn review(root: &Path, chat: &str, id: &str) -> Result<TurnDiff> {
     let (before, after) = pair(root, chat, id)?;
     let files = changed_between(root, &before, &after)?
@@ -761,6 +817,32 @@ mod tests {
     // Low-level restore fixtures explicitly claim every change they make.
     fn finish(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
         Ok(finish_selected(root, chat, id, |_, _, _, _| true)?.0)
+    }
+
+    #[test]
+    fn a_turn_diff_splits_by_file_with_counts_and_keeps_listed_files_the_patch_lacks() {
+        let view = TurnDiff {
+            files: vec!["a b.txt".into(), "sub/c.rs".into(), "bin.dat".into()],
+            diff: "diff --git a/a b.txt b/a b.txt\nindex 1..2 100644\n--- a/a b.txt\n+++ b/a b.txt\n@@ -1,2 +1,2 @@\n same\n-old\n+new\n\
+                   diff --git a/sub/c.rs b/sub/c.rs\nnew file mode 100644\n--- /dev/null\n+++ b/sub/c.rs\n@@ -0,0 +1,2 @@\n+x\n+y\n"
+                .into(),
+            cut: false,
+        };
+        let files = view.by_file();
+        assert_eq!(files.len(), 3);
+        assert_eq!(
+            (files[0].path.as_str(), files[0].added, files[0].removed),
+            ("a b.txt", 1, 1)
+        );
+        assert_eq!(files[0].lines[0], "@@ -1,2 +1,2 @@");
+        assert_eq!(files[0].lines.len(), 4);
+        assert_eq!(
+            (files[1].path.as_str(), files[1].added, files[1].removed),
+            ("sub/c.rs", 2, 0)
+        );
+        // Listed by git, but no patch reached us: still a row, with nothing to show.
+        assert_eq!(files[2].path, "bin.dat");
+        assert!(files[2].lines.is_empty());
     }
 
     #[test]

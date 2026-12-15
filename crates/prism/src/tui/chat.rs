@@ -21,7 +21,9 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::collections::HashSet;
 
+mod diffview;
 mod files;
+mod modelpick;
 mod msgactions;
 mod upkeep;
 
@@ -154,7 +156,7 @@ pub(super) struct Chat {
     /// The effort the person chose (`/effort`); `None`: the setting's.
     pub(super) effort_override: Option<String>,
     family: Option<String>,
-    model_override: Option<String>,
+    pub(super) model_override: Option<String>,
     limit: Option<u64>,
     ctx_tokens: Option<u64>,
     pub cost: f64,
@@ -214,6 +216,11 @@ pub(super) struct Chat {
     pub(super) sent_files: Vec<String>,
     /// The chat's model cannot be reached: the question, until R (retry) or S (stop).
     pub(super) probe_card: Option<upkeep::ProbeCard>,
+    /// The fallback entries a chain of unreachable models has tried.
+    pub(super) probe_tried: Vec<String>,
+    /// The model picker of a chat on a host: the host's choices (what is sent, what is shown).
+    pub(super) diff: Option<diffview::DiffView>,
+    pub(super) model_card: Option<Vec<(String, String)>>,
     /// When the last turn ended (seconds, `topics::now`), and the cache tier it wrote: when the
     /// chat has been quiet long enough it is compacted in the background.
     pub(super) last_done: u64,
@@ -314,6 +321,9 @@ impl Chat {
             sent_names: Vec::new(),
             sent_files: Vec::new(),
             probe_card: None,
+            probe_tried: Vec::new(),
+            diff: None,
+            model_card: None,
             last_done: 0,
             ttl_1h: None,
             idle_done: false,
@@ -1255,6 +1265,9 @@ impl App {
             self.topic_cycle();
             return;
         }
+        if self.diff_key(k) {
+            return;
+        }
         if self.chat_list_key(k) {
             return;
         }
@@ -1269,6 +1282,7 @@ impl App {
             || self.slash_key(k)
             || self.switch_card_key(k)
             || self.probe_card_key(k)
+            || self.model_card_key(k)
             || self.file_key(k)
             || self.ask_card_key(k)
             || self.size_card_key(k)
@@ -1946,6 +1960,9 @@ impl App {
         if self.chat.probe_card.is_some() {
             return self.probe_card_lines(width);
         }
+        if self.chat.model_card.is_some() {
+            return self.model_card_lines(width);
+        }
         if self.chat.ask_card.is_some() {
             return self.ask_card_lines(width);
         }
@@ -2613,6 +2630,7 @@ impl App {
                 self.chat_note(format!("model: {label}"));
             }
             "effort" => self.chat_effort(args),
+            "diff" => self.chat_diff(args),
             "web" if args.is_empty() => {
                 self.chat_note("Type your question after /web.".into());
             }
@@ -2649,6 +2667,10 @@ impl App {
                     self.chat_note(format!("Extensions: {}", ext.join("  ")));
                 }
                 self.chat_note("Context: /skill:NAME  /rules:FILE  /design:NAME  /mcp:NAME".into());
+                self.chat_note(
+                    "Review: /diff [turn] shows what a Code turn changed.  Effort: /effort [level]"
+                        .into(),
+                );
             }
             _ if name.starts_with("mcp:") => {
                 let server = name.trim_start_matches("mcp:");
@@ -2929,6 +2951,11 @@ impl App {
         let text_w = width.saturating_sub(2).max(1);
         let (rows_all, (crow, ccol)) = input_rows(&self.chat.input, text_w);
         let input_h = rows_all.len().min(INPUT_MAX) as u16;
+        if self.chat.diff.is_some() {
+            let lines = self.diff_lines(area.height as usize, width);
+            f.render_widget(Paragraph::new(lines), area);
+            return;
+        }
         let mut card = self.chat_list_lines(width);
         if card.is_empty() {
             card = self.attach_lines(width);
