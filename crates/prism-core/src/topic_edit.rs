@@ -852,6 +852,63 @@ impl<'a> Editor<'a> {
         })
     }
 
+    /// After the chat's holder stopped: the current topic's last message, when it has no answer,
+    /// and `unsent` (messages the holder acknowledged but never took) each get `note` after
+    /// them, so the person sees they were not answered and can send them again. The brief is
+    /// left as it is (no model call while a chat opens). True when anything was added.
+    pub fn mark_unanswered(&self, chat: &str, unsent: &[String], note: &str) -> Result<bool> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
+        let mut idx = Index::load(self.ws, chat).context("no such chat")?;
+        let topic = idx.current.clone();
+        let old = self.blocks(chat, &topic);
+        let unanswered = |b: &Block| {
+            matches!(b, Block::Turn { user, answer, meta }
+                if !user.trim().is_empty() && answer.is_empty() && meta.is_empty())
+        };
+        // The messages at the end that have no answer (the one that was running, and any sent
+        // after it that waited).
+        let cut = old.iter().rev().take_while(|b| unanswered(b)).count();
+        if cut == 0 && unsent.iter().all(|u| u.trim().is_empty()) {
+            return Ok(false);
+        }
+        let first_cut = old.len() - cut;
+        let mut blocks: Vec<Block> = Vec::new();
+        for (i, b) in old.into_iter().enumerate() {
+            blocks.push(b);
+            if i >= first_cut {
+                blocks.push(Block::Note(note.to_string()));
+            }
+        }
+        let t = idx
+            .threads
+            .iter_mut()
+            .find(|t| t.id == topic)
+            .context("no such topic")?;
+        for u in unsent.iter().map(|u| u.trim()).filter(|u| !u.is_empty()) {
+            blocks.push(Block::Turn {
+                user: u.to_string(),
+                answer: String::new(),
+                meta: String::new(),
+            });
+            blocks.push(Block::Note(note.to_string()));
+            t.messages.push(u.chars().take(MAX_MESSAGE_CHARS).collect());
+            t.turns += 1;
+        }
+        let extra = t.messages.len().saturating_sub(MAX_MESSAGES);
+        t.messages.drain(..extra);
+        let t = t.clone();
+        let path = topic_file(self.ws, chat, &topic);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        crate::topics::write_whole(
+            &path,
+            format!("{}{}", header(chat, &t), join_blocks(&blocks)).as_bytes(),
+        )?;
+        idx.save(self.ws)?;
+        Ok(true)
+    }
+
     pub fn delete_topic(&self, chat: &str, topic: &str) -> Result<()> {
         let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
@@ -1405,5 +1462,43 @@ mod tests {
             w.join().unwrap();
         }
         assert_eq!(Index::load(&ws, &c).unwrap().threads.len(), 1 + 50);
+    }
+
+    #[test]
+    fn messages_left_without_an_answer_are_noted_once_and_lost_ones_come_back() {
+        let (_d, ws, cfg) = setup();
+        let c = chat(
+            &ws,
+            &cfg,
+            &[("Main", &[("one", "answer one"), ("two", ""), ("three", "")])],
+        );
+        let ed = Editor::new(&ws, &cfg);
+        assert!(ed.mark_unanswered(&c, &["four".into()], "cut off").unwrap());
+        let cut = || Block::Note("cut off".into());
+        let turn = |u: &str| Block::Turn {
+            user: u.into(),
+            answer: String::new(),
+            meta: String::new(),
+        };
+        let b = read_blocks(&ws, &c, "t1");
+        assert_eq!(b.len(), 7, "{b:?}");
+        assert!(matches!(&b[0], Block::Turn { answer, .. } if answer == "answer one"));
+        assert_eq!(
+            b[1..],
+            [
+                turn("two"),
+                cut(),
+                turn("three"),
+                cut(),
+                turn("four"),
+                cut()
+            ]
+        );
+        let idx = Index::load(&ws, &c).unwrap();
+        assert_eq!(idx.threads[0].messages.last().unwrap(), "four");
+        assert_eq!(idx.threads[0].turns, 4);
+        // Opened again: nothing more to say.
+        assert!(!ed.mark_unanswered(&c, &[], "cut off").unwrap());
+        assert_eq!(read_blocks(&ws, &c, "t1").len(), 7);
     }
 }

@@ -251,6 +251,7 @@ auto_switch_free: Switch to {{to}} for this? The conversation reloads.
 auto_switch_yes: Switch
 auto_switch_keep: Keep {{from}}
 auto_switched: Now on {{to}}.
+turn_cut_off: This answer was cut off when Prism stopped. Send it again to retry.
 handover_model_unknown: Prism was updated and could not tell which model this chat was on, so it is on Auto again. Pick a model to change that.
 model_list_failed: The server answered HTTP {{status}} when pi asked for the model list. Check the address and try again.
 model_key_destination: This key belongs to a different server. Enter a new key or remove the saved key.

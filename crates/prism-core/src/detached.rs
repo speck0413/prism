@@ -423,6 +423,54 @@ impl Paths {
     pub fn command(&self, cmd: &str) -> Result<()> {
         append_line(&self.control(), cmd)
     }
+
+    /// The inbox messages the holder has taken: the byte offset just after each one's line, one
+    /// per line. A holder makes the file when it starts, so its absence means a holder from
+    /// before it was kept (nothing can be told about its messages).
+    pub fn taken(&self) -> PathBuf {
+        self.dir.join("taken")
+    }
+
+    /// Made once a later holder of the chat has shown what this one left unanswered.
+    pub fn recovered(&self) -> PathBuf {
+        self.dir.join("recovered")
+    }
+
+    /// Record that the inbox messages whose lines end at `ends` were taken (their turn is in
+    /// the chat's record, or they were not messages for a turn).
+    pub fn take(&self, ends: &[u64]) -> Result<()> {
+        if ends.is_empty() {
+            return Ok(());
+        }
+        let lines: Vec<String> = ends.iter().map(u64::to_string).collect();
+        append_line(&self.taken(), &lines.join("\n"))
+    }
+
+    /// The messages of a holder that ended (killed, or stopped) that it acknowledged but never
+    /// took: their inbox lines, oldest first. `None` when the holder kept no record of what it
+    /// took, or a later holder already showed them.
+    pub fn untaken(&self) -> Option<Vec<String>> {
+        if self.recovered().exists() {
+            return None;
+        }
+        let taken: std::collections::HashSet<u64> = fs::read_to_string(self.taken())
+            .ok()?
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect();
+        Some(
+            Tail::new()
+                .read_ends(&self.inbox())
+                .into_iter()
+                .filter(|(line, end)| {
+                    !taken.contains(end)
+                        && (!inbox_text(line).trim().is_empty()
+                            || !inbox_opts(line).files.is_empty())
+                })
+                .map(|(line, _)| line)
+                .collect(),
+        )
+    }
 }
 
 /// How long a viewer file counts after its last touch.
@@ -557,7 +605,20 @@ impl Tail {
         self.lines(path, 256, 64 * 1024)
     }
 
+    /// Like [`Tail::read`], each line with the byte offset just after it: what names an inbox
+    /// line for good (the file is only ever appended to).
+    pub fn read_ends(&mut self, path: &Path) -> Vec<(String, u64)> {
+        self.lines_at(path, usize::MAX, u64::MAX)
+    }
+
     fn lines(&mut self, path: &Path, count: usize, bytes: u64) -> Vec<String> {
+        self.lines_at(path, count, bytes)
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect()
+    }
+
+    fn lines_at(&mut self, path: &Path, count: usize, bytes: u64) -> Vec<(String, u64)> {
         let Ok(mut file) = fs::File::open(path) else {
             return Vec::new();
         };
@@ -580,7 +641,7 @@ impl Tail {
             let line = String::from_utf8_lossy(&buf);
             let line = line.trim_end_matches('\r');
             if !line.is_empty() {
-                lines.push(line.to_owned());
+                lines.push((line.to_owned(), self.offset));
             }
         }
         lines

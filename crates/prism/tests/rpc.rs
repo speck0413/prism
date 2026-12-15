@@ -4958,3 +4958,159 @@ mod mixed_version {
         old.close();
     }
 }
+
+/// Send a signal (`-KILL`, `-STOP`, `-CONT`) to a process.
+#[cfg(target_os = "linux")]
+fn signal(sig: &str, pid: &str) {
+    let _ = std::process::Command::new("kill")
+        .args([sig, pid])
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// The fields of `/proc/<pid>/stat` after the command name (state first), when it runs.
+#[cfg(target_os = "linux")]
+fn proc_stat(pid: &str) -> Option<Vec<String>> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    Some(rest.split_whitespace().map(String::from).collect())
+}
+
+/// No such process any more, or a zombie nobody reaped yet: it runs nothing.
+#[cfg(target_os = "linux")]
+fn gone(pid: &str) -> bool {
+    proc_stat(pid).is_none_or(|f| f[0] == "Z")
+}
+
+/// The live processes of the process group `pgid`.
+#[cfg(target_os = "linux")]
+fn group_members(pgid: &str) -> Vec<String> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|p| proc_stat(p).is_some_and(|f| f[0] != "Z" && f[2] == pgid))
+        .collect()
+}
+
+/// Stop the holder while its session state is free, so messages are still accepted for it but
+/// it takes none of them.
+#[cfg(target_os = "linux")]
+fn freeze(t: &T, id: &str, holder: &str) {
+    let lock = t.live_dir(&t.proj(), id).join("state.lock");
+    poll("the holder frozen with its state free", || {
+        signal("-STOP", holder);
+        let free = std::process::Command::new("flock")
+            .arg("-n")
+            .arg(&lock)
+            .arg("true")
+            .status()
+            .unwrap()
+            .success();
+        if !free {
+            signal("-CONT", holder);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        free.then_some(())
+    });
+}
+
+// Audit B, problem 7: a holder killed (-9) in the middle of a turn. Each round the agent is
+// mid-turn (a slow fake), a second message is acknowledged that the holder never takes, and the
+// holder is killed. Then: the agent and all it started are gone (by pid), the chat reopened shows
+// both messages with the cut-off note (in the topic file and to the person), nothing ran again
+// by itself, and Resend runs one again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holder_killed_mid_turn_marks_the_turn_keeps_each_acknowledged_message_and_leaves_no_agent() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let start = |r: &mut Rpc, chat: &str| {
+        r.call("session.start", json!({"path": p, "chat": chat}))["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let mut id = start(&mut r, "new");
+    let chat = poll("the chat in the state", || {
+        t.state(&t.proj(), &id)["chat"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(String::from)
+    });
+    let topic = t.proj().join(format!(".prism/chats/{chat}/topics/t1.md"));
+    let note = "This answer was cut off when Prism stopped. Send it again to retry.";
+    r.call("session.send", json!({"path": p, "id": id, "text": "base"}));
+    t.wait_text(&t.proj(), &id, "echo base");
+    let rounds = 3;
+    for round in 0..rounds {
+        let (hang, lost) = (format!("hang{round}"), format!("lost{round}"));
+        let agent_file = t.p(&format!("t/agent.{hang}"));
+        std::fs::write(t.p(&format!("t/tools.{hang}")), "").unwrap();
+        std::fs::write(
+            t.p(&format!("t/run.{hang}")),
+            format!("echo $PPID > '{}'", agent_file.display()),
+        )
+        .unwrap();
+        std::fs::write(t.p(&format!("t/pause.{hang}")), "30").unwrap();
+        r.call("session.send", json!({"path": p, "id": id, "text": hang}));
+        let agent = poll("the agent mid-turn", || {
+            std::fs::read_to_string(&agent_file)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        let holder = t.state(&t.proj(), &id)["pid"].as_u64().unwrap().to_string();
+        freeze(&t, &id, &holder);
+        r.call("session.send", json!({"path": p, "id": id, "text": lost}));
+        signal("-KILL", &holder);
+        poll("the holder to be gone", || gone(&holder).then_some(()));
+        poll("the agent and what it started to end", || {
+            (gone(&agent) && group_members(&agent).is_empty()).then_some(())
+        });
+        id = start(&mut r, &chat);
+        t.wait_status(&t.proj(), &id, "idle");
+        let text = std::fs::read_to_string(&topic).unwrap();
+        for m in [&hang, &lost] {
+            let shown = format!("\n## user\n{m}\n\n## note\n{note}\n");
+            assert_eq!(text.matches(&shown).count(), 1, "{m}:\n{text}");
+        }
+        let notes = t
+            .events(&t.proj(), &id)
+            .iter()
+            .filter(|e| e["event"]["type"] == "note" && e["event"]["text"] == note)
+            .count();
+        assert_eq!(notes, 2 * (round + 1), "the reopened chat shows each note");
+    }
+    // Nothing that was cut off or lost ran again by itself.
+    let text = std::fs::read_to_string(&topic).unwrap();
+    for round in 0..rounds {
+        for m in [format!("hang{round}"), format!("lost{round}")] {
+            assert_eq!(
+                text.matches(&format!("\n## user\n{m}\n")).count(),
+                1,
+                "{text}"
+            );
+            assert!(!text.contains(&format!("echo {m}")), "{text}");
+        }
+    }
+    // Resend (one action) runs the last one again: answered, and no note left after it.
+    let last = format!("lost{}", rounds - 1);
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "/msg:resend last"}),
+    );
+    let text = poll("the message sent again answered", || {
+        std::fs::read_to_string(&topic)
+            .ok()
+            .filter(|s| s.contains(&format!("\n## user\n{last}\n\n## assistant\n")))
+    });
+    assert_eq!(
+        text.matches(&format!("\n## user\n{last}\n")).count(),
+        1,
+        "{text}"
+    );
+    r.close();
+}

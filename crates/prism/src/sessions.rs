@@ -603,8 +603,8 @@ impl Ctx {
 
 /// What a holder does with what arrives in its files.
 trait Driver {
-    /// One inbox line.
-    fn line(&mut self, line: &str);
+    /// One inbox line, and the byte offset just after it (what names it in the inbox).
+    fn line(&mut self, line: &str, end: u64);
     /// One control line (`interrupt`, `stop`, `reload`).
     fn control(&mut self, cmd: &str);
 }
@@ -823,6 +823,11 @@ pub fn serve(id: &str, mut o: Serve) -> Result<()> {
     }
     lock.write(&initial)?;
     drop(lock);
+    // Says this holder records the messages it takes (see `Paths::untaken`).
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.taken())?;
     let cx = Ctx {
         owner: Arc::new(Mutex::new(Some(owner))),
         paths: paths.clone(),
@@ -945,8 +950,8 @@ fn hold(cx: &Ctx, mut driver: impl Driver, start: Option<(u64, u64)>) -> Result<
                     driver.control(line.trim());
                 }
             }
-            for line in inbox.read(&cx.paths.inbox()) {
-                driver.line(&line);
+            for (line, end) in inbox.read_ends(&cx.paths.inbox()) {
+                driver.line(&line, end);
             }
             if stop {
                 driver.control("stop");
@@ -980,7 +985,7 @@ struct Plain {
 }
 
 impl Driver for Plain {
-    fn line(&mut self, line: &str) {
+    fn line(&mut self, line: &str, _: u64) {
         if !self.cx.active() {
             return;
         }
@@ -1063,7 +1068,8 @@ enum Work {
     Stop,
     /// Queued by the pump after the final event of this session generation.
     End(u64),
-    Line(String, Option<String>, SendOpts, Option<String>),
+    /// A message: its text, sender's id, options, model choice and where its inbox line ends.
+    Line(String, Option<String>, SendOpts, Option<String>, u64),
     Seen(Event),
     /// The person answered the question `id` with `key`.
     Choose(String, String),
@@ -1136,6 +1142,7 @@ impl Routed {
             room_retry: None,
             idle_done: false,
             handover_failed: false,
+            untaken: Vec::new(),
         };
         if let Some(chat) = o.chat {
             worker.open_chat(&chat, o.resume.as_deref(), o.takeover.is_some())?;
@@ -1179,6 +1186,7 @@ impl Routed {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 w.run(item);
+                w.mark_taken();
             }
         });
         Ok((driver, thread))
@@ -1186,7 +1194,7 @@ impl Routed {
 }
 
 impl Driver for Routed {
-    fn line(&mut self, line: &str) {
+    fn line(&mut self, line: &str, end: u64) {
         if !self.cx.active() {
             return;
         }
@@ -1229,9 +1237,13 @@ impl Driver for Routed {
             cid: detached::inbox_cid(line),
             files: opts.files.clone(),
         });
-        let _ = self
-            .work
-            .send(Work::Line(text, detached::inbox_cid(line), opts, choice));
+        let _ = self.work.send(Work::Line(
+            text,
+            detached::inbox_cid(line),
+            opts,
+            choice,
+            end,
+        ));
     }
 
     fn control(&mut self, cmd: &str) {
@@ -1387,6 +1399,9 @@ struct Worker {
     room_retry: Option<Option<String>>,
     /// The idle conversation was compacted already (until the next turn).
     idle_done: bool,
+    /// Messages handled but not yet recorded as taken (their inbox line ends): a message that
+    /// waits for the topic card is not in the chat's record yet.
+    untaken: Vec<u64>,
 }
 
 /// The fallback question waiting for the person's answer: where it goes, what was unavailable.
@@ -1486,7 +1501,10 @@ impl Worker {
                     self.cx.session_ended();
                 }
             }
-            Work::Line(text, cid, opts, choice) => self.handle(&text, cid, opts, choice),
+            Work::Line(text, cid, opts, choice, end) => {
+                self.untaken.push(end);
+                self.handle(&text, cid, opts, choice);
+            }
             Work::Seen(e) => self.seen(e),
             Work::Choose(id, key) => self.choose(&id, &key),
             Work::Mode(word) => self.set_mode(&word),
@@ -1665,6 +1683,9 @@ impl Worker {
             } else {
                 // A record its holder died before filling gets its messages back.
                 prism_core::topics::Topics::seed_from_transcript(&self.ws, &cfg.topics, chat);
+                if !quiet {
+                    self.recover_unanswered(&cfg, chat);
+                }
                 prism_core::topics::Topics::open_chat(&self.ws, &cfg.topics, &cfg.backend, chat)
                     .context("cannot open saved chat")?
             });
@@ -1713,6 +1734,63 @@ impl Worker {
         self.topics_event();
         self.mode_event();
         Ok(())
+    }
+
+    /// A saved chat opened again after its holder stopped (killed, or the machine went down):
+    /// what that holder left unanswered is shown as such in the chat's record, with a note each
+    /// time, so the person can send it again (Resend). That is the message whose answer was cut
+    /// off, and messages it acknowledged but never took. Nothing runs again by itself. Only
+    /// earlier holders are looked at: this one holds the chat (see [`Owner::bind`]).
+    fn recover_unanswered(&self, cfg: &prism_core::config::Config, chat: &str) {
+        let mut earlier: Vec<Paths> = detached::list(&self.ws)
+            .into_iter()
+            .filter(|s| s.chat == chat)
+            .filter_map(|s| Paths::new(&self.ws, &s.id).ok())
+            .filter(|p| p.dir != self.cx.paths.dir)
+            .collect();
+        // Oldest first, as they were sent.
+        earlier.reverse();
+        let mut unsent = Vec::new();
+        for p in &earlier {
+            for line in p.untaken().unwrap_or_default() {
+                let text = detached::inbox_text(&line);
+                let opts = detached::inbox_opts(&line);
+                let files: &[String] = if text.trim_start().starts_with('/') {
+                    &[]
+                } else {
+                    &opts.files
+                };
+                unsent.push(modes::with_attachments(Some(&self.ws), files, &text));
+            }
+        }
+        let note = prism_core::templates::message(Some(&self.ws), "turn_cut_off", &[]);
+        let editor = prism_core::topic_edit::Editor::new(&self.ws, &cfg.topics);
+        if let Err(e) = editor.mark_unanswered(chat, &unsent, &note) {
+            // Left for the next opening to try again.
+            eprintln!("{e:#}");
+            return;
+        }
+        for p in earlier.iter().filter(|p| p.taken().exists()) {
+            let _ = std::fs::write(p.recovered(), b"");
+        }
+    }
+
+    /// Record the messages handled since the last call as taken, unless one waits for the
+    /// person's answer on the topic card: it is not in the chat's record until then.
+    fn mark_taken(&mut self) {
+        if self.untaken.is_empty()
+            || self
+                .chat
+                .as_ref()
+                .and_then(|c| c.topics.as_ref())
+                .is_some_and(|t| t.waiting())
+        {
+            return;
+        }
+        if let Err(e) = self.cx.paths.take(&self.untaken) {
+            eprintln!("{e:#}");
+        }
+        self.untaken.clear();
     }
 
     /// The chat's mode, for every viewer.
@@ -4228,7 +4306,7 @@ mod tests {
         a.cx.emit(&Event::Text {
             text: "late".into(),
         });
-        a.line("late");
+        a.line("late", 0);
         assert_eq!(paths.read_state().unwrap(), b);
         assert_eq!(std::fs::read(paths.events()).unwrap_or_default(), before);
         assert!(rx.try_recv().is_err());
@@ -4238,7 +4316,7 @@ mod tests {
             control: session.control(),
             stopping: false,
         };
-        plain.line("late");
+        plain.line("late", 0);
         assert!(wire.cmds.try_recv().is_err());
     }
 
@@ -4295,7 +4373,7 @@ mod tests {
 
     struct Nothing;
     impl Driver for Nothing {
-        fn line(&mut self, _: &str) {}
+        fn line(&mut self, _: &str, _: u64) {}
         fn control(&mut self, _: &str) {}
     }
 
@@ -4423,8 +4501,8 @@ mod tests {
     fn ordered_interrupt_is_confirmed_by_the_worker_after_the_line() {
         let dir = tempfile::tempdir().unwrap();
         let (mut holder, mut worker, rx) = paused_chat(dir.path());
-        holder.line("hello");
-        holder.line(r#"{"text":"","control":"interrupt"}"#);
+        holder.line("hello", 0);
+        holder.line(r#"{"text":"","control":"interrupt"}"#, 0);
         assert!(matches!(rx.try_recv(), Ok(Work::Line(..))));
         worker.run(rx.try_recv().expect("interrupt queued after send"));
         let events = std::fs::read_to_string(holder.cx.paths.events()).unwrap();
