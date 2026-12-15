@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Build Prism.app and a .dmg (macOS only: needs hdiutil and codesign).
-# usage: packaging/macos/build-app.sh VERSION BIN_DIR OUT_FILE.dmg
+# usage: packaging/macos/build-app.sh VERSION BIN_DIR OUT_FILE.dmg [offline]
+# The offline flavour also carries the default document models in Contents/MacOS/models.
 # The app's main executable is prism-gui; the prism CLI sits next to it in Contents/MacOS.
 # Not signed with a Developer ID and not notarised (see README, "Install"). An ad-hoc signature
 # ("-") is applied only so Apple Silicon will launch the edited bundle.
 set -euo pipefail
-version=$1; bin=$2; out=$3
+version=$1; bin=$2; out=$3; flavour=${4:-normal}
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 # CFBundleVersion wants dotted numbers only: 0.1.0-rc.1 -> 0.1.0
@@ -15,7 +16,7 @@ app=$tmp/dmg/Prism.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 0755 "$bin/prism-gui" "$app/Contents/MacOS/prism-gui"
 install -m 0755 "$bin/prism" "$app/Contents/MacOS/prism"
-"$here/../ocr-models.sh" "$app/Contents/MacOS"
+if [ "$flavour" = offline ]; then "$here/../models.sh" "$app/Contents/MacOS"; fi
 
 icon_key=""
 if [ -f "$here/Prism.icns" ]; then

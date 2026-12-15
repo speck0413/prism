@@ -1228,12 +1228,24 @@ Markdown with page markers, the page/table/figure index and search terms).
   folder read-only in its sandbox. Live check (Haiku, a scanned 20-page inductor datasheet, OCR
   on): one search and one page read found the maximum DC resistance on page 3.
   The prompt text is `prompts/docs-library.md`; each file gets one line (`attached_doc`).
-- **OCR.** Scanned pages are read with the PP-OCR models when they ship beside the executable
-  (`ppocr/`, or `../share/prism/ppocr/` for the .deb and the per-user install; `$DOCMILL_MODELS`
-  overrides). Without them the chip says "scanned pages could not be read: OCR models missing". The
-  packaging scripts (portable archives, .deb, .app, Windows zip and installers) get them with
-  `packaging/ocr-models.sh`: downloaded from RapidOCR's release, or copied from
-  `$PRISM_OCR_MODELS`, and checked against their SHA-256 either way. They are never in git.
+- **Document models** (`prism-core/src/docmodels`). docmill is built with its `ml` feature: the
+  layout (Heron) and table (TableFormer) networks are compiled in, their weights are read at run
+  time, like the OCR models. Four roles, each with a pinned default (repository, revision, file,
+  size, SHA-256). Resolution per role: custom (`[documents]` in user settings; a file, or a Hugging
+  Face file downloaded as given, no checksum) → bundled (`$DOCMILL_MODELS`, `models/` beside the
+  executable, `../share/prism/models`; older `ppocr/` folders still count) → the download cache.
+  `docmodels::apply` hands the paths to `docmill::set_model_paths` before each conversion; docmill
+  reloads a model only when its file changes. Without layout/table weights docmill's output is the
+  same as its default build; without OCR the chip says "scanned pages could not be read".
+  Downloads (`docmodels.download` over RPC; Settings in all three front ends) run in one
+  background thread: HTTP/1.1 over rustls, redirects followed, `Range` resume from a `.part` file,
+  SHA-256 checked before the file is renamed into place, a plain offline message, user agent
+  "prism" and no other identifying header. Why `ml` and not `full` (weights embedded): `full` makes
+  the binary 373 MB instead of 25 MB and both flavours would then carry the models; `ml` output is
+  byte-identical to `full` once the weights are present.
+  Packaging: `packaging/models.sh` puts the same pins into a package's `models/` (copied from
+  `$PRISM_MODELS` or downloaded, SHA-256 checked either way); only the `-offline` packages call
+  it. The models are never in git.
 
 ### Attachment arms (benchmark, dev only)
 

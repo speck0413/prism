@@ -59,13 +59,22 @@ jobs:
           ext=""; [ "$RUNNER_OS" = Windows ] && ext=".exe"
           mkdir -p bin dist
           cp "target/${{ matrix.target }}/release/prism$ext" "target/${{ matrix.target }}/release/prism-gui$ext" bin/
+      # Each system ships two flavours: "offline" carries the default document models, the normal
+      # one downloads them when asked (Settings > Document models). Fetch them once per job,
+      # checked against their pinned SHA-256; packaging/models.sh then copies from PRISM_MODELS.
+      - name: Fetch default document models
+        run: |
+          packaging/models.sh "$RUNNER_TEMP/docmodels"
+          echo "PRISM_MODELS=$RUNNER_TEMP/docmodels/models" >> "$GITHUB_ENV"
 
       # ---- Linux: portable tar.gz, .deb ----
       - name: Package Linux
         if: runner.os == 'Linux'
         run: |
           packaging/portable.sh "$VERSION" bin "dist/prism-$VERSION-linux-x86_64.tar.gz"
+          packaging/portable.sh "$VERSION" bin "dist/prism-$VERSION-linux-x86_64-offline.tar.gz" offline
           packaging/linux/build-deb.sh "$VERSION" bin dist amd64
+          packaging/linux/build-deb.sh "$VERSION" bin dist amd64 offline
 
       # ---- macOS: Prism.app in a .dmg, portable tar.gz (unsigned, not notarised) ----
       - name: Package macOS
@@ -73,7 +82,9 @@ jobs:
         run: |
           arch="${{ matrix.target == 'aarch64-apple-darwin' && 'arm64' || 'x86_64' }}"
           packaging/portable.sh "$VERSION" bin "dist/prism-$VERSION-macos-$arch.tar.gz"
+          packaging/portable.sh "$VERSION" bin "dist/prism-$VERSION-macos-$arch-offline.tar.gz" offline
           packaging/macos/build-app.sh "$VERSION" bin "dist/Prism-$VERSION-macos-$arch.dmg"
+          packaging/macos/build-app.sh "$VERSION" bin "dist/Prism-$VERSION-macos-$arch-offline.dmg" offline
 
       # ---- Windows: portable zip, per-user and all-users NSIS installers ----
       - name: Stage Windows files
@@ -82,7 +93,7 @@ jobs:
           mkdir stage
           cp bin/prism.exe bin/prism-gui.exe packaging/windows/path.ps1 stage/
           if [ -f LICENSE ]; then cp LICENSE stage/LICENSE; else cp packaging/LICENSE stage/LICENSE; fi
-          packaging/ocr-models.sh stage
+          packaging/models.sh stage
       - name: Portable zip
         if: runner.os == 'Windows'
         shell: pwsh
@@ -90,8 +101,10 @@ jobs:
           $name = "prism-$env:VERSION-windows-x86_64"
           New-Item -ItemType Directory -Force -Path "zip/$name" | Out-Null
           Copy-Item stage/prism.exe, stage/prism-gui.exe, stage/LICENSE "zip/$name/"
-          Copy-Item -Recurse stage/ppocr "zip/$name/"
           Compress-Archive -Path "zip/$name" -DestinationPath "dist/$name.zip"
+          # The offline zip unpacks to the same folder name, with the models beside the programs.
+          Copy-Item -Recurse stage/models "zip/$name/"
+          Compress-Archive -Path "zip/$name" -DestinationPath "dist/$name-offline.zip"
       - name: Ensure makensis
         if: runner.os == 'Windows'
         shell: pwsh
@@ -109,10 +122,14 @@ jobs:
         run: |
           $stage = (Resolve-Path stage).Path
           $dist = (Resolve-Path dist).Path
-          makensis /V2 "/DVERSION=$env:VERSION" "/DSTAGE=$stage" "/DOUTFILE=$dist\prism-$env:VERSION-windows-x86_64-setup-user.exe" packaging/windows/prism-user.nsi
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          makensis /V2 "/DVERSION=$env:VERSION" "/DSTAGE=$stage" "/DOUTFILE=$dist\prism-$env:VERSION-windows-x86_64-setup-all-users.exe" packaging/windows/prism-all.nsi
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $base = "$dist\prism-$env:VERSION-windows-x86_64"
+          foreach ($mode in "user", "all-users") {
+            $nsi = if ($mode -eq "user") { "packaging/windows/prism-user.nsi" } else { "packaging/windows/prism-all.nsi" }
+            makensis /V2 "/DVERSION=$env:VERSION" "/DSTAGE=$stage" "/DOUTFILE=$base-setup-$mode.exe" $nsi
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            makensis /V2 /DOFFLINE "/DVERSION=$env:VERSION" "/DSTAGE=$stage" "/DOUTFILE=$base-setup-$mode-offline.exe" $nsi
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

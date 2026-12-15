@@ -142,10 +142,9 @@ for it.
 
 - **Formats:** PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), CSV, TSV, HTML and Markdown.
   A file may be up to 20 MB.
-- **OCR is on by default.** Pages with no text layer (scans) are read with the PP-OCR models, which
-  the release packages ship next to the program. If they are missing, the file chip says
-  "scanned pages could not be read: OCR models missing". `DOCMILL_MODELS` can point at another
-  folder of models.
+- **OCR is on by default.** Pages with no text layer (scans) are read with the OCR models (see
+  "Document models" below). If they are missing, the file chip says "scanned pages could not be
+  read: OCR models missing".
 - **One library per chat**, in `.prism/chats/<chat>/library.docs`: the originals, their Markdown
   with page markers, and an index of pages, tables and figures. It does not go into the prompt. The
   agent reads only what it needs, on every backend, with `prism docs`:
@@ -158,6 +157,30 @@ for it.
   Add `-l FILE` to use another library; without it the command uses the library of the chat folder
   it runs in. Output is short (4 KB by default; `--max-bytes` changes it) and each hit starts with
   its page. See `docs/DESIGN.md` ("Attachments").
+
+### Document models
+
+Four models help read documents: OCR text detection and OCR text recognition (scanned pages), page
+layout and table structure (PDFs). Without them Prism still converts files, with simpler layout and
+tables, and scanned pages stay unread.
+
+- The **offline** packages (`...-offline`) carry the default models (about 350 MB). The normal
+  packages do not: Settings > Document models (desktop app, web app and terminal UI) shows each
+  model, whether it is present, its size, and a Download button. Nothing downloads without you
+  asking. Downloads resume if interrupted and are checked against their pinned SHA-256.
+- Defaults (pinned revision and SHA-256 in `packaging/models.sh`): PP-OCRv6 small detection and
+  recognition from RapidOCR (ModelScope, Apache-2.0), Docling's layout Heron
+  (`docling-project/docling-layout-heron`, Apache-2.0) and TableFormer fast
+  (`docling-project/docling-models`, CDLA-Permissive-2.0) from Hugging Face.
+- **Custom model:** for any role, give a file path or a Hugging Face file
+  (`hf:owner/name@revision/path` or a `huggingface.co/.../resolve/...` link). Prism uses it as
+  given, with no checksum. It is saved as `[documents]` in your user settings.
+- Where Prism looks, in order: your custom model, the models shipped beside the program
+  (`models/` next to it, `../share/prism/models` for the .deb and the per-user install, or
+  `$DOCMILL_MODELS`), then the download folder (`%LOCALAPPDATA%\prism\models` on Windows,
+  `~/.cache/prism/models` elsewhere; `$PRISM_MODELS_CACHE` overrides).
+- Downloads go to `huggingface.co` and `modelscope.cn` only (`HF_ENDPOINT` changes the first) and
+  send no personal details. Offline, Prism says so and points at the offline packages.
 
 ## Backends
 
@@ -197,7 +220,9 @@ moves on its own. See `docs/DESIGN.md` ("Tiered fallback").
 
 ## Install
 
-Download from the GitHub Releases page; every release lists `SHA256SUMS`.
+Download from the GitHub Releases page; every release lists `SHA256SUMS`. Each package comes in two
+flavours: the normal one, and `-offline` with the default document models inside (see "Document
+models"), for machines without internet access.
 
 **Windows**
 - `prism-VERSION-windows-x86_64-setup-user.exe` installs for the current user only: no admin

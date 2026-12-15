@@ -52,10 +52,14 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp path.ps1 ../LICENSE "$stage/"
 touch "$stage"/prism{,-gui}.exe
-mkdir "$stage/ppocr" && touch "$stage"/ppocr/PP-OCRv6_{det,rec}_small.onnx
-for mode in user all; do
-    log="$stage/$mode.log"
-    makensis -V4 "-DSTAGE=$stage" "-DOUTFILE=$stage/$mode.exe" "prism-$mode.nsi" >"$log" || { cat "$log"; exit 1; }
+mkdir -p "$stage/models/ppocr" "$stage/models/heron" "$stage/models/tableformer/fast"
+touch "$stage"/models/ppocr/PP-OCRv6_{det,rec}_small.onnx "$stage/models/heron/model.safetensors" \
+    "$stage/models/tableformer/fast/tableformer_fast.safetensors"
+for flavour in normal offline; do
+  for mode in user all; do
+    log="$stage/$mode-$flavour.log"
+    define=""; if [ "$flavour" = offline ]; then define=-DOFFLINE; fi
+    makensis -V4 $define "-DSTAGE=$stage" "-DOUTFILE=$stage/$mode.exe" "prism-$mode.nsi" >"$log" || { cat "$log"; exit 1; }
     test -s "$stage/$mode.exe"
     # Check what NSIS actually emitted, after expanding macros for this mode.
     awk -v mode="$mode" '
@@ -77,4 +81,11 @@ for mode in user all; do
                    cli < reg && reg < data && deletes >= 7 && checked > deletes)
         }
     ' "$log" || { echo "Unsafe uninstall sequence in $mode" >&2; exit 1; }
+    # Only the offline installers carry the models; both remove them on uninstall.
+    carried=$(grep -cE '^File: "(PP-OCRv6_(det|rec)_small\.onnx|model\.safetensors|tableformer_fast\.safetensors)"' "$log" || true)
+    want=0; if [ "$flavour" = offline ]; then want=4; fi
+    [ "$carried" = "$want" ] || { echo "$mode $flavour installer carries $carried model files, want $want" >&2; exit 1; }
+    removed=$(grep -cE '^Delete: .*\\models\\' "$log" || true)
+    [ "$removed" = 4 ] || { echo "$mode $flavour uninstaller removes $removed model files, want 4" >&2; exit 1; }
+  done
 done
