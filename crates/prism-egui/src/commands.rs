@@ -82,7 +82,9 @@ pub(crate) fn shortcut(cmd: Cmd) -> Option<&'static str> {
 impl App {
     /// A run or chat waiting for a choice (N-01).
     pub(crate) fn pending_choice_count(&self) -> usize {
-        usize::from(self.runs.pending.is_some()) + self.chat.open_cards()
+        usize::from(self.runs.pending.is_some())
+            + self.chat.open_cards()
+            + self.away.iter().map(|c| c.open_cards()).sum::<usize>()
     }
 
     fn folder_ready(&self) -> bool {

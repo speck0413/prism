@@ -4525,3 +4525,30 @@ fn switching_back_and_forth_between_live_chats_repeats_nothing() {
     once(&h, "echo first");
     once(&h, "echo third");
 }
+
+#[test]
+fn the_header_counts_a_chat_away_that_needs_you_and_opens_it() {
+    let env = Env::new();
+    let mut h = stream_then_new_chat(&env);
+    send_msg(&mut h, "hello");
+    wait_until(&mut h, "B answered", |h| {
+        has(h, "echo hello") && !h.state().chat_busy()
+    });
+    // A's turn ends over the size limit while B is on screen.
+    std::fs::write(env.path("t/tokens"), "100001").unwrap();
+    std::fs::write(env.path("t/go-on"), "").unwrap();
+    wait_until(&mut h, "the badge counts A", |h| has(h, "Needs you 1"));
+    // The header names the chat and its reason, red, though the card is not on screen.
+    assert!(h.query_by_label_contains("stream: ").is_some());
+    assert!(has(&h, "Choose") && !has(&h, "Stop here"));
+    shot(&mut h, "multichat-header-needs-you");
+    click(&mut h, "Needs you 1");
+    wait_until(&mut h, "A with its card", |h| has(h, "Stop here"));
+    assert!(!has(&h, "echo hello"));
+    // From B again, the header's Choose goes to A too.
+    click(&mut h, "Open chat hello");
+    wait_until(&mut h, "B", |h| has(h, "echo hello"));
+    assert!(has(&h, "Needs you 1"));
+    click(&mut h, "Choose");
+    wait_until(&mut h, "A again", |h| has(h, "Stop here"));
+}

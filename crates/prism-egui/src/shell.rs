@@ -607,11 +607,36 @@ impl App {
         self.ws.is_some() && self.stage() == Stage::Main
     }
 
-    pub(crate) fn pending_choice(&self) -> Option<(Main, &str)> {
+    /// What waits for the person first: a run, the chat on screen, then a chat away (with its
+    /// saved chat, which a click opens).
+    pub(crate) fn pending_choice(&self) -> Option<(Main, String, Option<String>)> {
         if self.runs.pending.is_some() {
-            Some((Main::Runs, "A run stopped and waits for your choice"))
-        } else {
-            self.chat.guard_reason().map(|reason| (Main::Chat, reason))
+            return Some((
+                Main::Runs,
+                "A run stopped and waits for your choice".into(),
+                None,
+            ));
+        }
+        if let Some(reason) = self.chat.guard_reason() {
+            return Some((Main::Chat, reason.into(), None));
+        }
+        self.away.iter().find_map(|c| {
+            let reason = c.guard_reason()?;
+            let topics = c.topics.as_ref()?;
+            let name = crate::tree::chat_name(&topics.index);
+            Some((
+                Main::Chat,
+                format!("{name}: {reason}"),
+                Some(topics.index.chat.clone()),
+            ))
+        })
+    }
+
+    /// Go where the choice waits: its page, or the chat away that asks.
+    pub(crate) fn go_to_choice(&mut self, page: Main, chat: Option<String>) {
+        match chat {
+            Some(chat) => self.open_saved_chat(&chat),
+            None => self.show_main(page),
         }
     }
 
@@ -630,12 +655,12 @@ impl App {
                 "Needs you",
                 "Claude needs you to sign in".to_string(),
             )
-        } else if let Some((page, reason)) = pending {
+        } else if let Some((page, reason, away)) = &pending {
             // The chat card already shows the reason on its own page.
-            let sub = if page == Main::Chat && self.main == page {
+            let sub = if *page == Main::Chat && self.main == *page && away.is_none() {
                 String::new()
             } else {
-                reason.to_string()
+                reason.clone()
             };
             (t.error, Icon::Person, "Needs you", sub)
         } else if busy && self.chat.compacting() {
@@ -681,7 +706,7 @@ impl App {
             egui::vec2(3., theme::STATUS_HEADER),
         );
         ui.painter().rect_filled(edge, 0, sc.solid);
-        let pending = pending.map(|(page, _)| page);
+        let pending = pending.map(|(page, _, away)| (page, away));
         let mut sign_in = false;
         let mut choose = None;
         let mut stop = false;
@@ -721,9 +746,12 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if signed_out {
                     sign_in = primary_compact(ui, "Sign in", true).clicked();
-                } else if let Some(page) = pending.filter(|page| *page != self.main) {
+                } else if let Some((page, away)) = pending
+                    .clone()
+                    .filter(|(page, away)| *page != self.main || away.is_some())
+                {
                     if primary_compact(ui, "Choose", true).clicked() {
-                        choose = Some(page);
+                        choose = Some((page, away));
                     }
                 }
                 if busy && button_compact(ui, "Stop", true).clicked() {
@@ -735,8 +763,8 @@ impl App {
         if sign_in {
             self.sign_in_open = true;
         }
-        if let Some(page) = choose {
-            self.show_main(page);
+        if let Some((page, away)) = choose {
+            self.go_to_choice(page, away);
         }
         if stop {
             self.chat.dialog = crate::views::chat::ChatDialog::Stop;
@@ -965,12 +993,12 @@ impl App {
                 let _ = r.on_hover_text(txt);
             }
             // Needs you or working, from every page.
-            if let Some((page, reason)) = self.pending_choice() {
+            if let Some((page, reason, away)) = self.pending_choice() {
                 let label = format!("Needs you {}", self.pending_choice_count());
                 let r = bar_item(ui, Icon::Person, &label, t.error.fg, t, false);
                 accessible_name(ui.ctx(), &r, &label);
                 if r.on_hover_text(reason).clicked() {
-                    self.show_main(page);
+                    self.go_to_choice(page, away);
                 }
             } else if self.chat.is_busy() {
                 bar_item(ui, Icon::Running, "Working", t.running.fg, t, false);
