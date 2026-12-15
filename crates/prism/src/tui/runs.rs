@@ -38,6 +38,17 @@ pub struct RunsState {
     pub(super) progress: Vec<String>,
     /// How the last run ended: (it worked, the sentence).
     pub(super) result: Option<(bool, String)>,
+    /// A run that did not start on uncommitted changes, until committed or cancelled.
+    pub(super) commit_first: Option<CommitFirst>,
+}
+
+/// The run that waits for the person's uncommitted files to be committed first.
+pub struct CommitFirst {
+    pub(super) files: Vec<String>,
+    pub(super) message: Input,
+    request: String,
+    check: String,
+    error: Option<String>,
 }
 
 impl RunsState {
@@ -127,6 +138,22 @@ impl App {
         if request.trim().is_empty() || self.runs.started.is_some() {
             return;
         }
+        // The person's uncommitted changes are committed first, or the run is cancelled.
+        let files = prism_core::gitguard::uncommitted(&self.ws.root).unwrap_or_default();
+        if !files.is_empty() {
+            let text = prism_core::gitguard::default_message();
+            self.runs.commit_first = Some(CommitFirst {
+                files,
+                message: Input {
+                    cursor: text.chars().count(),
+                    text,
+                },
+                request,
+                check,
+                error: None,
+            });
+            return;
+        }
         self.run_begins();
         let (ws, tx) = (self.ws.clone(), self.tx.clone());
         std::thread::spawn(move || {
@@ -154,6 +181,33 @@ impl App {
     /// Keys of the run box: n opens it; Tab moves between what to do and the check; Enter
     /// starts; Esc closes. False: not a key of the box.
     fn run_box_key(&mut self, k: KeyEvent) -> bool {
+        // The Commit first card: Enter commits the files with the message, Esc cancels.
+        if let Some(c) = self.runs.commit_first.as_mut() {
+            match k.code {
+                KeyCode::Esc => {
+                    self.runs.commit_first = None;
+                    self.runs.result = Some((false, "Cancelled; the run did not start.".into()));
+                }
+                KeyCode::Enter if !c.message.text.trim().is_empty() => {
+                    match prism_core::gitguard::commit_mine(
+                        &self.ws.root,
+                        &c.files,
+                        &c.message.text,
+                    ) {
+                        Ok(_) => {
+                            let (r, ch) = (c.request.clone(), c.check.clone());
+                            self.runs.commit_first = None;
+                            self.start_run(r, ch);
+                        }
+                        Err(e) => c.error = Some(format!("The commit did not work: {e:#}")),
+                    }
+                }
+                _ => {
+                    c.message.edit(k);
+                }
+            }
+            return true;
+        }
         if let Some((req, check, on_check)) = self.runs.form.as_mut() {
             match k.code {
                 KeyCode::Esc => self.runs.form = None,
@@ -187,6 +241,35 @@ impl App {
         let th = self.theme;
         let w = width.saturating_sub(4) as usize;
         let mut out = Vec::new();
+        if let Some(c) = &self.runs.commit_first {
+            out.push(Line::from(vec![
+                Span::styled(" ● Commit first ", th.bold(Tok::Error)),
+                Span::styled("The run did not start", th.fg(Tok::Error)),
+            ]));
+            out.push(Line::styled(
+                trunc(
+                    " These files have changes that are not committed yet. Prism only works on committed files, so it never undoes your edits or mixes them into its own work.",
+                    w,
+                ),
+                th.text(),
+            ));
+            for f in &c.files {
+                out.push(Line::styled(trunc(&format!("   {f}"), w), th.text()));
+            }
+            out.push(Line::styled(
+                trunc(&format!(" Commit message: {}▏", c.message.text), w),
+                th.text(),
+            ));
+            if let Some(e) = &c.error {
+                out.push(Line::styled(trunc(&format!(" {e}"), w), th.fg(Tok::Error)));
+            }
+            out.push(Line::styled(
+                " Enter Commit my changes first · Esc Cancel",
+                th.dim(),
+            ));
+            out.push(Line::raw(""));
+            return out;
+        }
         if let Some((req, check, on_check)) = &self.runs.form {
             let found = prism_core::config::Config::load(&self.ws)
                 .ok()

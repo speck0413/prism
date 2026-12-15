@@ -1354,6 +1354,76 @@ fn a_run_starts_from_the_runs_view() {
 }
 
 #[test]
+fn a_run_on_uncommitted_changes_asks_to_commit_them_first() {
+    let mut t = T::new();
+    let root = t.ws.root.clone();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Person"]);
+    git(&["config", "user.email", "person@example.com"]);
+    std::fs::write(root.join(".git/info/exclude"), ".prism/\n").unwrap();
+    std::fs::write(root.join("a.txt"), "before\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "one"]);
+    std::fs::write(root.join("a.txt"), "my edit\n").unwrap();
+    std::fs::write(root.join("notes.md"), "mine\n").unwrap();
+    std::fs::write(t.path("t/hook.1"), "touch built").unwrap();
+    t.key(KeyCode::F(3));
+    t.key(KeyCode::Char('n'));
+    t.type_text("make it build");
+    t.key(KeyCode::Tab);
+    t.type_text("test -f built");
+    t.key(KeyCode::Enter);
+    let frame = t.wait_frame("Commit first");
+    assert!(frame.contains("The run did not start"), "{frame}");
+    assert!(
+        frame.contains("a.txt") && frame.contains("notes.md"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("Enter Commit my changes first · Esc Cancel"),
+        "{frame}"
+    );
+    assert!(!t.path("t/prompt.1").exists(), "no agent was called");
+    t.shot("runs-commit-first");
+    // Esc cancels and starts nothing; the files stay as they are.
+    t.key(KeyCode::Esc);
+    t.wait_frame("Cancelled; the run did not start.");
+    assert!(!t.path("t/prompt.1").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "my edit\n"
+    );
+    // Again, with a message of the person's: one commit of exactly those files, then the run.
+    t.key(KeyCode::Char('n'));
+    t.type_text("make it build");
+    t.key(KeyCode::Tab);
+    t.type_text("test -f built");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Commit first");
+    for _ in 0.."My changes before Prism's work".chars().count() {
+        t.key(KeyCode::Backspace);
+    }
+    t.type_text("My edits");
+    t.key(KeyCode::Enter);
+    t.wait_frame("The run finished and its check passed.");
+    assert_eq!(
+        git(&["log", "-1", "--format=%s", "--name-only"])
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["My", "edits", "a.txt", "notes.md"]
+    );
+}
+
+#[test]
 fn check_setup_lists_the_folder_and_sets_a_check() {
     let mut t = T::new();
     // No check of the project's own: the placeholder again.
