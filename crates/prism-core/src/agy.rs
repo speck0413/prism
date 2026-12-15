@@ -14,7 +14,6 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::process::Command;
 
 /// The model setting that names Antigravity when `prism.toml` has no `[models.agy]`.
 pub const NAME: &str = "agy";
@@ -51,7 +50,7 @@ pub fn installed() -> bool {
 
 /// The model ids `agy models` lists (empty when agy cannot be run).
 pub fn models() -> Vec<String> {
-    let Ok(out) = Command::new(binary()).arg("models").output() else {
+    let Ok(out) = crate::childenv::command(binary()).arg("models").output() else {
         return Vec::new();
     };
     parse_models(&String::from_utf8_lossy(&out.stdout))
@@ -74,10 +73,6 @@ pub struct AgyCli {
     sandbox: SandboxConfig,
 }
 
-/// Tools that change files or run commands: a call given none of them runs with the workspace
-/// read-only in the sandbox (agy's own tools cannot be narrowed from its command line).
-const WRITE_TOOLS: [&str; 5] = ["Edit", "MultiEdit", "Write", "Bash", "NotebookEdit"];
-
 impl AgyCli {
     pub fn new(name: &str, entry: &ModelEntry, sandbox: &SandboxConfig) -> Self {
         Self {
@@ -97,11 +92,17 @@ impl AgyCli {
             s("--input-format"),
             s("stream-json"),
             s("--disable-slash-commands"),
-            // Print mode must never stop to ask; the sandbox is what bounds it.
-            s("--dangerously-skip-permissions"),
             s("--model"),
             spec.model.clone(),
         ];
+        if spec.meta.read_only {
+            // Ask mode: agy's own plan mode, and no permission-skipping flag; the sandbox also
+            // holds the project read-only.
+            a.extend([s("--mode"), s("plan")]);
+        } else {
+            // Print mode must never stop to ask; the sandbox is what bounds it.
+            a.push(s("--dangerously-skip-permissions"));
+        }
         if let Some(id) = &spec.resume {
             a.extend([s("--conversation"), id.clone()]);
         }
@@ -134,7 +135,10 @@ impl AgyCli {
     }
 
     fn version(&self) -> Option<String> {
-        let out = Command::new(&self.binary).arg("--version").output().ok()?;
+        let out = crate::childenv::command(&self.binary)
+            .arg("--version")
+            .output()
+            .ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -163,7 +167,7 @@ impl Backend for AgyCli {
         writable.push(call_tmp.dir().to_path_buf());
         let mut sandbox = AgentSandbox::resolve(&self.sandbox, &spec.ws, &spec.hide, &writable)
             .map_err(anyhow::Error::new)?;
-        if !spec.tools.iter().any(|t| WRITE_TOOLS.contains(&t.as_str())) {
+        if spec.meta.read_only {
             // Read-only call (a chat's Ask mode): the project itself is read-only; the call's
             // scratch folder stays writable (mounted again on top).
             sandbox.rules.read_only.push(sandbox.rules.root.clone());
@@ -666,6 +670,21 @@ mod tests {
         assert_eq!(a[i + 1], "gemini-4-neon-low");
         assert_eq!(a.last().map(String::as_str), Some("-p="));
         assert!(!a.iter().any(|x| x == "--conversation"));
+        // Code keeps its flag. Ask (read-only by mode, even with Bash in its tools for the
+        // document reader) gets none, and agy's plan mode instead.
+        assert!(a.iter().any(|x| x == "--dangerously-skip-permissions"));
+        assert!(!a.iter().any(|x| x == "--mode"));
+        spec.tools.push("Bash".into());
+        spec.meta.read_only = true;
+        let ask = agy.args(&spec);
+        assert!(
+            !ask.iter().any(|x| x.contains("skip-permissions")),
+            "{ask:?}"
+        );
+        let i = ask.iter().position(|x| x == "--mode").unwrap();
+        assert_eq!(ask[i + 1], "plan");
+        spec.meta.read_only = false;
+        spec.tools.pop();
         let line: Value = serde_json::from_str(AgyCli::input(&spec, "hi").trim()).unwrap();
         assert_eq!(line["event"], "user");
         assert_eq!(line["message"]["content"], "SYS\n\nhi");
