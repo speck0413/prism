@@ -3,15 +3,11 @@
 //! taps Keep on one the agent proposed.
 
 use crate::workspace::Workspace;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 
 /// The file's text; empty when it does not exist.
 pub fn read(ws: &Workspace) -> Result<String> {
-    let path = ws.memory_path();
-    if !path.exists() {
-        return Ok(String::new());
-    }
-    std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
+    Ok(crate::statefile::read_text(&ws.memory_path())?.unwrap_or_default())
 }
 
 /// The most characters of rules that are sent.
@@ -89,13 +85,15 @@ pub fn add(ws: &Workspace, fact: &str) -> Result<()> {
     if fact.is_empty() || fact.contains('\n') {
         bail!("a rule is one non-empty line");
     }
-    let mut text = read(ws)?;
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(&format!("- {fact}\n"));
-    check_cap(ws, &text)?;
-    write(ws, &text)
+    crate::statefile::locked(&ws.memory_path(), || {
+        let mut text = read(ws)?;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("- {fact}\n"));
+        check_cap(ws, &text)?;
+        write(ws, &text)
+    })
 }
 
 fn check_cap(ws: &Workspace, text: &str) -> Result<()> {
@@ -112,6 +110,10 @@ fn check_cap(ws: &Workspace, text: &str) -> Result<()> {
 
 /// Remove line `n` (1-based) and return it.
 pub fn forget(ws: &Workspace, n: usize) -> Result<String> {
+    crate::statefile::locked(&ws.memory_path(), || forget_locked(ws, n))
+}
+
+fn forget_locked(ws: &Workspace, n: usize) -> Result<String> {
     let text = read(ws)?;
     let mut lines: Vec<&str> = text.lines().collect();
     if n == 0 || n > lines.len() {
@@ -126,10 +128,9 @@ pub fn forget(ws: &Workspace, n: usize) -> Result<String> {
     Ok(removed)
 }
 
+/// Written whole beside the old file and renamed over it: a full disk never cuts the rules short.
 fn write(ws: &Workspace, text: &str) -> Result<()> {
-    std::fs::create_dir_all(ws.dir())?;
-    let path = ws.memory_path();
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+    crate::statefile::write(&ws.memory_path(), text.as_bytes())
 }
 
 #[cfg(test)]

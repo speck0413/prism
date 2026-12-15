@@ -8,13 +8,7 @@ const KEY: &str = "mcpServers";
 
 /// Read `mcp.json`; a missing file is an empty config.
 pub fn read(ws: &Workspace) -> Result<Value> {
-    let path = ws.mcp_path();
-    if !path.exists() {
-        return Ok(json!({ KEY: {} }));
-    }
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    Ok(crate::statefile::read_json(&ws.mcp_path())?.unwrap_or_else(|| json!({ KEY: {} })))
 }
 
 /// `mcp.json` reduced to the servers in `names` (other top-level fields are kept).
@@ -41,21 +35,14 @@ pub fn enabled_config(ws: &Workspace, names: &[String]) -> Result<Option<std::pa
 pub fn write_if_changed(path: &std::path::Path, value: &Value) -> Result<()> {
     let text = serde_json::to_string_pretty(value)? + "\n";
     if std::fs::read_to_string(path).ok().as_deref() != Some(text.as_str()) {
-        let dir = path.parent().context("config path has no parent")?;
-        std::fs::create_dir_all(dir)?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)?;
+        crate::statefile::write(path, text.as_bytes())?;
     }
     Ok(())
 }
 
 /// Write `mcp.json` pretty-printed.
 pub fn write(ws: &Workspace, value: &Value) -> Result<()> {
-    let path = ws.mcp_path();
-    let mut text = serde_json::to_string_pretty(value)?;
-    text.push('\n');
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+    crate::statefile::write(&ws.mcp_path(), &crate::statefile::encode(value, true)?)
 }
 
 fn servers_mut(value: &mut Value) -> Result<&mut Map<String, Value>> {
@@ -67,6 +54,10 @@ fn servers_mut(value: &mut Value) -> Result<&mut Map<String, Value>> {
 }
 
 fn insert(ws: &Workspace, name: &str, entry: Value) -> Result<()> {
+    crate::statefile::locked(&ws.mcp_path(), || insert_locked(ws, name, entry))
+}
+
+fn insert_locked(ws: &Workspace, name: &str, entry: Value) -> Result<()> {
     let mut value = read(ws)?;
     let servers = servers_mut(&mut value)?;
     if servers.contains_key(name) {
@@ -99,11 +90,13 @@ pub fn add_http(ws: &Workspace, name: &str, url: &str) -> Result<()> {
 
 /// Remove a server; errors if it does not exist.
 pub fn remove(ws: &Workspace, name: &str) -> Result<()> {
-    let mut value = read(ws)?;
-    if servers_mut(&mut value)?.remove(name).is_none() {
-        bail!("no MCP server named {name}");
-    }
-    write(ws, &value)
+    crate::statefile::locked(&ws.mcp_path(), || {
+        let mut value = read(ws)?;
+        if servers_mut(&mut value)?.remove(name).is_none() {
+            bail!("no MCP server named {name}");
+        }
+        write(ws, &value)
+    })
 }
 
 /// The tool definitions of the stdio server `name` in `mcp.json`, asked with `initialize` and

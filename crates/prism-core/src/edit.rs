@@ -126,7 +126,7 @@ pub fn set_choice(ws: &Workspace, c: &Choice, word: &str) -> Result<()> {
     let project = ws.config_path();
     if c.table == "route"
         && !has_value(
-            &std::fs::read_to_string(&project).unwrap_or_default(),
+            &crate::statefile::read_text(&project)?.unwrap_or_default(),
             c.table,
             c.key,
         )
@@ -140,21 +140,41 @@ pub fn set_choice(ws: &Workspace, c: &Choice, word: &str) -> Result<()> {
             Ok(())
         });
     }
-    let path = project;
-    let before = std::fs::read_to_string(&path).unwrap_or_default();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
-    }
-    std::fs::write(
-        &path,
-        with_value(&before, c.table, c.key, &format!("\"{word}\"")),
-    )
-    .with_context(|| format!("writing {}", path.display()))?;
-    if let Err(e) = crate::config::Config::load(ws) {
-        std::fs::write(&path, before).with_context(|| format!("writing {}", path.display()))?;
-        return Err(e.context(format!("{word:?} is not a choice for {}", c.key)));
-    }
-    Ok(())
+    edit_project(ws, true, |before| {
+        Ok(with_value(before, c.table, c.key, &format!("\"{word}\"")))
+    })
+    .map_err(|e| {
+        if crate::statefile::unreadable(&e).is_some() {
+            e
+        } else {
+            e.context(format!("{word:?} is not a choice for {}", c.key))
+        }
+    })
+}
+
+/// Change the project's `prism.toml` under its lock: `change` gets the text and gives the new
+/// text, which is written whole (a full disk never cuts the file short). A file that cannot be
+/// read, or is not UTF-8 text, is an error and is never replaced. With `check`, a change that
+/// leaves the settings unreadable is taken back and is an error.
+fn edit_project(
+    ws: &Workspace,
+    check: bool,
+    change: impl FnOnce(&str) -> Result<String>,
+) -> Result<()> {
+    use crate::statefile;
+    let path = ws.config_path();
+    statefile::locked(&path, || {
+        let before = statefile::read_text(&path)?.unwrap_or_default();
+        let after = change(&before)?;
+        statefile::write(&path, after.as_bytes())?;
+        if check {
+            if let Err(e) = crate::config::Config::load(ws) {
+                statefile::write(&path, before.as_bytes())?;
+                return Err(e);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Set `[escalate] auto`.
@@ -163,10 +183,7 @@ pub fn set_escalate_auto(ws: &Workspace, on: bool) -> Result<()> {
 }
 
 fn set_toml_value(ws: &Workspace, table: &str, key: &str, value: &str) -> Result<()> {
-    let path = ws.config_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    std::fs::write(&path, with_value(&text, table, key, value))
-        .with_context(|| format!("writing {}", path.display()))
+    edit_project(ws, false, |text| Ok(with_value(text, table, key, value)))
 }
 
 /// `text` with `key = value` set under `[table]` (`""`: the top level): the key's line is
@@ -485,6 +502,32 @@ mod tests {
         let result = crate::settings::set_route("auto", &serde_json::json!(["a"]));
         assert!(result.is_err());
         assert_eq!(std::fs::read(path).unwrap(), [0xff, 0xfe]);
+    }
+
+    /// A prism.toml saved in another encoding (an accented letter from Notepad) is never
+    /// replaced by the one setting being changed: the change is refused and says why.
+    #[test]
+    fn a_prism_toml_that_is_not_text_is_never_replaced_by_a_settings_change() {
+        use serde_json::json;
+        let (d, ws) = ws();
+        user_models(d.path());
+        let body = b"# saved by Notepad: caf\xe9\n[route]\nsmall = \"haiku\"\n\n[sandbox]\nenabled = true\n[memory]\nrules_max_chars = 999\n";
+        std::fs::write(ws.config_path(), body).unwrap();
+        let e = crate::settings::set(&ws, "model", &json!("sonnet")).unwrap_err();
+        assert!(format!("{e:#}").contains("prism.toml"), "{e:#}");
+        assert!(crate::statefile::unreadable(&e).is_some(), "{e:#}");
+        assert!(set_sandbox(&ws, false).is_err());
+        assert!(set_choice(
+            &ws,
+            &Choice {
+                table: "chat",
+                key: "effort",
+                empty: true
+            },
+            "high"
+        )
+        .is_err());
+        assert_eq!(std::fs::read(ws.config_path()).unwrap(), body);
     }
 
     #[test]

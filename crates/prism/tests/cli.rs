@@ -667,6 +667,11 @@ impl Env {
     }
 
     fn prism(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    /// The prism command `prism` runs.
+    fn command(&self, args: &[&str]) -> Command {
         let mut fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../prism-core/tests/fixtures/read_turn.jsonl");
         if let Ok(name) = std::fs::read_to_string(self.path("t/fixture")) {
@@ -683,7 +688,7 @@ impl Env {
             .env("PRISM_TEST_ARGV", self.path("argv"))
             .env("PRISM_TEST_FIXTURE", fixture);
         self.isolate(&mut cmd);
-        cmd.output().unwrap()
+        cmd
     }
 
     /// `prism init` without the default subagents, for tests about everything else: the
@@ -1343,6 +1348,42 @@ fn chat_remember_is_not_sent_to_the_model() {
     chat.finish();
     assert_eq!(env.ws_file(".prism/memory.md"), "- tabs, not spaces\n");
     assert_eq!(env.read("t/order.log"), "");
+}
+
+/// A disk that fills up while the rules are saved (a file-size limit stands in for it) leaves
+/// the old rules whole: the new file is written beside the old one, never over it.
+#[test]
+fn a_full_disk_never_cuts_the_rules_short() {
+    let env = Env::new();
+    env.init_plain();
+    let rules: String = (1..=18)
+        .map(|i| format!("- rule number {i} keeps this project tidy and its tests green\n"))
+        .collect();
+    let file = env.workspace().join(".prism/memory.md");
+    std::fs::write(&file, &rules).unwrap();
+    assert!(rules.len() > 1024);
+    let prism = env.command(&["remember", "one more rule"]);
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 1; exec \"$0\" \"$@\"")
+        .arg(prism.get_program())
+        .args(prism.get_args())
+        .current_dir(env.workspace());
+    for (k, v) in prism.get_envs() {
+        if let Some(v) = v {
+            cmd.env(k, v);
+        }
+    }
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "the rule could not be saved");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), rules);
+    let left: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]

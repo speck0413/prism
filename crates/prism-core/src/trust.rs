@@ -369,10 +369,10 @@ pub fn trust_extensions(ws: &Workspace) -> Result<Vec<String>> {
         }
     }
     let names = entries.keys().cloned().collect();
-    let path = store_file(ws);
-    std::fs::create_dir_all(path.parent().context("trust store path")?)?;
-    std::fs::write(&path, serde_json::to_string_pretty(&entries)?)
-        .with_context(|| format!("writing {}", path.display()))?;
+    crate::statefile::write(
+        &store_file(ws),
+        serde_json::to_string_pretty(&entries)?.as_bytes(),
+    )?;
     Ok(names)
 }
 

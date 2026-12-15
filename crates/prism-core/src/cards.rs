@@ -728,14 +728,20 @@ impl Plan {
 
     /// Write the ticket files again after the list changed.
     pub fn write_outputs(&self, ws: &Workspace) -> Result<()> {
+        use crate::statefile::write;
         let dir = ws.root.join("plan");
-        std::fs::create_dir_all(&dir)?;
         let t = self.build_tickets();
-        std::fs::write(dir.join("tickets.json"), serde_json::to_string_pretty(&t)?)?;
-        std::fs::write(dir.join("tickets.md"), crate::plan::tickets_markdown(&t))?;
-        std::fs::write(
-            dir.join("acceptance.md"),
-            crate::plan::acceptance_markdown(&t),
+        write(
+            &dir.join("tickets.json"),
+            serde_json::to_string_pretty(&t)?.as_bytes(),
+        )?;
+        write(
+            &dir.join("tickets.md"),
+            crate::plan::tickets_markdown(&t).as_bytes(),
+        )?;
+        write(
+            &dir.join("acceptance.md"),
+            crate::plan::acceptance_markdown(&t).as_bytes(),
         )?;
         Ok(())
     }

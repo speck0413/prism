@@ -143,7 +143,7 @@ pub fn stage(ws: &Workspace, raw: &str, data: &[u8]) -> Result<String> {
         .rand_bytes(20)
         .tempdir_in(dir)?;
     let file = tmp.path().join(&name);
-    fs::write(&file, data)?;
+    crate::statefile::write(&file, data)?;
     let token = tmp.keep();
     let mode = Mode::of(ws);
     if library::supported(&kind) && mode != Mode::Source {

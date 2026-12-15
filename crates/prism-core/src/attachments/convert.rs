@@ -4,7 +4,7 @@
 //! also reads a PDF's page count up front, in library.rs).
 use super::{message, words};
 use anyhow::{ensure, Result};
-use std::{fs, path::Path};
+use std::path::Path;
 
 const LIMIT: usize = 32 * 1024 * 1024;
 
@@ -27,7 +27,7 @@ pub(super) fn write(dir: &Path, name: &str, data: &[u8]) -> Result<usize> {
         md.push_str(&format!("## {page}\n\n{text}\n\n"));
         ensure!(md.len() <= LIMIT, "too large");
     }
-    fs::write(dir.join(format!("{name}.md")), md)?;
-    fs::write(dir.join(".pages"), count.to_string())?;
+    crate::statefile::write(&dir.join(format!("{name}.md")), md.as_bytes())?;
+    crate::statefile::write(&dir.join(".pages"), count.to_string().as_bytes())?;
     Ok(count)
 }

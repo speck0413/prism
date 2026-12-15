@@ -196,8 +196,8 @@ pub(super) fn markdown(
     }
     let (bytes, source_name) = source(file)?;
     if source_name != name {
-        fs::write(&copy, &bytes)?;
-        fs::write(&count, "0")?;
+        crate::statefile::write(&copy, &bytes)?;
+        crate::statefile::write(&count, b"0")?;
         return Ok(0);
     }
     if mode == Mode::Lopdf && super::ext(&name) == "pdf" {
@@ -217,8 +217,8 @@ pub(super) fn markdown(
     let doc = docmill::convert_bytes(&bytes, Path::new(&name), &opts)
         .map_err(|e| anyhow!(reason(&e.into())))?;
     let (md, index) = doc.markdown_with_index();
-    fs::write(&copy, md)?;
-    fs::write(&count, index.counts.pages.to_string())?;
+    crate::statefile::write(&copy, md.as_bytes())?;
+    crate::statefile::write(&count, index.counts.pages.to_string().as_bytes())?;
     Ok(index.counts.pages)
 }
 
