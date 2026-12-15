@@ -1171,7 +1171,7 @@ impl Recorder {
         }
         let file = self.transcript.as_mut().context("no transcript")?;
         for l in self.pending.drain(..) {
-            writeln!(file, "{l}")?;
+            file.write_all(format!("{l}\n").as_bytes())?;
         }
         Ok(())
     }
@@ -1293,16 +1293,9 @@ impl Recorder {
     }
 }
 
+/// One write per record: holders that end turns at once never merge two spend records.
 fn append_record(ws: &Workspace, record: &DispatchRecord) -> Result<()> {
-    std::fs::create_dir_all(ws.runs_dir())?;
-    let path = ws.dispatches_path();
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    writeln!(file, "{}", serde_json::to_string(record)?)?;
-    Ok(())
+    crate::statefile::append(&ws.dispatches_path(), &serde_json::to_string(record)?)
 }
 
 /// A session id as a file name: ids are UUIDs, but they come from the backend's output, so

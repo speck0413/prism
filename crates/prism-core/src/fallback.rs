@@ -263,19 +263,8 @@ pub fn record(
         resets_at: u.resets_at,
         asked,
     };
-    let path = log_path(ws);
-    if let Some(d) = path.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     if let Ok(line) = serde_json::to_string(&rec) {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            let _ = writeln!(f, "{line}");
-        }
+        let _ = crate::statefile::append(&log_path(ws), &line);
     }
     Event::Fallback {
         from: from.into(),

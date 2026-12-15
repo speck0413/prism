@@ -6,7 +6,6 @@ use crate::catalogue;
 use crate::models::Models;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::PathBuf;
 
 /// How many candidate models the probe tries when some are refused.
@@ -61,13 +60,7 @@ pub fn read() -> Vec<Record> {
 }
 
 fn append(r: &Record) -> Result<()> {
-    std::fs::create_dir_all(catalogue::cache_dir())?;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path())?;
-    writeln!(f, "{}", serde_json::to_string(r)?)?;
-    Ok(())
+    crate::statefile::append(&log_path(), &serde_json::to_string(r)?)
 }
 
 /// Compare the last record with the latest one of another version on the same model.

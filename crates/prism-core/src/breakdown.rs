@@ -13,7 +13,6 @@ use crate::workspace::Workspace;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -145,16 +144,10 @@ fn cached(key: &str) -> Option<Measured> {
         .rfind(|m| m.key == key)
 }
 
+/// A cache: past 1 MiB it starts again (an older measure is measured again when needed).
 fn remember(m: &Measured) {
-    let _ = std::fs::create_dir_all(catalogue::cache_dir());
-    if let (Ok(mut f), Ok(line)) = (
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(cache_path()),
-        serde_json::to_string(m),
-    ) {
-        let _ = writeln!(f, "{line}");
+    if let Ok(line) = serde_json::to_string(m) {
+        let _ = crate::statefile::append_rotating(&cache_path(), &line, 1024 * 1024);
     }
 }
 

@@ -7,7 +7,6 @@ use crate::engine::now_iso;
 use crate::workspace::{check_name, Workspace};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
-use std::io::Write;
 
 pub use crate::breakdown::{Breakdown, Options as BreakdownOptions};
 
@@ -372,13 +371,7 @@ pub fn record_load(ws: &Workspace, item: &str, bytes: usize) -> Result<()> {
             }
         }
     }
-    let path = ws.context_log_path();
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    writeln!(file, "{record}").with_context(|| format!("writing {}", path.display()))
+    crate::statefile::append(&ws.context_log_path(), &record.to_string())
 }
 
 /// Names of the servers in `mcp.json`.

@@ -557,10 +557,9 @@ pub fn create(ws: &Workspace) -> Result<(String, Paths)> {
 }
 
 /// Append `line` plus a newline in one write, so concurrent appenders do not interleave.
+/// A line cut short by a full disk is never glued to the next one.
 pub fn append_line(path: &Path, line: &str) -> Result<()> {
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    f.write_all(format!("{}\n", line.trim_end_matches('\n')).as_bytes())?;
-    Ok(())
+    crate::statefile::append(path, line)
 }
 
 /// Tail a line file by byte offset. Only complete lines are returned.

@@ -17,7 +17,7 @@
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -205,10 +205,10 @@ pub fn encode<T: Serialize>(v: &T, pretty: bool) -> Result<Vec<u8>> {
 }
 
 /// Add one line to a `.jsonl` log in a single `write` (appending, the newline included), so lines
-/// that several processes add at once never merge. When the file ends in a line cut short (a full
-/// disk, a crash), the new line starts on a line of its own so it is not glued to the broken one.
+/// that several processes add at once never merge. When the disk fills up part way through the
+/// line, the part that was written is taken off again, so the next line is never glued to it.
 pub fn append(path: &Path, line: &str) -> Result<()> {
-    let mut buf = String::with_capacity(line.len() + 2);
+    let mut buf = String::with_capacity(line.len() + 1);
     buf.push_str(line.trim_end_matches('\n'));
     buf.push('\n');
     if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -217,20 +217,55 @@ pub fn append(path: &Path, line: &str) -> Result<()> {
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .read(true)
         .open(path)
         .with_context(|| format!("Prism could not write to {}", path.display()))?;
-    if ends_torn(&mut f) {
-        buf.insert(0, '\n');
+    let bytes = buf.as_bytes();
+    let mut done = 0;
+    let failed = loop {
+        match f.write(&bytes[done..]) {
+            Ok(0) => break std::io::Error::from(std::io::ErrorKind::WriteZero),
+            Ok(n) => {
+                done += n;
+                if done == bytes.len() {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break e,
+        }
+    };
+    if done > 0 {
+        take_back(&mut f, done as u64);
     }
-    f.write_all(buf.as_bytes())
-        .with_context(|| format!("Prism could not write to {}", path.display()))
+    Err(failed).with_context(|| format!("Prism could not write to {}", path.display()))
 }
 
-/// True when the file is not empty and its last byte is not a newline.
-fn ends_torn(f: &mut std::fs::File) -> bool {
-    let mut last = [0u8; 1];
-    f.seek(SeekFrom::End(-1)).is_ok() && f.read_exact(&mut last).is_ok() && last[0] != b'\n'
+/// Cut the `n` bytes this handle just appended off the end of the file, when nothing was added
+/// after them.
+fn take_back(f: &mut std::fs::File, n: u64) {
+    if let (Ok(end), Ok(m)) = (f.stream_position(), f.metadata()) {
+        if m.len() == end && end >= n {
+            let _ = f.set_len(end - n);
+        }
+    }
+}
+
+/// [`append`] to a log only the latest part of which matters: once it passes `max` bytes it is
+/// moved to `<name>.1` (replacing the one before) and a new one is started.
+pub fn append_rotating(path: &Path, line: &str, max: u64) -> Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > max) {
+        locked(path, || {
+            // Another writer may have moved it while this one waited.
+            if std::fs::metadata(path).is_ok_and(|m| m.len() > max) {
+                let mut old = path.file_name().unwrap_or_default().to_os_string();
+                old.push(".1");
+                std::fs::rename(path, path.with_file_name(old))
+                    .with_context(|| format!("Prism could not move {}", path.display()))?;
+            }
+            Ok(())
+        })?;
+    }
+    append(path, line)
 }
 
 /// Copy the file at `path` aside as `<name>.unreadable-<unix time>` before a person's fix
@@ -337,18 +372,102 @@ mod tests {
     }
 
     #[test]
-    fn appends_never_glue_a_line_to_a_torn_one() {
+    fn a_rotating_log_keeps_one_older_part() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("r.jsonl");
+        for i in 0..30 {
+            append_rotating(&p, &format!("{{\"n\":{i}}}"), 50).unwrap();
+        }
+        let now = std::fs::read_to_string(&p).unwrap();
+        let old = std::fs::read_to_string(d.path().join("r.jsonl.1")).unwrap();
+        assert!(now.len() <= 60 && old.len() <= 60, "{now}{old}");
+        assert!(now.ends_with("{\"n\":29}\n"));
+        assert_eq!(
+            std::fs::read_dir(d.path()).unwrap().count(),
+            3,
+            "the log, .1 and the lock"
+        );
+    }
+
+    /// Several processes adding lines at once (threads with their own handles stand in) never
+    /// merge two lines into one.
+    #[test]
+    fn lines_appended_at_once_never_merge() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("log.jsonl");
-        append(&p, "{\"a\":1}").unwrap();
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&p)
-            .unwrap()
-            .write_all(b"{\"cut")
-            .unwrap();
-        append(&p, "{\"b\":2}\n").unwrap();
+        let line = format!("{{\"pad\":\"{}\"}}", "x".repeat(300));
+        let hs: Vec<_> = (0..8)
+            .map(|_| {
+                let (p, line) = (p.clone(), line.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..500 {
+                        append(&p, &line).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
         let text = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(text, "{\"a\":1}\n{\"cut\n{\"b\":2}\n");
+        assert_eq!(text.lines().count(), 4000);
+        assert!(text.lines().all(|l| l == line));
+    }
+
+    /// A disk that fills up part way through a line (a file-size limit in a child process stands
+    /// in for it): the part is taken off, and the next line starts where the last whole one ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_cut_short_by_a_full_disk_is_taken_back() {
+        use std::os::unix::process::CommandExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("log.jsonl");
+        let first = "a".repeat(100);
+        append(&p, &first).unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "statefile::tests::append_past_the_limit",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(HELPER, &p);
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                let lim = libc::rlimit {
+                    rlim_cur: 150,
+                    rlim_max: 150,
+                };
+                libc::setrlimit(libc::RLIMIT_FSIZE, &lim);
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("{first}\n"));
+        append(&p, "{\"b\":2}").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            format!("{first}\n{{\"b\":2}}\n")
+        );
+    }
+
+    #[cfg(unix)]
+    const HELPER: &str = "PRISM_TEST_APPEND_PAST";
+
+    /// Run by the test above in a process whose files may not pass 150 bytes.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run by a_line_cut_short_by_a_full_disk_is_taken_back"]
+    fn append_past_the_limit() {
+        if let Some(p) = std::env::var_os(HELPER) {
+            assert!(append(Path::new(&p), &"b".repeat(200)).is_err());
+        }
     }
 }

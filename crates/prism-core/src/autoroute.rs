@@ -872,21 +872,14 @@ pub fn log_path(ws: &Workspace) -> std::path::PathBuf {
 }
 
 fn append_line<T: Serialize>(ws: &Workspace, v: &T) {
-    use std::io::Write;
-    let path = log_path(ws);
-    if let Some(d) = path.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    if let (Ok(line), Ok(mut f)) = (
-        serde_json::to_string(v),
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path),
-    ) {
-        let _ = writeln!(f, "{line}");
+    if let Ok(line) = serde_json::to_string(v) {
+        let _ = crate::statefile::append_rotating(&log_path(ws), &line, ROUTING_LOG_MAX);
     }
 }
+
+/// How large `routing.jsonl` grows before it is moved to `routing.jsonl.1` (only the latest
+/// decisions are read back).
+const ROUTING_LOG_MAX: u64 = 8 * 1024 * 1024;
 
 // ---- the daily cap above the picker ---------------------------------------------------------
 
@@ -921,11 +914,8 @@ fn spend_at(path: &std::path::Path, model: &str, usd: f64) {
         .open(path)
     {
         if f.lock().is_ok() {
-            let _ = writeln!(
-                f,
-                "{}",
-                serde_json::json!({"day": today(), "model": model, "usd": usd})
-            );
+            let line = serde_json::json!({"day": today(), "model": model, "usd": usd});
+            let _ = f.write_all(format!("{line}\n").as_bytes());
             let _ = f.unlock();
         }
     }
@@ -948,23 +938,48 @@ fn spent_checked_at(path: &std::path::Path) -> f64 {
 }
 
 /// The ledger's total for today, read under its shared lock. A ledger that does not exist yet is 0.
+/// Lines are added in time order, so only the end of the ledger is read: back to the first line
+/// of an earlier day (the ledger keeps every day, and the cap is checked on every turn).
 fn read_spent(path: &std::path::Path) -> std::io::Result<f64> {
-    use std::io::Read;
+    read_spent_on(path, today())
+}
+
+fn read_spent_on(path: &std::path::Path, day: u64) -> std::io::Result<f64> {
+    use std::io::{Read, Seek, SeekFrom};
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0.0),
         Err(e) => return Err(e),
     };
     f.lock_shared()?;
-    let mut text = String::new();
-    f.read_to_string(&mut text)?;
-    let day = today();
-    Ok(text
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| v["day"].as_u64() == Some(day))
-        .filter_map(|v| v["usd"].as_f64())
-        .fold(0.0, |a, b| a + b))
+    let len = f.metadata()?.len();
+    let mut want: u64 = 64 * 1024;
+    loop {
+        let from = len.saturating_sub(want);
+        f.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        // The first line of a part read from the middle may be cut: it is skipped.
+        let mut lines = text.lines();
+        if from > 0 {
+            lines.next();
+        }
+        let days: Vec<(u64, f64)> = lines
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| Some((v["day"].as_u64()?, v["usd"].as_f64().unwrap_or(0.0))))
+            .collect();
+        let reached_earlier = days.first().is_some_and(|(d, _)| *d < day);
+        if from == 0 || reached_earlier {
+            let _ = f.unlock();
+            return Ok(days
+                .iter()
+                .filter(|(d, _)| *d == day)
+                .map(|(_, u)| u)
+                .fold(0.0, |a, b| a + b));
+        }
+        want = want.saturating_mul(4);
+    }
 }
 
 #[cfg(test)]
@@ -1188,6 +1203,32 @@ mod tests {
             spent_checked_at(&broken),
         );
         assert_eq!(d.why, "capped");
+    }
+
+    /// Today's total is found at the end of a long ledger, also when today's lines start in the
+    /// middle of a part read from the end.
+    #[test]
+    fn only_the_end_of_a_long_ledger_counts_today() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("above-pick.jsonl");
+        let mut text = String::new();
+        for d in 0..9000u64 {
+            text.push_str(&format!(
+                "{{\"day\":{},\"model\":\"opus\",\"usd\":5.0}}\n",
+                100 + d / 100
+            ));
+        }
+        for _ in 0..3000 {
+            text.push_str("{\"day\":500,\"model\":\"opus\",\"usd\":0.5}\n");
+        }
+        std::fs::write(&path, &text).unwrap();
+        assert!(
+            text.len() > 64 * 1024 * 4,
+            "today's lines need more than one part"
+        );
+        assert!((read_spent_on(&path, 500).unwrap() - 1500.0).abs() < 1e-6);
+        assert_eq!(read_spent_on(&path, 501).unwrap(), 0.0);
+        assert!((read_spent_on(&path, 100).unwrap() - 500.0).abs() < 1e-6);
     }
 
     #[test]

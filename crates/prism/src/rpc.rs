@@ -917,15 +917,7 @@ fn client_note(c: &Call) -> Res {
     if std::fs::metadata(&file).is_ok_and(|m| m.len() > NOTE_LOG_MAX) {
         return Ok(json!({ "ok": false }));
     }
-    if let Some(d) = file.parent() {
-        std::fs::create_dir_all(d).map_err(internal)?;
-    }
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&file)
-        .map_err(internal)?;
-    writeln!(f, "{line}").map_err(internal)?;
+    prism_core::statefile::append(&file, &line).map_err(internal)?;
     Ok(json!({ "ok": true }))
 }
 
