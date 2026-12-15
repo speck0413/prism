@@ -2782,23 +2782,18 @@ impl Worker {
         let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
             return;
         };
-        let mins = cfg.chat.idle_compact_minutes;
         let (last, tokens, live, ttl_1h) = {
             let l = self.live.lock().unwrap();
             (l.last_done, l.ctx_tokens, l.control.is_some(), l.ttl_1h)
         };
-        let warm = if ttl_1h == Some(false) {
-            300
-        } else {
-            cfg.topics.warm_secs
-        };
-        let idle = prism_core::topics::now().saturating_sub(last);
-        if mins == 0
-            || !live
-            || last == 0
-            || tokens < cfg.chat.idle_compact_tokens
-            || idle < mins * 60
-            || idle >= warm
+        if !live
+            || !prism_core::compaction::idle_due(
+                &cfg,
+                prism_core::topics::now(),
+                last,
+                tokens,
+                ttl_1h,
+            )
         {
             return;
         }

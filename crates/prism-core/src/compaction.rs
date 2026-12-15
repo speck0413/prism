@@ -219,6 +219,32 @@ pub fn set_window(text: &str, key: &str, tokens: u64) -> String {
     out
 }
 
+/// Whether a chat that has been quiet since `last_done` (seconds, as `topics::now`) should be
+/// compacted now in the background: it is long enough (`[chat] idle_compact_tokens`), has been
+/// idle `[chat] idle_compact_minutes`, and is still inside the prompt cache's window (so the
+/// compaction reads cached tokens). `ttl_1h` is the cache tier the last turn wrote: a short
+/// (five minute) cache is never warm for that long. One rule for every front end.
+pub fn idle_due(
+    cfg: &crate::config::Config,
+    now: u64,
+    last_done: u64,
+    tokens: u64,
+    ttl_1h: Option<bool>,
+) -> bool {
+    let mins = cfg.chat.idle_compact_minutes;
+    let warm = if ttl_1h == Some(false) {
+        300
+    } else {
+        cfg.topics.warm_secs
+    };
+    let idle = now.saturating_sub(last_done);
+    !(mins == 0
+        || last_done == 0
+        || tokens < cfg.chat.idle_compact_tokens
+        || idle < mins * 60
+        || idle >= warm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +326,24 @@ mod tests {
         assert!(quoted.contains("[compaction.\"gpt-4.1\"]"));
         crate::config::Config::parse(&quoted).unwrap();
         crate::config::Config::parse(&again).unwrap();
+    }
+
+    #[test]
+    fn idle_compaction_needs_length_quiet_and_a_warm_cache() {
+        let cfg = crate::config::Config::default();
+        let (mins, tokens) = (cfg.chat.idle_compact_minutes, cfg.chat.idle_compact_tokens);
+        let at = |idle_min: u64, t: u64, ttl| {
+            idle_due(&cfg, 1_000_000 + idle_min * 60, 1_000_000, t, ttl)
+        };
+        assert!(at(mins, tokens, None));
+        assert!(!at(mins - 1, tokens, None), "not quiet long enough");
+        assert!(!at(mins, tokens - 1, None), "too short to be worth it");
+        assert!(!at(mins + 600, tokens, None), "the cache has gone cold");
+        // A five minute cache is cold long before the quiet time.
+        assert!(!at(mins, tokens, Some(false)));
+        assert!(
+            !idle_due(&cfg, 5, 0, tokens, None),
+            "nothing has been said yet"
+        );
     }
 }
