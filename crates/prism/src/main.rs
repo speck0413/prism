@@ -4,6 +4,7 @@ mod attach;
 mod buildcmd;
 mod chatinput;
 mod commands;
+mod commitfirst;
 mod flowcmds;
 mod hosting;
 mod offload;

@@ -23,8 +23,19 @@ pub fn run(plan: Option<String>) -> Result<()> {
     }
     let ctl = build::Ctl::new();
     let over = prism_core::setup::Setup::load(&ws).map_or(300, |s| s.config.build.split_over);
-    let mut runner = build::make_runner(&ws)?;
-    let end = build::build(&ws, &id, &mut *runner, &ctl, over)?;
+    let end = loop {
+        let mut runner = build::make_runner(&ws)?;
+        match build::build(&ws, &id, &mut *runner, &ctl, over) {
+            Ok(end) => break end,
+            // Uncommitted changes: the person commits them first, or nothing starts.
+            Err(e) => match crate::commitfirst::on_terminal(&ws.root, &e, false) {
+                Some(Ok(true)) => continue,
+                Some(Ok(false)) => std::process::exit(2),
+                Some(Err(c)) => return Err(c),
+                None => return Err(e),
+            },
+        }
+    };
     let p = Plan::load(&ws, &id).ok_or_else(|| anyhow::anyhow!("the plan is gone"))?;
     for t in p.build_order() {
         let c = p.card(&t.id);
