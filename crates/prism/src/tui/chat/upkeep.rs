@@ -179,14 +179,15 @@ impl App {
 
     /// `/effort [level]`: how hard the model thinks, from the next message. The levels are the
     /// ones the chat's model takes (the same list the other apps' picker shows).
-    pub(super) fn chat_effort(&mut self, arg: &str) {
+    pub(in crate::tui) fn chat_effort(&mut self, arg: &str) {
         let model = prism_core::autoroute::chat_setting(
             &self.rl.setup.config,
             self.chat_model().as_deref(),
         );
         let levels = if self.api.is_remote() {
-            // The host's models are its own; it refuses what its model cannot take.
-            prism_core::settings::EFFORTS.map(String::from).to_vec()
+            // The host's models are its own: the levels are the ones it lists for the model
+            // this chat runs (Auto: the model Auto starts on).
+            self.remote_effort_levels(self.chat_model().as_deref().unwrap_or("auto"))
         } else {
             prism_core::settings::read(&self.ws)
                 .map(|s| prism_core::settings::effort_levels(&s.config, &model))
@@ -231,6 +232,25 @@ impl App {
             "Effort: {} from your next message.",
             prism_core::words::effort(&level)
         ));
+    }
+
+    /// The effort levels the host lists for `model` (its setting; empty or `auto` is Auto's
+    /// first model). When the host cannot be asked, every level: it refuses what it cannot take.
+    fn remote_effort_levels(&self, model: &str) -> Vec<String> {
+        let all = || prism_core::settings::EFFORTS.map(String::from).to_vec();
+        let Ok(choices) = self.api.choices("claude", false) else {
+            return all();
+        };
+        let key = if matches!(model, "" | "auto") {
+            "auto"
+        } else {
+            model
+        };
+        choices
+            .models
+            .iter()
+            .find(|m| m.value == key)
+            .map_or_else(all, |m| m.efforts.clone())
     }
 
     /// Called as the app takes in messages: a message waiting for its files, and the idle check.

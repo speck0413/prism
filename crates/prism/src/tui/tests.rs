@@ -2661,6 +2661,36 @@ fn a_remote_chat_picks_its_model_on_the_host_in_order_with_its_messages() {
     h.stop_all();
 }
 
+#[test]
+fn a_remote_chat_sets_its_effort_on_the_host_in_order_with_its_messages() {
+    let (mut t, h) = remote_t();
+    t.key(KeyCode::F(2));
+    send(&mut t, "first");
+    t.poll_frame("echo first");
+    // The levels are the ones the host lists for the chat's model.
+    send(&mut t, "/effort");
+    let frame = t.poll_frame("Choose with /effort");
+    assert!(!frame.contains("unknown command"), "{frame}");
+    send(&mut t, "/effort turbo");
+    t.poll_frame("Effort is one of");
+    send(&mut t, "/effort high");
+    t.poll_frame("Effort: High from your next message.");
+    send(&mut t, "second");
+    t.poll_frame("echo second");
+    let inbox = host_inbox(&h);
+    let at = |needle: &str| {
+        inbox
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {inbox}"))
+    };
+    assert!(
+        at("first") < at("\"effort\"") && at("\"effort\"") < at("second"),
+        "{inbox}"
+    );
+    assert!(inbox.contains("high"), "{inbox}");
+    h.stop_all();
+}
+
 /// A second model of the project's own whose server is down, and a fallback list that ends on Claude.
 fn fallback_list(t: &mut T, port: u16) {
     let prefs = t.path("state/prefs");

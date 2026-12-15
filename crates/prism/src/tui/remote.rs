@@ -334,6 +334,7 @@ impl App {
                 }
             }
             "model" => self.remote_model(args),
+            "effort" => self.chat_effort(args),
             _ if self.api.is_remote() && name.starts_with("mcp:") => {
                 let server = name.trim_start_matches("mcp:");
                 if self
@@ -425,6 +426,8 @@ impl App {
                 // A model chosen before the session was there goes first, in order with the messages.
                 if let Some(m) = &self.chat.model_override {
                     a.control.set_model(m, self.chat.effort_override.as_deref());
+                } else if let Some(e) = &self.chat.effort_override {
+                    a.control.set_effort(e);
                 }
                 for (text, opts) in std::mem::take(&mut self.chat.held) {
                     let _ = a.control.send_routed(&text, opts);
