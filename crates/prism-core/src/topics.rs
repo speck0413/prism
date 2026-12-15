@@ -173,9 +173,108 @@ impl Index {
         }
     }
 
+    /// The chat's index. `None` when it has none or it cannot be read just now. One that reads but
+    /// does not parse (cut short, edited) is copied aside and made again from the chat's topic
+    /// files, with a note in the chat that says so, so the chat never drops out of the lists.
     pub fn load(ws: &Workspace, chat: &str) -> Option<Self> {
         let text = std::fs::read_to_string(Self::path(ws, chat)).ok()?;
-        serde_json::from_str(&text).ok()
+        match serde_json::from_str(&text) {
+            Ok(i) => Some(i),
+            Err(_) => Self::rebuild(ws, chat).ok(),
+        }
+    }
+
+    fn rebuild(ws: &Workspace, chat: &str) -> Result<Self> {
+        let path = Self::path(ws, chat);
+        let _held = lock_chats(ws, &[chat])?;
+        // Another program may have made it again while this one waited for the lock.
+        let text = crate::statefile::read_text(&path)?.unwrap_or_default();
+        if let Ok(i) = serde_json::from_str(&text) {
+            return Ok(i);
+        }
+        let copy = crate::statefile::keep_copy(&path)?;
+        let dir = chats_dir(ws).join(chat).join("topics");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "md"))
+            .collect();
+        // t1, t2, ..., t10 in the order they were made.
+        files.sort_by_key(|p| {
+            let s = p
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            (s.len(), s)
+        });
+        let mut idx = Index::fresh(chat, "", "");
+        idx.threads.clear();
+        for f in &files {
+            let text = crate::statefile::read_text(f)?.unwrap_or_default();
+            let (head, body) = text.split_once(TURN_MARK).unwrap_or(("", &text));
+            let blocks = crate::topic_edit::parse_blocks(body);
+            let mut messages: Vec<String> = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    crate::topic_edit::Block::Turn { user, .. } if !user.is_empty() => {
+                        Some(user.chars().take(MAX_MESSAGE_CHARS).collect())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let turns = blocks
+                .iter()
+                .filter(|b| matches!(b, crate::topic_edit::Block::Turn { .. }))
+                .count();
+            let extra = messages.len().saturating_sub(MAX_MESSAGES);
+            messages.drain(..extra);
+            let last_used = std::fs::metadata(f)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            idx.threads.push(Thread {
+                id: f
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                label: head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.strip_prefix("# "))
+                    .unwrap_or_default()
+                    .to_string(),
+                messages,
+                turns,
+                last_used,
+                ..Thread::default()
+            });
+        }
+        if idx.threads.is_empty() {
+            idx = Index::fresh(chat, "", "");
+        }
+        idx.current = idx.threads[0].id.clone();
+        idx.name = idx.threads[0].label.clone();
+        // The note goes in the first topic, where the person sees it.
+        let note = templates::message(
+            Some(ws),
+            "chat_index_rebuilt",
+            &[("copy", &copy.display().to_string())],
+        );
+        let t = idx.threads[0].clone();
+        let file = topic_file(ws, chat, &t.id);
+        let old = crate::statefile::read_text(&file)?.unwrap_or_default();
+        let body = old.split_once(TURN_MARK).map_or("", |(_, b)| b);
+        crate::statefile::write(
+            &file,
+            format!("{}{body}\n## note\n{note}\n", header(chat, &t)).as_bytes(),
+        )?;
+        idx.save(ws)?;
+        Ok(idx)
     }
 
     pub fn save(&self, ws: &Workspace) -> Result<()> {
@@ -3117,6 +3216,64 @@ mod tests {
             .is_err());
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), before);
+    }
+
+    /// An index that is cut short never makes the chat drop out of the lists: it is copied aside
+    /// and made again from the topics, and the chat says so.
+    #[test]
+    fn a_chat_whose_index_does_not_parse_is_made_again_from_its_topics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", None).unwrap();
+        t.message("alpha question here", 10);
+        t.turn_done("s1", 500, &[], "echo alpha", 11);
+        t.message("beta question here", 12);
+        t.turn_done("s1", 500, &[], "echo beta", 13);
+        let chat = t.index.chat.clone();
+        let label = t.index.threads[0].label.clone();
+        let path = Index::path(&ws, &chat);
+        std::fs::write(&path, "{\"chat\":\"x\",\"thr").unwrap();
+        let all = Index::all(&ws);
+        assert_eq!(all.len(), 1, "the chat is still listed");
+        let idx = &all[0];
+        assert_eq!(idx.chat, chat);
+        assert_eq!(idx.threads[0].label, label);
+        assert_eq!(
+            idx.threads[0].messages,
+            ["alpha question here", "beta question here"]
+        );
+        assert_eq!(idx.threads[0].turns, 2);
+        let kept: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("index.json.unreadable-")
+            })
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(kept[0].path()).unwrap(),
+            "{\"chat\":\"x\",\"thr"
+        );
+        let topic = std::fs::read_to_string(topic_file(&ws, &chat, "t1")).unwrap();
+        assert!(topic.contains("## user\nalpha question here\n"), "{topic}");
+        assert!(
+            topic.contains("## note\nPrism could not read this chat's list of topics"),
+            "{topic}"
+        );
+        // Once made again it parses: no second copy.
+        assert!(Index::load(&ws, &chat).is_some());
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".unreadable-"))
+                .count(),
+            1
+        );
     }
 
     #[test]

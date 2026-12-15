@@ -170,6 +170,7 @@ topic_row: {{n}}. {{label}} ({{messages}} messages, {{files}} files){{related}}{
 topic_related: ", linked to {{labels}}"
 topic_route: This looks like "{{label}}" ({{tokens}}k, {{cache}}, about ${{carry}} to carry on there). Enter = go there | c = carry on here | n = new topic | p = bring topics of other chats
 topic_save_failed: Prism could not save this chat. Check the disk space and the folder permissions.
+chat_index_rebuilt: Prism could not read this chat's list of topics, so it kept a copy at {{copy}} and made the list again from the topics. Topic names and messages are back; a topic starts a new session with the agent.
 topic_chat_named: This chat is called "{{name}}".
 topic_auto: Auto: the topic is chosen for each message.
 topic_auto_label: Auto
