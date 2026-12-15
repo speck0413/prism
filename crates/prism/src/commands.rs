@@ -576,6 +576,10 @@ struct Chat {
     auto_model: Option<String>,
     /// Auto asked whether to switch for this message; S or K answers.
     switch_card: Option<(prism_core::autoroute::Offer, String)>,
+    /// Set when the session started anew without the conversation (another model, or a session
+    /// that is gone): the next message is handed the topic's earlier messages (`true`: the
+    /// conversation was on another model).
+    earlier: Option<bool>,
 }
 
 type CodeSlot = Arc<Mutex<Option<CodeTurn>>>;
@@ -633,11 +637,11 @@ impl Chat {
         }
         // A conversation can't move to another backend (Claude's session ids mean nothing to
         // pi): the new model starts fresh, and says so.
-        if req.spec.resume.is_some() && !self.backend.is_empty() && self.backend != req.spec.backend
-        {
+        let switched = req.spec.resume.is_some()
+            && !self.backend.is_empty()
+            && self.backend != req.spec.backend;
+        if switched {
             req.spec.resume = None;
-            self.succeeded.store(false, Ordering::SeqCst);
-            *self.sid.lock().unwrap() = String::new();
             println!(
                 "{}",
                 prism_core::templates::message(
@@ -649,6 +653,13 @@ impl Chat {
         }
         // The model brings its backend: a model of your own (`[models.<name>]`) may run on pi.
         let backend = setup.backend(Some(&req.spec.backend))?;
+        // A session the backend cannot continue (it is gone) starts anew as well.
+        if switched || backend::drop_unresumable(backend.as_ref(), &mut req.spec) {
+            self.succeeded.store(false, Ordering::SeqCst);
+            *self.sid.lock().unwrap() = String::new();
+            // The new session is handed the topic's latest messages with the next message.
+            self.earlier = Some(switched);
+        }
         if self.backend.is_empty() {
             fingerprint::ensure(backend.as_ref(), &setup.models, &probe_tools(setup));
         }
@@ -684,6 +695,21 @@ impl Chat {
             return Ok(());
         }
         self.deliver(line, forced)
+    }
+
+    /// The topic's latest messages for a session that starts without them, sized to the model
+    /// (see [`prism_core::chatops::earlier_messages`]).
+    fn earlier_messages(&self, switched: bool) -> Option<String> {
+        let t = self.topics.as_ref()?;
+        let config = &self.rl.setup.config;
+        let setting = prism_core::autoroute::chat_setting(config, self.picked());
+        prism_core::chatops::earlier_messages(
+            &self.ws,
+            &t.index.chat,
+            &t.index.current,
+            prism_core::settings::model_window(config, &setting),
+            switched,
+        )
     }
 
     /// The model the chat runs on by hand: the one chosen, else the one Auto switched to.
@@ -906,6 +932,11 @@ impl Chat {
             tools: self.tools.clone(),
         };
         self.rl.setup.ext.fire_before_turn(&mut turn);
+        if let Some(switched) = self.earlier.take() {
+            if let Some(earlier) = self.earlier_messages(switched) {
+                forced.insert(0, earlier);
+            }
+        }
         if !forced.is_empty() {
             forced.push(std::mem::take(&mut turn.prompt));
             turn.prompt = std::mem::take(forced).join("\n\n");
@@ -1302,6 +1333,7 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
         files: Vec::new(),
         auto_model: None,
         switch_card: None,
+        earlier: None,
     };
     if chat.rl.setup.config.topics.enabled {
         chat.topics = Some(Topics::open(

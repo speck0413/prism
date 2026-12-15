@@ -630,8 +630,8 @@ impl App {
         }
         // The model chosen for the chat brings its own backend.
         let backend = setup.backend(Some(&req.spec.backend))?;
-        // One that keeps no session (pi) goes on as a new conversation, pointed at the topic's
-        // file, the way its holder does.
+        // A session it cannot continue (pi's is gone) goes on as a new conversation handed the
+        // topic's latest messages, the way its holder does.
         if prism_core::backend::drop_unresumable(backend.as_ref(), &mut req.spec) {
             self.chat.acts.pointer = true;
         }
@@ -2362,13 +2362,16 @@ impl App {
         }
         if std::mem::take(&mut self.chat.acts.pointer) {
             if let Some(t) = &self.chat.topics {
-                let rel = topics::topic_file_rel(&t.index.chat, &t.index.current);
-                let path = self.ws.root.join(rel).display().to_string();
-                self.chat.forced.push(prism_core::templates::message(
-                    Some(&self.ws),
-                    "rewind_context",
-                    &[("path", &path)],
-                ));
+                let cfg = &self.rl.setup.config;
+                let setting =
+                    prism_core::autoroute::chat_setting(cfg, self.chat_model().as_deref());
+                let window = prism_core::settings::model_window(cfg, &setting);
+                let (chat, topic) = (&t.index.chat, &t.index.current);
+                if let Some(earlier) =
+                    prism_core::chatops::earlier_messages(&self.ws, chat, topic, window, false)
+                {
+                    self.chat.forced.push(earlier);
+                }
             }
         }
         if !self.chat.forced.is_empty() {

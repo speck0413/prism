@@ -254,10 +254,9 @@ auto_switched: Now on {{to}}.
 handover_model_unknown: Prism was updated and could not tell which model this chat was on, so it is on Auto again. Pick a model to change that.
 model_list_failed: The server answered HTTP {{status}} when pi asked for the model list. Check the address and try again.
 model_key_destination: This key belongs to a different server. Enter a new key or remove the saved key.
-model_switch_fresh: {{to}} starts a new conversation: it can't continue the one {{from}} had, so it is pointed to this topic's messages instead.
-session_fresh: {{to}} starts a new conversation: it can't continue the earlier one, so it is pointed to this topic's messages instead.
+model_switch_fresh: {{to}} starts a new conversation: it can't continue the one {{from}} had, so it is given this topic's latest messages instead.
+session_fresh: {{to}} starts a new conversation: it can't continue the earlier one, so it is given this topic's latest messages instead.
 actions_no_topics: This chat keeps no topics, so its messages have no actions.
-rewind_context: What was said before this message is in {{path}}; read it if you need it.
 rewind_ask: You sent {{count}} more {{what}} after this one. What happens to {{them}}?
 rewind_delete: Delete the later ones
 rewind_replay: Replay them
@@ -304,7 +303,6 @@ handoff_where_here: a fresh start in this chat
 handoff_where_new: a new chat
 actions_keys_mine: c Copy · e Edit · r Resend · b Branch from here · f Summarize and fork · l Summarize and clear · h Hand off · any other key closes
 actions_keys_answer: c Copy · b Branch from here · f Summarize and fork · l Summarize and clear · h Hand off · any other key closes
-model_switch_context: This conversation began on another model. What was said so far is in {{path}}; read it if you need it.
 fallback_out_of_tokens: {{from}} is out of tokens{{until}}.
 fallback_unreachable: {{from}} can't be reached.
 fallback_ask: {{why}} Continue on {{model}} via {{harness}}?

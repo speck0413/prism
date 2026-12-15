@@ -125,6 +125,42 @@ pub fn read_blocks(ws: &Workspace, chat: &str, topic: &str) -> Vec<Block> {
     parse_blocks(text.split_once(TURN_MARK).map_or("", |(_, b)| b))
 }
 
+/// The latest answered turns of a topic, oldest first, as `User:` / `Assistant:` lines, that fit
+/// in `budget` chars (the newest one cut to fit when it alone does not), and whether older turns
+/// were left out. A last message without an answer (the one being sent) is not taken.
+pub fn recent_turns(ws: &Workspace, chat: &str, topic: &str, budget: usize) -> (String, bool) {
+    let mut turns: Vec<(String, String)> = read_blocks(ws, chat, topic)
+        .into_iter()
+        .filter_map(|b| match b {
+            Block::Turn { user, answer, .. } => Some((user, answer)),
+            Block::Note(_) => None,
+        })
+        .collect();
+    if turns.last().is_some_and(|(_, a)| a.is_empty()) {
+        turns.pop();
+    }
+    let render = |(u, a): &(String, String)| format!("User: {u}\n\nAssistant: {a}");
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0;
+    let mut older = false;
+    for t in turns.iter().rev() {
+        let text = render(t);
+        let len = text.chars().count() + 2;
+        if used + len > budget {
+            if kept.is_empty() && budget > 0 {
+                let cut: String = text.chars().take(budget.saturating_sub(2)).collect();
+                kept.push(format!("{cut} …"));
+            }
+            older = true;
+            break;
+        }
+        used += len;
+        kept.push(text);
+    }
+    kept.reverse();
+    (kept.join("\n\n"), older)
+}
+
 pub(crate) fn parse_blocks(body: &str) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
     let mut who: Option<&str> = None;
@@ -978,6 +1014,39 @@ mod tests {
             }
         }
         t.index.chat.clone()
+    }
+
+    #[test]
+    fn recent_turns_takes_the_latest_answered_ones_that_fit() {
+        let (_d, ws, cfg) = setup();
+        let c = chat(
+            &ws,
+            &cfg,
+            &[("a", &[("one", "A1"), ("two", "A2"), ("three", "A3")])],
+        );
+        let mut t = Topics::open(&ws, &cfg, "claude", Some(&c)).unwrap();
+        t.message("four, not answered yet", now());
+        let all = recent_turns(&ws, &c, "t1", 10_000);
+        assert_eq!(
+            all,
+            (
+                "User: one\n\nAssistant: A1\n\nUser: two\n\nAssistant: A2\n\nUser: three\n\nAssistant: A3"
+                    .to_string(),
+                false
+            )
+        );
+        // Room for two: the oldest is left out, and that is said.
+        let two = recent_turns(&ws, &c, "t1", 60);
+        assert_eq!(
+            two,
+            (
+                "User: two\n\nAssistant: A2\n\nUser: three\n\nAssistant: A3".to_string(),
+                true
+            )
+        );
+        // Not even room for the newest: it is cut.
+        let (cut, older) = recent_turns(&ws, &c, "t1", 12);
+        assert_eq!((cut.as_str(), older), ("User: thre …", true));
     }
 
     fn file(ws: &Workspace, chat: &str, topic: &str) -> String {

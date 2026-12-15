@@ -245,6 +245,38 @@ pub fn fork_spec(spec: &mut CallSpec, from: &crate::topics::ForkFrom, backend: &
     true
 }
 
+/// What a new conversation in a topic is handed first, when it cannot continue the earlier
+/// session (another model, a session that is gone, a rewind): the topic's latest turns, as many
+/// as fit in a tenth of the model's context `window` (1,000 to 8,000 tokens), and where the older
+/// ones are. `None` when nothing was answered yet.
+pub fn earlier_messages(
+    ws: &Workspace,
+    chat: &str,
+    topic: &str,
+    window: u64,
+    switched: bool,
+) -> Option<String> {
+    let tokens = if window == 0 {
+        4_000
+    } else {
+        (window / 10).clamp(1_000, 8_000)
+    };
+    let (recent, older) = crate::topic_edit::recent_turns(ws, chat, topic, (tokens * 4) as usize);
+    if recent.is_empty() {
+        return None;
+    }
+    let path = crate::topics::topic_file_rel(chat, topic);
+    Some(crate::templates::text(
+        Some(ws),
+        "earlier-messages",
+        &[
+            ("recent", recent.as_str()),
+            ("path", if older { path.as_str() } else { "" }),
+            ("switched", if switched { "yes" } else { "" }),
+        ],
+    ))
+}
+
 /// The prompt that asks the chat's model for a handoff note. `history` is the topic file to read
 /// for a model whose session does not carry the conversation (pi); `None` when it does.
 pub fn note_prompt(ws: &Workspace, history: Option<&str>) -> String {

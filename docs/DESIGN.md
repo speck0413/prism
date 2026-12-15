@@ -558,7 +558,7 @@ The list is empty by default, so nothing changes until a person sets one: the fi
 order build it from the harnesses found on the computer. With a list:
 - **A chat asks first**: a card names the real model it moves to ("Claude is out of tokens until
   6:50. Continue on gemini-4-neon-medium via Antigravity?", Continue / Stop here). Continue starts a
-  fresh session on the next harness (a session never crosses backends) pointed at the topic's
+  fresh session on the next harness (a session never crosses backends) handed the topic's latest
   messages, and sends the message again.
 - **An unattended run follows the list** and says so in its log ("Fallback 1: ... Moved to ..."),
   starting a fresh session on the next entry with the same request; the rest of the size ladder
@@ -1426,15 +1426,15 @@ and `msg` (the backend's id of the turn's last assistant message: Claude's strea
   have checkpoints that can still be undone, the same card has "Also undo their file changes",
   ticked. `Editor::rewind` cuts the topic file before message N (its answers and later messages go);
   the edited or resent message runs on the model picked in the composer now (no switch question;
-  another backend still starts fresh with the topic-file pointer, as before). Replay re-sends the
+  another backend still starts fresh, handed the topic's latest messages). Replay re-sends the
   later messages in their order, each after the answer before it, and pauses with a card (Go on /
   Stop the replay) on a question, an approval or an error. History is redone (accepted).
 - **How the session continues.** Claude: the next session forks the turn before N with
   `--resume <session> --resume-session-at <msg> --fork-session --session-id <new>` (verified on
   claude 2.1.341; `--resume-session-at` is a hidden flag, the old session stays as it was); the
   structured ids only, never prose. Anything else (pi chats are stateless per turn: `--no-session`,
-  or no message id): a fresh session whose next message says where the earlier messages are
-  (`rewind_context`).
+  or no message id): a fresh session whose next message carries the topic's latest messages, as many as fit in a
+  tenth of the model's window, and says where the older ones are (`earlier-messages.md`).
 - **Branch from here.** `Editor::branch_chat` makes a new chat (`<name> (branch)`) with the topic's
   messages up to N and their answers and a note line; the original is untouched. The new thread's
   `fork_from` makes its first session a Claude fork at message N; otherwise it starts fresh with

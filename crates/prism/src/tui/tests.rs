@@ -1695,7 +1695,13 @@ fn a_reopened_topic_cannot_pass_another_backends_id_to_the_next_model() {
     let args = std::fs::read_to_string(t.path("t/argv.live.1")).unwrap();
     assert!(!args.contains("--resume"), "{args:?}");
     let log = std::fs::read_to_string(t.path("t/order.log")).unwrap();
-    assert!(log.contains("What was said before"), "{log}");
+    // The new model is handed the exchange so far.
+    assert!(
+        log.contains("[Earlier in this conversation]")
+            && log.contains("User: earlier")
+            && log.contains("Assistant: earlier answer"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -1724,9 +1730,13 @@ echo '{"type":"agent_settled","aborted":false}'
         std::env::remove_var("PRISM_PI_BIN");
     }
     let both = std::fs::read_to_string(t.path("t/history")).unwrap();
-    assert!(first.contains("What was said before"), "{first}");
+    assert!(
+        first.contains("[Earlier in this conversation]")
+            && first.contains("User: earlier\n\nAssistant: earlier answer"),
+        "{first}"
+    );
     assert!(both.contains("second"));
-    assert_eq!(both.matches("What was said before").count(), 1);
+    assert_eq!(both.matches("[Earlier in this conversation]").count(), 1);
 }
 
 fn try_switch_while_waiting(mode: &str) {

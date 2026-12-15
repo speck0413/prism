@@ -5308,6 +5308,12 @@ fn line_chat_with_a_pi_model_runs_pi_and_a_switch_from_claude_starts_fresh() {
         !argv.iter().any(|a| a == "live-1"),
         "pi was asked to resume Claude's session: {argv:?}"
     );
+    // The new conversation is handed the exchange so far.
+    let prompt = env.read("t/pi-stdin.2");
+    assert!(
+        prompt.contains("User: two\n\nAssistant: echo two") && prompt.contains("three"),
+        "{prompt}"
+    );
 }
 
 #[test]

@@ -2746,7 +2746,8 @@ fn the_folder_browser_lists_folders_in_the_home_folder_only() {
 
 /// A fake `pi --mode json`: call N logs its argv and prompt (`pi-argv.N`, `pi-stdin.N`) and
 /// answers "pi says hi" (or, when `pi-length.N` exists, runs out of room thinking: no text,
-/// `stopReason` length).
+/// `stopReason` length). Like pi, it continues the session whose file `--session` names and
+/// otherwise starts session `pi-N`, kept as `<--session-dir>/0_pi-N.jsonl`.
 const FAKE_PI: &str = r#"#!/bin/sh
 D="$PRISM_TEST_DIR"
 if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
@@ -2754,7 +2755,18 @@ n=$(( $(cat "$D/pn" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$D/pn"
 printf '%s\0' "$@" > "$D/pi-argv.$n"
 cat > "$D/pi-stdin.$n"
-echo '{"type":"session","version":3,"id":"pi-'$n'","cwd":"."}'
+dir=; file=; prev=
+for a in "$@"; do
+  case "$prev" in --session-dir) dir=$a;; --session) file=$a;; esac
+  prev=$a
+done
+if [ -n "$file" ]; then
+  sid=${file##*_}; sid=${sid%.jsonl}
+else
+  sid="pi-$n"
+  if [ -n "$dir" ]; then mkdir -p "$dir"; : > "$dir/0_$sid.jsonl"; fi
+fi
+echo '{"type":"session","version":3,"id":"'$sid'","cwd":"."}'
 if [ -f "$D/pi-length.$n" ]; then
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"}],"usage":{"input":120,"output":4000},"stopReason":"length"}}'
 else
@@ -2831,7 +2843,7 @@ fn model_choices_and_messages_apply_in_the_order_they_were_sent() {
         "session.send",
         json!({"path": p, "id": id, "text": "three"}),
     );
-    // Back on Claude (a new conversation there, pointed at the topic's messages).
+    // Back on Claude (a new conversation there, handed the topic's messages).
     let answered = |what: &'static str| {
         poll(what, || {
             t.texts(&t.proj(), &id)
@@ -3088,12 +3100,36 @@ fn a_switch_from_haiku_to_a_pi_model_starts_fresh_on_pi_and_says_so() {
     wait_event(&t, &id, "the switch note", |e| {
         note_has(e, "starts a new conversation")
     });
+    // pi is handed the exchange so far in its first prompt, not only told where it is.
     let prompt = tfile(&t, "pi-stdin.1");
     assert!(
-        prompt.contains("This conversation began on another model")
-            && prompt.contains("topics/")
-            && prompt.contains("two"),
+        prompt.contains("[Earlier in this conversation, with another model]")
+            && prompt.contains("User: one\n\nAssistant: echo one")
+            && prompt.ends_with("[New message]\ntwo"),
         "{prompt}"
+    );
+    // And back on Claude: its new session is handed what pi said.
+    t.wait_status(&t.proj(), &id, "idle");
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "haiku"}),
+    );
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "three"}),
+    );
+    poll("claude started again", || {
+        (t.fake_calls() == 2).then_some(())
+    });
+    let sent = poll("claude's first message", || {
+        Some(tfile(&t, "live-input")).filter(|s| s.contains("three"))
+    });
+    assert!(
+        sent.contains("[Earlier in this conversation, with another model]")
+            && sent.contains("User: one")
+            && sent.contains("User: two")
+            && sent.contains("Assistant: pi says hi"),
+        "{sent}"
     );
     r.call(
         "session.control",

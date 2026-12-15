@@ -3004,7 +3004,7 @@ impl Worker {
     }
 
     /// The answer to the fallback question: `continue` moves the chat to the next harness (a new
-    /// session there, pointed to the topic's messages) and sends the message again; anything else
+    /// session there, handed the topic's latest messages) and sends the message again; anything else
     /// stops here.
     fn fallback_answer(&mut self, key: &str) {
         use prism_core::fallback;
@@ -3053,6 +3053,25 @@ impl Worker {
     }
 
     /// The current topic's file, as the agent is told it (absolute: Claude's Read wants that).
+    /// What a new session in the current topic is handed of the earlier turns (see
+    /// [`prism_core::chatops::earlier_messages`]), sized to the chat's model.
+    fn earlier_messages(&self, setup: &Setup, switched: bool) -> Option<String> {
+        let t = self.chat.as_ref()?.topics.as_ref()?;
+        let setting = {
+            let l = self.live.lock().unwrap();
+            l.model_override.clone().or_else(|| l.auto_model.clone())
+        };
+        let setting = prism_core::autoroute::chat_setting(&setup.config, setting.as_deref());
+        let window = prism_core::settings::model_window(&setup.config, &setting);
+        prism_core::chatops::earlier_messages(
+            &self.ws,
+            &t.index.chat,
+            &t.index.current,
+            window,
+            switched,
+        )
+    }
+
     fn topic_path(&self) -> Option<String> {
         let t = self.chat.as_ref()?.topics.as_ref()?;
         let rel = prism_core::topics::topic_file_rel(&t.index.chat, &t.index.current);
@@ -3673,17 +3692,9 @@ impl Worker {
         let mut text = text.to_string();
         let pointer = std::mem::take(&mut self.pointer);
         if pointer && crossed.is_none() {
-            // A session that starts fresh after an Edit or Resend: what was said before is in
-            // the topic's file.
-            if let Some(path) = self.topic_path() {
-                text = format!(
-                    "{}\n{text}",
-                    prism_core::templates::message(
-                        Some(&self.ws),
-                        "rewind_context",
-                        &[("path", &path)]
-                    )
-                );
+            // A session that starts fresh after an Edit or Resend is handed what was said before.
+            if let Some(earlier) = self.earlier_messages(setup, false) {
+                text = format!("{earlier}\n{text}");
             }
         }
         if let Some((from, to)) = crossed {
@@ -3698,17 +3709,9 @@ impl Worker {
                 "model_switch_fresh"
             };
             self.note(msg(key, &[("from", &from), ("to", &to)]));
-            // What was said so far reaches the new session as the topic's file, never its text.
-            let file = self
-                .chat
-                .as_ref()
-                .and_then(|c| c.topics.as_ref())
-                .map(|t| prism_core::topics::topic_file_rel(&t.index.chat, &t.index.current));
-            if let Some(path) = file {
-                text = format!(
-                    "{}\n{text}",
-                    msg("model_switch_context", &[("path", &path)])
-                );
+            // The new session is handed the topic's latest messages (and told where the rest is).
+            if let Some(earlier) = self.earlier_messages(setup, key == "model_switch_fresh") {
+                text = format!("{earlier}\n{text}");
             }
         }
         if let Err(e) = control.send_for_holder(&text) {
@@ -3784,11 +3787,11 @@ impl Worker {
             &enabled,
         )?;
         // Another backend (Claude Code to pi, or back) cannot resume this session: a new one
-        // starts there, and the message points it to the topic's file.
+        // starts there, and the message hands it the topic's latest messages.
         let mut crossed =
             req.spec.resume.is_some() && !l.backend.is_empty() && l.backend != req.spec.backend;
         // A fork of an earlier session (a branch, an Edit or a Resend): only its own backend
-        // can continue it; another starts fresh, pointed at the topic's file.
+        // can continue it; another starts fresh, handed the topic's latest messages.
         if let Some(f) = l.start_from.take() {
             let backend = req.spec.backend.clone();
             if !prism_core::chatops::fork_spec(&mut req.spec, &f, &backend) {
@@ -3823,8 +3826,9 @@ impl Worker {
         }
         // The model chosen for the chat brings its own backend (a model of your own runs on pi).
         let backend = setup.backend(Some(&req.spec.backend))?;
-        // A backend that keeps no session (pi) continues as a new conversation, pointed at the
-        // topic's messages, wherever the old session id came from (a handover included).
+        // A session the backend cannot continue (pi's file is gone, or it must stop at a
+        // message) goes on as a new conversation handed the topic's latest messages, wherever
+        // the old session id came from (a handover included).
         if backend::drop_unresumable(backend.as_ref(), &mut req.spec) {
             crossed = true;
         }
@@ -4320,8 +4324,8 @@ mod tests {
         .unwrap()
     }
 
-    /// A saved pi chat reopened with the session id it kept: pi keeps no session, so the chat
-    /// goes on as a new conversation pointed at its topic's file instead of failing to start.
+    /// A saved pi chat reopened with a session id pi no longer has: the chat goes on as a new
+    /// conversation handed its topic's messages instead of failing to start.
     #[test]
     fn a_saved_pi_chat_reopens_without_resuming() {
         let dir = tempfile::tempdir().unwrap();
