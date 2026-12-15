@@ -130,7 +130,9 @@ first message, streams the answer and reconnects by itself when the server resta
 `prism web stop|restart|status` do what they say. The old `prism web --listen 100.x.y.z:6080`
 still works (no pairing: listen on a private address you trust; `0.0.0.0` is refused unless you
 add `--any`). Over Tailscale (HTTPS) the phone can also get notifications when Prism needs you or a
-run finishes or fails (Settings > Notifications; on iPhone, from the Home Screen app). See
+run finishes or fails (Settings > Notifications; on iPhone, from the Home Screen app). Sharing a
+file or link to Prism from another app works on Android in Chrome, but not on an iPhone, because
+Safari does not support it (WebKit bug 194593). See
 `docs/REMOTE.md`, "Remote access".
 
 ## Attachments and `prism docs`
