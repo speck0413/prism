@@ -1161,6 +1161,7 @@ impl Routed {
             handover_failed: false,
             untaken: Vec::new(),
             held: Default::default(),
+            turn_open: false,
         };
         if let Some(chat) = o.chat {
             worker.open_chat(&chat, o.resume.as_deref(), o.takeover.is_some())?;
@@ -1429,6 +1430,9 @@ struct Worker {
     /// message is taken only when it goes: one dropped, or left by a holder that stopped, is
     /// shown as unanswered when the chat opens again.
     held: std::collections::VecDeque<Held>,
+    /// A sent turn's ending has not reached the worker yet: the session can say it is free
+    /// before its last event is saved, and a held message must not go ahead of it.
+    turn_open: bool,
 }
 
 /// The fallback question waiting for the person's answer: where it goes, what was unavailable.
@@ -1490,6 +1494,15 @@ impl Worker {
                     Event::GuardTripped { rule, .. } => prism_core::guard::size_limit(rule),
                     _ => false,
                 };
+                if matches!(
+                    e,
+                    Event::Done(_)
+                        | Event::Interrupted { .. }
+                        | Event::GuardTripped { .. }
+                        | Event::Error { .. }
+                ) {
+                    self.turn_open = false;
+                }
                 self.seen(e);
                 if ended {
                     self.release_held();
@@ -1548,6 +1561,7 @@ impl Worker {
             Work::End(gen) => {
                 // A replaced session can finish after its successor starts.
                 if self.live.lock().unwrap().gen == gen {
+                    self.turn_open = false;
                     self.cx.session_ended();
                 }
             }
@@ -1600,7 +1614,7 @@ impl Worker {
     /// After a turn ended: the oldest waiting message goes, as a message of its own (the next one
     /// waits for its turn to end). The session says it is free just after its last event.
     fn release_held(&mut self) {
-        if self.held.is_empty() {
+        if self.held.is_empty() || self.turn_open {
             return;
         }
         let end = Instant::now() + Duration::from_millis(500);
@@ -3905,8 +3919,9 @@ impl Worker {
                 text = format!("{earlier}\n{text}");
             }
         }
-        if let Err(e) = control.send_for_holder(&text) {
-            self.say_error(&format!("{e:#}"));
+        match control.send_for_holder(&text) {
+            Ok(_) => self.turn_open = true,
+            Err(e) => self.say_error(&format!("{e:#}")),
         }
     }
 
