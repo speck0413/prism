@@ -1,5 +1,5 @@
 //! The red card of a build or run that did not start because the project has changes nobody
-//! committed: which files, "Commit my changes first" (with a message the person can change) or
+//! committed: which files, "Commit and run" / "Commit and build" (with a message the person can change) or
 //! Cancel. Prism never undoes those edits or commits them as its own work.
 
 use crate::app::App;
@@ -27,8 +27,8 @@ impl CommitFirst {
     pub fn new(start: Start, files: Vec<String>) -> Self {
         Self {
             start,
+            message: prism_core::gitguard::default_message(&files),
             files,
-            message: prism_core::gitguard::default_message(),
             error: None,
         }
     }
@@ -108,9 +108,11 @@ fn card(ui: &mut Ui, t: &Tokens, c: &mut CommitFirst) -> Option<Answer> {
                 ui.label(RichText::new(e).color(t.error.fg));
             }
             ui.horizontal(|ui| {
-                if primary_button_enabled(ui, "Commit my changes first", ok).clicked()
-                    || (enter && ok)
-                {
+                let label = match c.start {
+                    Start::Run => "Commit and run",
+                    Start::Build => "Commit and build",
+                };
+                if primary_button_enabled(ui, label, ok).clicked() || (enter && ok) {
                     answer = Some(Answer::Commit);
                 }
                 if button(ui, "Cancel").clicked() {

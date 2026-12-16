@@ -114,7 +114,7 @@ pub fn run(a: Args) -> Result<()> {
         let out = match run::run(&ws, &setup, &opts, &mut log) {
             Ok(o) => o,
             // Uncommitted changes: the person commits them first, or nothing starts.
-            Err(e) => match crate::commitfirst::on_terminal(&ws.root, &e, a.headless) {
+            Err(e) => match crate::commitfirst::on_terminal(&ws.root, &e, a.headless, "run") {
                 Some(Ok(true)) => continue,
                 Some(Ok(false)) => std::process::exit(2),
                 Some(Err(c)) => return Err(c),

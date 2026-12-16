@@ -4162,7 +4162,7 @@ fn last_commit(root: &std::path::Path) -> String {
             "--format=%s",
             "--name-only",
             "-F",
-            "--grep=My changes before Prism's work",
+            "--grep=Changes to ",
         ])
         .current_dir(root)
         .output()
@@ -4196,16 +4196,14 @@ fn a_run_on_uncommitted_changes_asks_to_commit_them_first_then_starts() {
     type_into(&mut h, "What the run should do", "make it build");
     h.key_press(egui::Key::Enter);
     h.run_ok();
-    wait_until(&mut h, "the card", |h| has(h, "Commit my changes first"));
+    wait_until(&mut h, "the card", |h| has(h, "Commit and run"));
     assert!(has(&h, "Commit first") && has(&h, "The run did not start"));
     assert!(has(&h, "notes.md"), "the card names the file");
     assert!(has(&h, "Cancel"));
     assert!(!env.path("t/prompt.1").exists(), "no agent was called");
     shot_both(&mut h, "runs-commit-first");
     click(&mut h, "Cancel");
-    wait_until(&mut h, "the card is gone", |h| {
-        !has(h, "Commit my changes first")
-    });
+    wait_until(&mut h, "the card is gone", |h| !has(h, "Commit and run"));
     assert_eq!(
         std::fs::read_to_string(root.join("notes.md")).unwrap(),
         "my notes\n"
@@ -4213,18 +4211,13 @@ fn a_run_on_uncommitted_changes_asks_to_commit_them_first_then_starts() {
     assert!(!env.path("t/prompt.1").exists());
     // Start again, then commit first: one commit of exactly that file, and the run goes on.
     click(&mut h, "Start");
-    wait_until(&mut h, "the card again", |h| {
-        has(h, "Commit my changes first")
-    });
-    click(&mut h, "Commit my changes first");
+    wait_until(&mut h, "the card again", |h| has(h, "Commit and run"));
+    click(&mut h, "Commit and run");
     wait_until(&mut h, "done", |h| {
         h.query_by_label_contains("Done: the check passed.")
             .is_some()
     });
-    assert_eq!(
-        last_commit(&root),
-        "My changes before Prism's work\nnotes.md"
-    );
+    assert_eq!(last_commit(&root), "Changes to notes.md\nnotes.md");
 }
 
 /// The window's runner: ScriptRunner's cards, with the real refusal between cards; T01's run
@@ -4305,40 +4298,32 @@ fn a_build_on_uncommitted_changes_asks_first_and_stops_again_for_an_edit_made_wh
     commit_project(&root);
     std::fs::write(root.join("notes.md"), "my notes\n").unwrap();
     click(&mut h, "Build");
-    wait_until(&mut h, "the card", |h| has(h, "Commit my changes first"));
+    wait_until(&mut h, "the card", |h| has(h, "Commit and build"));
     assert!(has(&h, "The build did not start") && has(&h, "notes.md"));
     assert_eq!(plan_of(&env).card("T01").status, Status::NotStarted);
     shot_both(&mut h, "build-commit-first");
     click(&mut h, "Cancel");
-    wait_until(&mut h, "gone", |h| !has(h, "Commit my changes first"));
+    wait_until(&mut h, "gone", |h| !has(h, "Commit and build"));
     assert!(plan_of(&env)
         .build_order()
         .iter()
         .all(|t| plan_of(&env).card(&t.id).status == Status::NotStarted));
     click(&mut h, "Build");
-    wait_until(&mut h, "the card again", |h| {
-        has(h, "Commit my changes first")
-    });
-    click(&mut h, "Commit my changes first");
+    wait_until(&mut h, "the card again", |h| has(h, "Commit and build"));
+    click(&mut h, "Commit and build");
     // The build runs; a file saved while T01 ran stops it before the next card, with the card.
     wait_until(&mut h, "stopped on the person's file", |h| {
-        has(h, "later.md") && has(h, "Commit my changes first")
+        has(h, "later.md") && has(h, "Commit and build")
     });
-    assert_eq!(
-        last_commit(&root),
-        "My changes before Prism's work\nnotes.md"
-    );
+    assert_eq!(last_commit(&root), "Changes to notes.md\nnotes.md");
     assert!(h
         .query_by_label_contains("some files have changes nobody committed")
         .is_some());
-    click(&mut h, "Commit my changes first");
+    click(&mut h, "Commit and build");
     wait_until(&mut h, "finished", |h| {
         h.query_by_label_contains("The build is finished").is_some()
     });
-    assert_eq!(
-        last_commit(&root),
-        "My changes before Prism's work\nlater.md"
-    );
+    assert_eq!(last_commit(&root), "Changes to later.md\nlater.md");
 }
 
 #[test]

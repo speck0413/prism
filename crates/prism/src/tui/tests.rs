@@ -1396,7 +1396,11 @@ fn a_run_on_uncommitted_changes_asks_to_commit_them_first() {
         "{frame}"
     );
     assert!(
-        frame.contains("Enter Commit my changes first · Esc Cancel"),
+        frame.contains("Changes to 2 files: a.txt, notes.md"),
+        "the message is offered from the file list: {frame}"
+    );
+    assert!(
+        frame.contains("Enter Commit and run · Esc Cancel"),
         "{frame}"
     );
     assert!(!t.path("t/prompt.1").exists(), "no agent was called");
@@ -1416,7 +1420,7 @@ fn a_run_on_uncommitted_changes_asks_to_commit_them_first() {
     t.type_text("test -f built");
     t.key(KeyCode::Enter);
     t.wait_frame("Commit first");
-    for _ in 0.."My changes before Prism's work".chars().count() {
+    for _ in 0.."Changes to 2 files: a.txt, notes.md".chars().count() {
         t.key(KeyCode::Backspace);
     }
     t.type_text("My edits");

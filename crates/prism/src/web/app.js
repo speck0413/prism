@@ -3074,7 +3074,7 @@ function commitFirstShow() {
   if (commitFirst.where === 'runs') { if (app.tab === 'runs') renderRuns(); } else if (app.tab === 'plan') renderPlan();
 }
 function askCommitFirst(path, where, files, message, then) {
-  Object.assign(commitFirst, { path, where, files, message: message || "My changes before Prism's work", then, busy: false, error: '' });
+  Object.assign(commitFirst, { path, where, files, message: message || `Changes to ${files.slice(0, 3).join(', ')}`, then, busy: false, error: '' });
   commitFirstShow();
 }
 async function whenCommitted(path, where, then) {
@@ -3103,7 +3103,7 @@ function commitFirstCard(where) {
   const c = commitFirst;
   if (!c.path || c.where !== where) return null;
   const n = c.files.length;
-  const go = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', id: 'commit-first', disabled: c.busy || !c.message.trim(), onclick: commitMine }, c.busy ? 'Committing…' : 'Commit my changes first');
+  const go = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', id: 'commit-first', disabled: c.busy || !c.message.trim(), onclick: commitMine }, c.busy ? 'Committing…' : (where === 'runs' ? 'Commit and run' : 'Commit and build'));
   const input = h('input', {
     class: 'ui-input', type: 'text', id: 'commit-first-message', 'aria-label': 'Commit message', value: c.message, enterkeyhint: 'go', disabled: c.busy,
     oninput: (e) => { c.message = e.target.value; go.disabled = !c.message.trim(); },

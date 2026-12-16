@@ -427,7 +427,8 @@ run_commit_done: Prism run: {{title}}
 run_commit_partial: Prism run (not finished): {{title}}
 run_commit_failed: Prism could not commit what the run changed ({{why}}); those files are left uncommitted.
 uncommitted_refused: Prism did not start: these files have changes that are not committed yet: {{files}}. Commit them first, so Prism never mixes your edits into its work or undoes them.
-uncommitted_message: My changes before Prism's work
+uncommitted_message: Changes to {{count}} files: {{files}}
+uncommitted_message_one: Changes to {{files}}
 uncommitted_no_message: Write a commit message first.
 uncommitted_headless: Commit them first (git commit), then start again.
 build_subfolder: This project is inside another Git repository. Open the repository's top folder to build.

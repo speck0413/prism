@@ -1,5 +1,5 @@
 //! The terminal's answer to a build or run that would start on uncommitted changes: say which
-//! files, offer "Commit my changes first" (with a message the person can change) or Cancel.
+//! files, offer "Commit and run" (or "Commit and build") (with a message the person can change) or Cancel.
 
 use prism_core::gitguard::{self, Uncommitted};
 use std::io::{BufRead, IsTerminal, Write};
@@ -23,6 +23,7 @@ pub fn ask(
     out: &mut dyn Write,
     interactive: bool,
     colour: bool,
+    what: &str,
 ) -> anyhow::Result<bool> {
     writeln!(out, "{}", red(&format!("needs you: {refusal}"), colour))?;
     for f in &refusal.files {
@@ -33,7 +34,7 @@ pub fn ask(
         writeln!(out, "{say}")?;
         return Ok(false);
     }
-    write!(out, "c) Commit my changes first   Enter) Cancel: ")?;
+    write!(out, "c) Commit and {what}   Enter) Cancel: ")?;
     out.flush()?;
     let mut s = String::new();
     input.read_line(&mut s)?;
@@ -41,7 +42,7 @@ pub fn ask(
         writeln!(out, "Cancelled; nothing was started.")?;
         return Ok(false);
     }
-    let offered = gitguard::default_message();
+    let offered = gitguard::default_message(&refusal.files);
     write!(out, "Commit message [{offered}]: ")?;
     out.flush()?;
     let mut m = String::new();
@@ -57,7 +58,12 @@ pub fn ask(
 }
 
 /// [`ask`] on this terminal for an error that is the refusal; `None` for any other error.
-pub fn on_terminal(root: &Path, e: &anyhow::Error, headless: bool) -> Option<anyhow::Result<bool>> {
+pub fn on_terminal(
+    root: &Path,
+    e: &anyhow::Error,
+    headless: bool,
+    what: &str,
+) -> Option<anyhow::Result<bool>> {
     let refusal = gitguard::refusal(e)?;
     let interactive =
         !headless && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -69,6 +75,7 @@ pub fn on_terminal(root: &Path, e: &anyhow::Error, headless: bool) -> Option<any
         &mut std::io::stdout(),
         interactive,
         colour,
+        what,
     ))
 }
 
@@ -111,15 +118,20 @@ mod tests {
             &mut out,
             true,
             false,
+            "build",
         )
         .unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(go, "{out}");
         assert!(
+            out.contains("[Changes to 2 files: a.txt, new.txt]"),
+            "{out}"
+        );
+        assert!(
             out.contains("needs you:") && out.contains("  a.txt\n  new.txt\n"),
             "{out}"
         );
-        assert!(out.contains("c) Commit my changes first"), "{out}");
+        assert!(out.contains("c) Commit and build"), "{out}");
         assert!(gitguard::uncommitted(d.path()).unwrap().is_empty());
         let log = std::process::Command::new("git")
             .args(["log", "-1", "--format=%s"])
@@ -139,7 +151,8 @@ mod tests {
             &mut "\n".as_bytes(),
             &mut out,
             true,
-            false
+            false,
+            "run"
         )
         .unwrap());
         assert!(String::from_utf8(out).unwrap().contains("Cancelled"));
@@ -150,7 +163,8 @@ mod tests {
             &mut "c\n".as_bytes(),
             &mut out,
             false,
-            false
+            false,
+            "run"
         )
         .unwrap());
         assert!(String::from_utf8(out)

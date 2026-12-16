@@ -640,7 +640,8 @@ let page;
       check(await card.getByText('The run did not start').isVisible(), 'the card says the run did not start');
       const listed = await card.locator('li').allInnerTexts();
       check(JSON.stringify(listed) === JSON.stringify(['built', 'notes.txt']), `the card lists exactly the uncommitted files (${listed})`);
-      check(await card.getByRole('textbox', { name: 'Commit message' }).inputValue() === "My changes before Prism's work", 'a commit message is offered');
+      check(await card.getByRole('textbox', { name: 'Commit message' }).inputValue() === 'Changes to 2 files: built, notes.txt', 'a commit message naming the files is offered');
+      check(await card.getByRole('button', { name: 'Commit and run' }).isEnabled(), 'Commit and run is enabled at once');
       await shot(page, 'runs-commit-first');
       await card.getByRole('button', { name: 'Cancel' }).click();
       await card.waitFor({ state: 'detached' });
@@ -650,12 +651,12 @@ let page;
       await card.waitFor({ timeout: 20000 });
       const box = card.getByRole('textbox', { name: 'Commit message' });
       await box.fill('');
-      check(await card.getByRole('button', { name: 'Commit my changes first' }).isDisabled(), 'a commit needs a message');
+      check(await card.getByRole('button', { name: 'Commit and run' }).isDisabled(), 'a commit needs a message');
       await box.fill('My notes before the run');
       await box.press('Enter');
       await card.waitFor({ state: 'detached', timeout: 20000 });
       const log = ex('git', ['log', '-1', '--format=%s', '--name-only'], { cwd: buildDir }).toString().trim().split('\n').filter(Boolean);
-      check(JSON.stringify(log) === JSON.stringify(['My notes before the run', 'built', 'notes.txt']), `Commit my changes first makes one commit of exactly those files (${log})`);
+      check(JSON.stringify(log) === JSON.stringify(['My notes before the run', 'built', 'notes.txt']), `Commit and run makes one commit of exactly those files (${log})`);
     }
     await page.getByText('Nothing changed: the agent edited no file', { exact: false }).waitFor({ timeout: 40000 });
     const nothing = page.locator('.app-result');
@@ -689,6 +690,24 @@ let page;
       check(await page.getByRole('group', { name: 'Commit your changes first' }).count() === 0, 'no Commit first card for the run before it');
       await page.getByText('Done: the check passed.', { exact: false }).waitFor({ timeout: 30000 });
       await shot(page, 'runs-second-run');
+
+      // One tap: an uncommitted file, Start, "Commit and run" with the offered message untouched.
+      fs.writeFileSync(`${buildDir}/one-tap.txt`, 'mine\n');
+      k = nextShot();
+      fs.writeFileSync(`${D}/hook.${k}`, 'echo again > greeting.js');
+      fs.writeFileSync(`${D}/reply.${k}`, 'SIGNAL: done made it');
+      await ask.fill('Say it again');
+      await page.getByRole('button', { name: 'Start' }).click();
+      const one = page.getByRole('group', { name: 'Commit your changes first' });
+      await one.waitFor({ timeout: 20000 });
+      check(await one.getByRole('textbox', { name: 'Commit message' }).inputValue() === 'Changes to one-tap.txt', 'the offered message names the file');
+      await shot(page, 'runs-commit-and-run');
+      await one.getByRole('button', { name: 'Commit and run' }).click();
+      await until(() => g('log', '--format=%s').split('\n').includes('Prism run: Say it again'), 'the run started right after the one tap');
+      const subjects = g('log', '--format=%s').split('\n');
+      check(subjects[subjects.indexOf('Prism run: Say it again') + 1] === 'Changes to one-tap.txt', 'the person\'s file was committed first with the offered message');
+      check(g('show', '--name-only', '--format=', subjects.indexOf('Changes to one-tap.txt') === 1 ? 'HEAD~1' : 'HEAD~2') === 'one-tap.txt', 'that commit holds exactly the file');
+      await page.getByText('Done: the check passed.', { exact: false }).waitFor({ timeout: 30000 });
     }
 
     // A run whose check keeps failing stops and asks; the card has the choices of the desktop app.
@@ -1899,10 +1918,10 @@ let page;
       check(JSON.stringify(listed) === JSON.stringify(dirty), `the card lists the uncommitted files (${listed})`);
       check(nextShot() === k0 && ex('git', ['rev-parse', 'HEAD'], { cwd: bdir }).toString().trim() === head && !ex('git', ['branch'], { cwd: bdir }).toString().includes('prism/'), 'no card ran and git is untouched');
       await shot(page, 'plan-commit-first');
-      await card.getByRole('button', { name: 'Commit my changes first' }).click();
+      await card.getByRole('button', { name: 'Commit and build' }).click();
       await card.waitFor({ state: 'detached', timeout: 20000 });
       const mine = ex('git', ['log', '--format=%s', '-1', head + '..HEAD', '--', 'docs/ROADMAP.md'], { cwd: bdir }).toString().trim();
-      check(mine === "My changes before Prism's work", `the person's files are their own commit (${mine})`);
+      check(/^Changes to /.test(mine), `the person's files are their own commit (${mine})`);
     }
     await page.locator('.app-buildbar').getByText(/Building: \d of \d cards done|The build is/).first().waitFor({ timeout: 20000 });
     await shot(page, 'plan-building');

@@ -28,7 +28,7 @@ pub fn run(plan: Option<String>) -> Result<()> {
         match build::build(&ws, &id, &mut *runner, &ctl, over) {
             Ok(end) => break end,
             // Uncommitted changes: the person commits them first, or nothing starts.
-            Err(e) => match crate::commitfirst::on_terminal(&ws.root, &e, false) {
+            Err(e) => match crate::commitfirst::on_terminal(&ws.root, &e, false, "build") {
                 Some(Ok(true)) => continue,
                 Some(Ok(false)) => std::process::exit(2),
                 Some(Err(c)) => return Err(c),

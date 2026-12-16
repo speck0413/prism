@@ -92,9 +92,21 @@ pub fn refusal(e: &anyhow::Error) -> Option<&Uncommitted> {
     e.chain().find_map(|c| c.downcast_ref::<Uncommitted>())
 }
 
-/// The commit message offered for the person's own changes; they can change it.
-pub fn default_message() -> String {
-    crate::templates::message(None, "uncommitted_message", &[])
+/// The commit message offered for the person's own `files`: it names the first few; they can
+/// change it.
+pub fn default_message(files: &[String]) -> String {
+    let shown = files.iter().take(3).cloned().collect::<Vec<_>>();
+    let mut named = shown.join(", ");
+    if files.len() > shown.len() {
+        named.push_str(&format!(" and {} more", files.len() - shown.len()));
+    }
+    let count = files.len().to_string();
+    let key = if files.len() == 1 {
+        "uncommitted_message_one"
+    } else {
+        "uncommitted_message"
+    };
+    crate::templates::message(None, key, &[("count", &count), ("files", &named)])
 }
 
 /// Whether `root` is inside a git work tree.
@@ -467,6 +479,20 @@ impl Drop for Watch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_offered_message_names_the_files() {
+        let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::default_message(&f(&["a.rs"])), "Changes to a.rs");
+        assert_eq!(
+            super::default_message(&f(&["a.rs", "b.rs", "c.rs"])),
+            "Changes to 3 files: a.rs, b.rs, c.rs"
+        );
+        assert_eq!(
+            super::default_message(&f(&["a", "b", "c", "d", "e"])),
+            "Changes to 5 files: a, b, c and 2 more"
+        );
+    }
+
     use super::*;
 
     pub(crate) fn repo() -> tempfile::TempDir {

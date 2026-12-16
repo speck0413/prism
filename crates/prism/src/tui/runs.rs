@@ -141,7 +141,7 @@ impl App {
         // The person's uncommitted changes are committed first, or the run is cancelled.
         let files = prism_core::gitguard::uncommitted(&self.ws.root).unwrap_or_default();
         if !files.is_empty() {
-            let text = prism_core::gitguard::default_message();
+            let text = prism_core::gitguard::default_message(&files);
             self.runs.commit_first = Some(CommitFirst {
                 files,
                 message: Input {
@@ -263,10 +263,7 @@ impl App {
             if let Some(e) = &c.error {
                 out.push(Line::styled(trunc(&format!(" {e}"), w), th.fg(Tok::Error)));
             }
-            out.push(Line::styled(
-                " Enter Commit my changes first · Esc Cancel",
-                th.dim(),
-            ));
+            out.push(Line::styled(" Enter Commit and run · Esc Cancel", th.dim()));
             out.push(Line::raw(""));
             return out;
         }

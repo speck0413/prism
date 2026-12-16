@@ -382,7 +382,7 @@ pub fn uncommitted(root: &Path) -> Res {
         }
         .to_string()
     };
-    Ok(json!({ "files": files, "why": why, "message": crate::gitguard::default_message() }))
+    Ok(json!({ "files": files, "why": why, "message": crate::gitguard::default_message(&files) }))
 }
 
 /// "Commit my changes first": one commit of exactly `files` (the list the person was shown)
