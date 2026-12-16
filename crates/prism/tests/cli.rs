@@ -1344,7 +1344,10 @@ fn chat_interrupt_stops_the_turn_and_the_session_goes_on() {
     // The stopped turn has its own record, with what it cost.
     let records = dispatch_records(&env);
     assert_eq!(records.len(), 2);
-    assert!(records[0]["cost_usd"].as_f64().unwrap() > 0.0, "{records:?}");
+    assert!(
+        records[0]["cost_usd"].as_f64().unwrap() > 0.0,
+        "{records:?}"
+    );
 }
 
 #[test]
