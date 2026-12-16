@@ -689,6 +689,22 @@ struct Ending<'a> {
     reaped: &'a AtomicBool,
 }
 
+thread_local! {
+    static PARSING: std::cell::RefCell<std::path::PathBuf> =
+        const { std::cell::RefCell::new(std::path::PathBuf::new()) };
+}
+
+/// The project whose output this thread parses: a parser that keeps something between calls
+/// keeps it per project.
+pub(crate) fn parsing_root() -> std::path::PathBuf {
+    PARSING.with_borrow(Clone::clone)
+}
+
+/// Say which project's output this thread parses (the pump does, before its first line).
+pub(crate) fn set_parsing_root(root: &std::path::Path) {
+    PARSING.set(root.to_path_buf());
+}
+
 fn pump(
     child: &Mutex<Child>,
     stdout: impl Read,
@@ -708,6 +724,7 @@ fn pump(
     let watch = end.watch;
     let tail_lines = spec.guard.stderr_tail_lines;
     let mut tracker = Tracker::new(spec.guard.clone()).with_limits(spec.meta.limits.clone());
+    set_parsing_root(&spec.ws.root);
     let mut rec = Recorder::new(spec, live.is_none());
     let mut got_result = false;
     'lines: for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {

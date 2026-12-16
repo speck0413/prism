@@ -265,13 +265,20 @@ struct Totals {
     output: u64,
 }
 
+/// A Codex thread of a project.
+type ThreadKey = (PathBuf, String);
+
 /// The last totals each Codex thread reported, so a turn counts only what it added. Kept on
 /// disk too (`.prism/runs/codex-threads/`), so a thread resumed after a restart counts right.
-static THREADS: Mutex<std::collections::BTreeMap<String, Totals>> =
+static THREADS: Mutex<std::collections::BTreeMap<ThreadKey, Totals>> =
     Mutex::new(std::collections::BTreeMap::new());
 
-fn threads() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, Totals>> {
+fn threads() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<ThreadKey, Totals>> {
     THREADS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn thread_key(root: &std::path::Path, thread: &str) -> ThreadKey {
+    (root.to_path_buf(), thread.to_string())
 }
 
 fn totals_path(ws: &crate::workspace::Workspace, thread: &str) -> PathBuf {
@@ -293,20 +300,21 @@ fn totals_path(ws: &crate::workspace::Workspace, thread: &str) -> PathBuf {
 /// Before a resumed thread's turn: what it reported last, read from disk when this program has
 /// not seen it yet.
 fn seed_totals(ws: &crate::workspace::Workspace, thread: &str) {
+    let key = thread_key(&ws.root, thread);
     let mut t = threads();
-    if t.contains_key(thread) {
+    if t.contains_key(&key) {
         return;
     }
     let saved = std::fs::read_to_string(totals_path(ws, thread))
         .ok()
         .and_then(|text| serde_json::from_str::<Totals>(&text).ok());
     if let Some(saved) = saved {
-        t.insert(thread.to_string(), saved);
+        t.insert(key, saved);
     }
 }
 
 fn save_totals(ws: &crate::workspace::Workspace, thread: &str) {
-    let Some(now) = threads().get(thread).copied() else {
+    let Some(now) = threads().get(&thread_key(&ws.root, thread)).copied() else {
         return;
     };
     let path = totals_path(ws, thread);
@@ -347,9 +355,8 @@ fn keep_totals(turn: TurnHandle, ws: &crate::workspace::Workspace) -> TurnHandle
 /// The part of a thread's running totals this turn added (all of it for a thread not seen
 /// before, or one whose totals went down: it started over).
 fn turn_share(thread: &str, now: Totals) -> Totals {
-    let before = threads()
-        .insert(thread.to_string(), now)
-        .unwrap_or_default();
+    let key = thread_key(&engine::parsing_root(), thread);
+    let before = threads().insert(key, now).unwrap_or_default();
     if now.input < before.input || now.output < before.output || now.cached < before.cached {
         return now;
     }
@@ -713,16 +720,33 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ws = crate::workspace::Workspace::at(tmp.path());
         let [one, two] = codex_turns("t-restart");
+        engine::set_parsing_root(&ws.root);
         run(&lines(&one));
         save_totals(&ws, "t-restart");
         // A new program: nothing in memory, the totals are read back for the resumed thread.
-        threads().remove("t-restart");
+        threads().remove(&thread_key(&ws.root, "t-restart"));
         seed_totals(&ws, "t-restart");
         let d = done(&run(&lines(&two)));
         assert_eq!(
             d.usage.input_tokens + d.usage.cache_read_tokens,
             35225 - 23438
         );
+    }
+
+    /// Totals are kept per project: a thread of the same name in another project is a thread of
+    /// its own, its first turn counted whole.
+    #[test]
+    fn a_codex_thread_is_counted_per_project() {
+        let [one, _] = codex_turns("t-twice");
+        for root in ["/a", "/b"] {
+            engine::set_parsing_root(std::path::Path::new(root));
+            let d = done(&run(&lines(&one)));
+            assert_eq!(
+                d.usage.input_tokens + d.usage.cache_read_tokens,
+                23438,
+                "{root}"
+            );
+        }
     }
 
     /// Recorded from codex-cli 0.177.4: a file change names only its files.
