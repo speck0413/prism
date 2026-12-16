@@ -113,7 +113,29 @@ pub struct Index {
     /// Topics of other chats the user imported (`<chat>/<thread>`): searchable, like this chat's
     /// own. Nothing of another chat is known without it.
     pub imported: Vec<String>,
+    /// The latest messages from a holder's inbox that are in this record, by
+    /// [`crate::detached::Paths::inbox_id`]: saved with the message, so a holder killed before it
+    /// noted one as taken does not have it shown again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inbox: Vec<String>,
+    /// The inbox message being written into its topic file just now (cleared by the save after
+    /// that write): a holder killed in between may or may not have written it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording: Option<Recording>,
 }
+
+/// An inbox message on its way into a topic file.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Recording {
+    /// Its [`crate::detached::Paths::inbox_id`].
+    pub id: String,
+    pub topic: String,
+    /// The topic file's turns before it: one more means it was written.
+    pub before: usize,
+}
+
+/// How many of the latest inbox messages a record remembers.
+const MAX_INBOX: usize = 64;
 
 /// The file a tool call changes: Claude Code's Edit, MultiEdit, Write and NotebookEdit, and pi's
 /// edit and write (as the call names it). `None` for a call that changes no file.
@@ -170,6 +192,7 @@ impl Index {
                 ..Thread::default()
             }],
             imported: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -1200,6 +1223,10 @@ pub struct Topics {
     /// Turns that could not be written to their topic's file yet (thread id, who, text): the next
     /// write of that topic adds them first, so a file that is held for a moment loses nothing.
     unsaved: Vec<(String, String, String)>,
+    /// The inbox message being handled (see [`Self::set_inbox`]), and the one of the message that
+    /// waits for the person's answer to an offer.
+    inbox: Option<String>,
+    inbox_held: Option<String>,
 }
 
 fn k(tokens: u64) -> String {
@@ -1334,6 +1361,8 @@ impl Topics {
             preset: None,
             told: Default::default(),
             unsaved: Vec::new(),
+            inbox: None,
+            inbox_held: None,
         }
     }
 
@@ -1431,7 +1460,8 @@ impl Topics {
         }
     }
 
-    fn write_turn(&mut self, t: &Thread, who: &str, text: &str) {
+    /// Whether the file has it now.
+    fn write_turn(&mut self, t: &Thread, who: &str, text: &str) -> bool {
         self.unsaved.push((t.id.clone(), who.into(), text.into()));
         let turns: Vec<(String, String)> = self
             .unsaved
@@ -1440,8 +1470,14 @@ impl Topics {
             .map(|(_, w, x)| (w.clone(), x.clone()))
             .collect();
         match write_turns(&self.ws, &self.index.chat, t, &turns) {
-            Ok(()) => self.unsaved.retain(|(id, ..)| *id != t.id),
-            Err(_) => self.save_failed(),
+            Ok(()) => {
+                self.unsaved.retain(|(id, ..)| *id != t.id);
+                true
+            }
+            Err(_) => {
+                self.save_failed();
+                false
+            }
         }
     }
 
@@ -1557,9 +1593,34 @@ impl Topics {
         t.brief_at = t.turns;
     }
 
+    /// The holder's inbox message the next [`Self::message`] is (`None` once it was handled): the
+    /// record keeps it with the message.
+    pub fn set_inbox(&mut self, id: Option<String>) {
+        self.inbox = id;
+    }
+
     /// Record the user's message in the current thread (the first one names it), in its file
-    /// too, and save.
+    /// too, and save. A message from the inbox is saved as on its way first, and with the
+    /// message, as in the record.
     fn record(&mut self, text: &str) {
+        let id = self.inbox.take();
+        if let Some(id) = &id {
+            let topic = self.index.current.clone();
+            let before = crate::topic_edit::try_read_blocks(&self.ws, &self.index.chat, &topic)
+                .map(|b| {
+                    b.iter()
+                        .filter(|b| matches!(b, crate::topic_edit::Block::Turn { .. }))
+                        .count()
+                });
+            if let Ok(before) = before {
+                self.index.recording = Some(Recording {
+                    id: id.clone(),
+                    topic,
+                    before,
+                });
+                self.save();
+            }
+        }
         let label = if self.index.current().label.is_empty() {
             let shown = crate::modes::split_device(text);
             let (files, words) = crate::modes::split_attachments(Some(&self.ws), &shown);
@@ -1585,7 +1646,13 @@ impl Topics {
             .unwrap_or(0);
         self.refresh_brief(at);
         let t = self.index.current().clone();
-        self.write_turn(&t, "user", text);
+        let written = self.write_turn(&t, "user", text);
+        if let Some(id) = id.filter(|_| written) {
+            self.index.recording = None;
+            self.index.inbox.push(id);
+            let extra = self.index.inbox.len().saturating_sub(MAX_INBOX);
+            self.index.inbox.drain(..extra);
+        }
         self.save();
     }
 
@@ -1709,6 +1776,10 @@ impl Topics {
     /// A message the user typed (not a command).
     pub fn message(&mut self, text: &str, at: u64) -> Reply {
         let mut r = self.message_inner(text, at);
+        // A message that waits for the person's answer is recorded with that answer.
+        if self.pending.is_some() {
+            self.inbox_held = self.inbox.take();
+        }
         r.shown = r.send.as_ref().map(|_| text.to_string());
         self.with_notes(r)
     }
@@ -1894,7 +1965,7 @@ impl Topics {
             Some(Pending::Offer(t)) | Some(Pending::Route { text: t, .. }) => Some(t.clone()),
             _ => None,
         };
-        let mut r = self.answer_inner(line)?;
+        let mut r = self.with_held_inbox(|t| t.answer_inner(line))?;
         r.shown = r.send.as_ref().and(held);
         Some(self.with_notes(r))
     }
@@ -2582,6 +2653,22 @@ impl Topics {
 
     /// Answer the card. `None` when nothing is asked.
     pub fn choose(&mut self, c: CardChoice) -> Option<Reply> {
+        self.with_held_inbox(|t| t.choose_inner(c))
+    }
+
+    /// `f` answers the waiting offer: the waiting message's inbox message goes with it (the
+    /// answering line's own comes back after).
+    fn with_held_inbox<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let own = std::mem::replace(&mut self.inbox, self.inbox_held.take());
+        let r = f(self);
+        if self.pending.is_some() {
+            self.inbox_held = self.inbox.take();
+        }
+        self.inbox = own;
+        r
+    }
+
+    fn choose_inner(&mut self, c: CardChoice) -> Option<Reply> {
         let text = match self.pending.take()? {
             Pending::Offer(t) | Pending::Route { text: t, .. } => t,
             p @ Pending::Pick { .. } => {

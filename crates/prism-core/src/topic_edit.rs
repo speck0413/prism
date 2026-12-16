@@ -884,12 +884,55 @@ impl<'a> Editor<'a> {
     }
 
     /// After the chat's holder stopped: the current topic's last message, when it has no answer,
-    /// and `unsent` (messages the holder acknowledged but never took) each get `note` after
-    /// them, so the person sees they were not answered and can send them again. The brief is
-    /// left as it is (no model call while a chat opens). True when anything was added.
-    pub fn mark_unanswered(&self, chat: &str, unsent: &[String], note: &str) -> Result<bool> {
+    /// and `unsent` (messages the holder acknowledged but never took, as their inbox id and text)
+    /// each get `note` after them, so the person sees they were not answered and can send them
+    /// again. A message the record has already (the holder stopped after it wrote the message and
+    /// before it noted it as taken) is not added again: the record names it by its inbox id. The
+    /// brief is left as it is (no model call while a chat opens). True when anything was added.
+    pub fn mark_unanswered(
+        &self,
+        chat: &str,
+        unsent: &[(String, String)],
+        note: &str,
+    ) -> Result<bool> {
         let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
+        // A message the holder was writing into a topic file when it stopped: written when the
+        // file has a turn more than before, though the save after it was not made.
+        let recording = idx.recording.take();
+        let changed = recording.is_some();
+        if let Some(r) = recording {
+            let blocks = self.blocks(chat, &r.topic)?;
+            let written = turns(&blocks).count() > r.before;
+            let last = turns(&blocks).last().and_then(|b| match b {
+                Block::Turn { user, .. } => Some(user.clone()),
+                Block::Note(_) => None,
+            });
+            if let (true, Some(t), Some(user)) = (
+                written,
+                idx.threads.iter_mut().find(|t| t.id == r.topic),
+                last,
+            ) {
+                if t.label.is_empty() {
+                    t.label = crate::topics::label_from(&user);
+                }
+                t.messages
+                    .push(user.chars().take(MAX_MESSAGE_CHARS).collect());
+                let extra = t.messages.len().saturating_sub(MAX_MESSAGES);
+                t.messages.drain(..extra);
+                t.turns = turns(&blocks).count();
+                if idx.name.is_empty() {
+                    idx.name = t.label.clone();
+                }
+                idx.inbox.push(r.id);
+            }
+        }
+        let unsent: Vec<&str> = unsent
+            .iter()
+            .filter(|(id, _)| !idx.inbox.contains(id))
+            .map(|(_, u)| u.trim())
+            .filter(|u| !u.is_empty())
+            .collect();
         let topic = idx.current.clone();
         let old = self.blocks(chat, &topic)?;
         let unanswered = |b: &Block| {
@@ -899,27 +942,10 @@ impl<'a> Editor<'a> {
         // The messages at the end that have no answer (the one that was running, and any sent
         // after it that waited).
         let cut = old.iter().rev().take_while(|b| unanswered(b)).count();
-        // A holder writes a message into the record before it records the message as taken: one
-        // stopped in between leaves it both at the end of the record and untaken. Those first
-        // untaken messages that are the record's last unanswered ones are there already.
-        let tail: Vec<&str> = old[old.len() - cut..]
-            .iter()
-            .filter_map(|b| match b {
-                Block::Turn { user, .. } => Some(user.trim()),
-                Block::Note(_) => None,
-            })
-            .collect();
-        let known = (0..=tail.len().min(unsent.len()))
-            .rev()
-            .find(|&k| {
-                tail[tail.len() - k..]
-                    .iter()
-                    .zip(&unsent[..k])
-                    .all(|(a, b)| *a == b.trim())
-            })
-            .unwrap_or(0);
-        let unsent = &unsent[known..];
-        if cut == 0 && unsent.iter().all(|u| u.trim().is_empty()) {
+        if cut == 0 && unsent.is_empty() {
+            if changed {
+                idx.save(self.ws)?;
+            }
             return Ok(false);
         }
         let first_cut = old.len() - cut;
@@ -935,7 +961,7 @@ impl<'a> Editor<'a> {
             .iter_mut()
             .find(|t| t.id == topic)
             .context("no such topic")?;
-        for u in unsent.iter().map(|u| u.trim()).filter(|u| !u.is_empty()) {
+        for u in unsent {
             blocks.push(Block::Turn {
                 user: u.to_string(),
                 answer: String::new(),
@@ -1542,7 +1568,9 @@ mod tests {
             &[("Main", &[("one", "answer one"), ("two", ""), ("three", "")])],
         );
         let ed = Editor::new(&ws, &cfg);
-        assert!(ed.mark_unanswered(&c, &["four".into()], "cut off").unwrap());
+        assert!(ed
+            .mark_unanswered(&c, &[("h:9".into(), "four".into())], "cut off")
+            .unwrap());
         let cut = || Block::Note("cut off".into());
         let turn = |u: &str| Block::Turn {
             user: u.into(),
@@ -1571,27 +1599,111 @@ mod tests {
         assert_eq!(read_blocks(&ws, &c, "t1").len(), 7);
     }
 
-    /// A holder stopped after it wrote a message into the record but before it noted the
-    /// message as taken: the message is shown once, not twice.
-    #[test]
-    fn a_message_already_in_the_record_is_not_added_again() {
-        let (_d, ws, cfg) = setup();
-        let c = chat(
-            &ws,
-            &cfg,
-            &[("Main", &[("one", "answer one"), ("hang", "")])],
-        );
-        let ed = Editor::new(&ws, &cfg);
-        assert!(ed
-            .mark_unanswered(&c, &["hang".into(), "lost".into()], "cut off")
-            .unwrap());
-        let users: Vec<String> = read_blocks(&ws, &c, "t1")
+    fn users(ws: &Workspace, c: &str) -> Vec<String> {
+        read_blocks(ws, c, "t1")
             .into_iter()
             .filter_map(|b| match b {
                 Block::Turn { user, .. } => Some(user),
                 Block::Note(_) => None,
             })
-            .collect();
-        assert_eq!(users, ["one", "hang", "lost"]);
+            .collect()
+    }
+
+    /// A chat whose messages came from a holder's inbox (`h:<n>`, n from 1), each answered when
+    /// its answer is not empty.
+    fn inbox_chat(ws: &Workspace, cfg: &TopicsConfig, turns: &[(&str, &str)]) -> String {
+        let mut t = Topics::open(ws, cfg, "claude", None).unwrap();
+        let cur = t.index.current.clone();
+        t.pin(Some(&cur));
+        for (n, (m, a)) in turns.iter().enumerate() {
+            t.set_inbox(Some(format!("h:{}", n + 1)));
+            t.message(m, now());
+            t.set_inbox(None);
+            if !a.is_empty() {
+                t.turn_done("s", 100, &[], a, now());
+            }
+        }
+        t.index.chat.clone()
+    }
+
+    /// A holder stopped after it wrote a message into the record but before it noted the
+    /// message as taken: the message is shown once, not twice; a later message with the same
+    /// words that it never took is not lost.
+    #[test]
+    fn a_message_already_in_the_record_is_not_added_again() {
+        let yes = |n: u32| (format!("h:{n}"), "yes".to_string());
+        let lost = ("h:4".to_string(), "lost".to_string());
+        // The cut-off "yes" not noted as taken; a second "yes" it took but never ran.
+        let cases = [
+            (vec![yes(2), lost.clone()], vec!["one", "yes", "lost"]),
+            (
+                vec![yes(3), lost.clone()],
+                vec!["one", "yes", "yes", "lost"],
+            ),
+        ];
+        for (unsent, want) in cases {
+            let (_d, ws, cfg) = setup();
+            let c = inbox_chat(&ws, &cfg, &[("one", "answer one"), ("yes", "")]);
+            assert_eq!(Index::load(&ws, &c).unwrap().inbox, ["h:1", "h:2"]);
+            let ed = Editor::new(&ws, &cfg);
+            assert!(ed.mark_unanswered(&c, &unsent, "cut off").unwrap());
+            assert_eq!(users(&ws, &c), want);
+            let idx = Index::load(&ws, &c).unwrap();
+            assert_eq!(idx.threads[0].messages, want);
+            assert_eq!(idx.threads[0].turns, want.len());
+        }
+    }
+
+    /// The record already has the message answered (a first turn taken back from the session's
+    /// transcript): it is not added again as unanswered.
+    #[test]
+    fn an_answered_message_the_holder_never_noted_taken_is_not_added_again() {
+        let (_d, ws, cfg) = setup();
+        let c = inbox_chat(&ws, &cfg, &[("hang", "Looking into it.")]);
+        let ed = Editor::new(&ws, &cfg);
+        assert!(!ed
+            .mark_unanswered(&c, &[("h:1".into(), "hang".into())], "cut off")
+            .unwrap());
+        assert_eq!(users(&ws, &c), ["hang"]);
+        assert_eq!(Index::load(&ws, &c).unwrap().threads[0].messages, ["hang"]);
+    }
+
+    /// A holder stopped between writing the topic file and saving the index after it: the
+    /// message on its way is in the record when the file has its turn, and comes back when not.
+    #[test]
+    fn a_message_on_its_way_into_the_file_is_shown_once_whether_or_not_it_got_there() {
+        for written in [true, false] {
+            let (_d, ws, cfg) = setup();
+            let c = inbox_chat(&ws, &cfg, &[("one", "answer one"), ("two", "")]);
+            let mut idx = Index::load(&ws, &c).unwrap();
+            // The index as it was saved before the write of "two". Not written: the file had
+            // two turns before it (its last one an earlier "two" of the same words).
+            idx.inbox.pop();
+            idx.threads[0].messages.pop();
+            idx.threads[0].turns -= 1;
+            idx.recording = Some(crate::topics::Recording {
+                id: "h:2".into(),
+                topic: "t1".into(),
+                before: if written { 1 } else { 2 },
+            });
+            idx.save(&ws).unwrap();
+            let ed = Editor::new(&ws, &cfg);
+            assert!(ed
+                .mark_unanswered(&c, &[("h:2".into(), "two".into())], "cut off")
+                .unwrap());
+            let want: &[&str] = if written {
+                &["one", "two"]
+            } else {
+                &["one", "two", "two"]
+            };
+            assert_eq!(users(&ws, &c), want, "written: {written}");
+            let idx = Index::load(&ws, &c).unwrap();
+            assert_eq!(idx.recording, None);
+            if written {
+                assert_eq!(idx.threads[0].messages, ["one", "two"]);
+                assert_eq!(idx.threads[0].turns, 2);
+                assert_eq!(idx.inbox, ["h:1", "h:2"]);
+            }
+        }
     }
 }

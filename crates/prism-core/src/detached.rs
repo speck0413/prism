@@ -446,10 +446,16 @@ impl Paths {
         append_line(&self.taken(), &lines.join("\n"))
     }
 
+    /// The inbox message of this holder whose line ends at `end`, as a chat's record names it.
+    pub fn inbox_id(&self, end: u64) -> String {
+        let holder = self.dir.file_name().unwrap_or_default().to_string_lossy();
+        format!("{holder}:{end}")
+    }
+
     /// The messages of a holder that ended (killed, or stopped) that it acknowledged but never
-    /// took: their inbox lines, oldest first. `None` when the holder kept no record of what it
-    /// took, or a later holder already showed them.
-    pub fn untaken(&self) -> Option<Vec<String>> {
+    /// took: their [`Self::inbox_id`] and inbox line, oldest first. `None` when the holder kept no
+    /// record of what it took, or a later holder already showed them.
+    pub fn untaken(&self) -> Option<Vec<(String, String)>> {
         if self.recovered().exists() {
             return None;
         }
@@ -467,7 +473,7 @@ impl Paths {
                         && (!inbox_text(line).trim().is_empty()
                             || !inbox_opts(line).files.is_empty())
                 })
-                .map(|(line, _)| line)
+                .map(|(line, end)| (self.inbox_id(end), line))
                 .collect(),
         )
     }

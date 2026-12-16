@@ -1453,6 +1453,22 @@ struct Pending {
     kind: Kind,
 }
 
+/// Tests only: while `$PRISM_TEST_DIR/pause.taken` exists, a holder about to note messages as
+/// taken waits there (and says so in `paused.taken`), so a test can kill it in that window.
+fn pause_before_taken() {
+    let Some(dir) = std::env::var_os("PRISM_TEST_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let gate = dir.join("pause.taken");
+    if !gate.exists() {
+        return;
+    }
+    let _ = std::fs::write(dir.join("paused.taken"), b"");
+    while gate.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// One line about a tool call, for the topic file.
 fn tool_line(name: &str, input: &serde_json::Value) -> String {
     let pick = |keys: &[&str]| {
@@ -1565,10 +1581,7 @@ impl Worker {
                     self.cx.session_ended();
                 }
             }
-            Work::Line(text, cid, opts, choice, end) => {
-                self.untaken.push(end);
-                self.handle(&text, cid, opts, choice);
-            }
+            Work::Line(text, cid, opts, choice, end) => self.take(&text, cid, opts, choice, end),
             Work::Seen(e) => self.seen(e),
             Work::Choose(id, key) => self.choose(&id, &key),
             Work::Mode(word) => self.set_mode(&word),
@@ -1626,8 +1639,30 @@ impl Worker {
             return;
         }
         if let Some((text, cid, opts, choice, end)) = self.held.pop_front() {
-            self.untaken.push(end);
-            self.handle(&text, cid, opts, choice);
+            self.take(&text, cid, opts, choice, end);
+        }
+    }
+
+    /// Handle the inbox message whose line ends at `end`: the chat's record keeps which one it
+    /// is with the message, and it is noted as taken after (see `mark_taken`).
+    fn take(
+        &mut self,
+        text: &str,
+        cid: Option<String>,
+        opts: SendOpts,
+        choice: Option<String>,
+        end: u64,
+    ) {
+        self.untaken.push(end);
+        let id = self.cx.paths.inbox_id(end);
+        self.set_inbox(Some(id));
+        self.handle(text, cid, opts, choice);
+        self.set_inbox(None);
+    }
+
+    fn set_inbox(&mut self, id: Option<String>) {
+        if let Some(t) = self.chat.as_mut().and_then(|c| c.topics.as_mut()) {
+            t.set_inbox(id);
         }
     }
 
@@ -1846,7 +1881,7 @@ impl Worker {
         earlier.reverse();
         let mut unsent = Vec::new();
         for p in &earlier {
-            for line in p.untaken().unwrap_or_default() {
+            for (id, line) in p.untaken().unwrap_or_default() {
                 let text = detached::inbox_text(&line);
                 let opts = detached::inbox_opts(&line);
                 let files: &[String] = if text.trim_start().starts_with('/') {
@@ -1854,7 +1889,7 @@ impl Worker {
                 } else {
                     &opts.files
                 };
-                unsent.push(modes::with_attachments(Some(&self.ws), files, &text));
+                unsent.push((id, modes::with_attachments(Some(&self.ws), files, &text)));
             }
         }
         let note = prism_core::templates::message(Some(&self.ws), "turn_cut_off", &[]);
@@ -1881,6 +1916,7 @@ impl Worker {
         {
             return;
         }
+        pause_before_taken();
         if let Err(e) = self.cx.paths.take(&self.untaken) {
             eprintln!("{e:#}");
         }

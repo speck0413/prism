@@ -1467,7 +1467,23 @@ fn an_attached_viewer_is_told_when_the_holder_dies() {
 
 #[test]
 fn a_holder_killed_in_its_first_turn_comes_back_with_its_session() {
+    killed_in_first_turn(false);
+}
+
+/// Killed after it wrote the message into the record and before it noted the message as taken:
+/// the message comes back once, answered by the session's transcript, not twice.
+#[test]
+fn a_holder_killed_before_it_noted_its_first_message_taken_shows_it_once() {
+    killed_in_first_turn(true);
+}
+
+/// A holder killed in its first turn, once the message is in the record: after it noted the
+/// message as taken, or (`before_taken`) held just before it does.
+fn killed_in_first_turn(before_taken: bool) {
     let t = T::new();
+    if before_taken {
+        std::fs::write(t.p("t/pause.taken"), "").unwrap();
+    }
     let mut r = Rpc::open(&t);
     let p = path(&t);
     let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
@@ -1497,14 +1513,23 @@ fn a_holder_killed_in_its_first_turn_comes_back_with_its_session() {
             .filter(|s| s.contains("hang"))
     });
     // The holder writes the message into the record and then notes it as taken; it dies once
-    // both are done (one killed between them leaves the message untaken as well).
+    // both are done, or while it waits between them.
     let taken = t.live_dir(&t.proj(), &id).join("taken");
-    poll("the message noted as taken", || {
-        std::fs::read_to_string(&taken)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    });
+    if before_taken {
+        poll("the holder held before it notes the message taken", || {
+            t.p("t/paused.taken").exists().then_some(())
+        });
+        let noted = std::fs::read_to_string(&taken).unwrap_or_default();
+        assert!(noted.trim().is_empty(), "{noted}");
+    } else {
+        poll("the message noted as taken", || {
+            std::fs::read_to_string(&taken)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    }
     crash_holder(t.state(&t.proj(), &id)["pid"].as_u64().unwrap());
+    let _ = std::fs::remove_file(t.p("t/pause.taken"));
     // What a crash leaves: the record has the message and no session yet; Claude's transcript
     // has the turn so far.
     let rec: Value = serde_json::from_str(&std::fs::read_to_string(&index).unwrap()).unwrap();
@@ -1530,6 +1555,10 @@ fn a_holder_killed_in_its_first_turn_comes_back_with_its_session() {
     let rec: Value = serde_json::from_str(&std::fs::read_to_string(&index).unwrap()).unwrap();
     assert_eq!(rec["threads"][0]["session"], sid.as_str(), "{rec}");
     assert_eq!(rec["threads"][0]["messages"], json!(["hang"]), "{rec}");
+    assert_eq!(rec["threads"][0]["turns"], 1, "{rec}");
+    let topic = std::fs::read_to_string(t.proj().join(format!(".prism/chats/{chat}/topics/t1.md")))
+        .unwrap();
+    assert_eq!(topic.matches("\nhang\n").count(), 1, "{topic}");
     r.call(
         "session.send",
         json!({"path": p, "id": again, "text": "next"}),
