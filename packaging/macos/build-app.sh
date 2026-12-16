@@ -51,5 +51,12 @@ ln -s /Applications "$tmp/dmg/Applications"
 
 mkdir -p "$(dirname "$out")"
 rm -f "$out"
-hdiutil create -volname "Prism $version" -srcfolder "$tmp/dmg" -ov -format UDZO "$out"
+# hdiutil on GitHub's macOS runners sometimes fails with "Resource busy" (a disk-image service
+# still settling); it passes on another try.
+for try in 1 2 3 4 5; do
+  hdiutil create -volname "Prism $version" -srcfolder "$tmp/dmg" -ov -format UDZO "$out" && break
+  [ "$try" = 5 ] && exit 1
+  echo "hdiutil failed (try $try of 5), trying again in $((try * 10)) s" >&2
+  sleep $((try * 10))
+done
 echo "wrote $out"
