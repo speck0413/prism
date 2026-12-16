@@ -139,6 +139,11 @@ fn usage(v: &Value) -> Usage {
 }
 
 fn assistant(v: &Value) -> Vec<Event> {
+    // Claude Code's own text for a refused model ("Run --model to pick ...") is CLI wording: the
+    // result says the model was refused, and Prism says it in its own words.
+    if v["is_api_error_message"].as_bool() == Some(true) && v["error"] == "model_not_found" {
+        return Vec::new();
+    }
     let msg = &v["message"];
     let mut events: Vec<Event> = msg["content"]
         .as_array()
@@ -581,6 +586,18 @@ mod tests {
             r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s"}"#,
         );
         assert!(matches!(&failed[..], [Event::Done(d)] if d.is_error && d.stop_reason.is_empty()));
+    }
+
+    /// F11: the CLI's message for a refused model is not shown as the answer.
+    #[test]
+    fn the_clis_words_for_a_refused_model_are_not_the_answer() {
+        let line = r#"{"type":"assistant","message":{"id":"x","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"There's an issue with the selected model (claude-haiku-9-9). It may not exist or you may not have access to it. Run --model to pick a different model."}],"usage":{"input_tokens":0,"output_tokens":0}},"session_id":"s","uuid":"u","error":"model_not_found","is_api_error_message":true,"api_error_status":404}"#;
+        assert!(parse_line(line).is_empty());
+        // Another API error's words still show.
+        let other = line.replace("model_not_found", "rate_limit");
+        assert!(parse_line(&other)
+            .iter()
+            .any(|e| matches!(e, Event::Text { .. })));
     }
 
     #[test]

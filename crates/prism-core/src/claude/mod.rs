@@ -1172,6 +1172,55 @@ done
         assert_eq!(starts.lines().count(), 1, "{starts}");
     }
 
+    /// F11: Claude Code keeps running after it refused the model, and exits with an error only
+    /// when its input closes (the next message): that exit is not shown as a new error.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_model_leaves_no_error_when_its_process_ends() {
+        use crate::stream::Event;
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(t.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let fake = t.path().join("fake");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    echo '{"type":"system","subtype":"init","session_id":"live","model":"claude-haiku-9-9"}'
+    echo '{"type":"result","subtype":"success","is_error":true,"api_error_status":404,"terminal_reason":"api_error","session_id":"live","total_cost_usd":0.004,"usage":{"input_tokens":0,"output_tokens":0},"result":"There is an issue with the selected model"}'
+done
+echo '[claude-code:unrecognized_model] {"model":"claude-haiku-9-9"}' >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cli = ClaudeCli::new("fake");
+        cli.binary = fake.display().to_string();
+        let mut spec = spec();
+        spec.ws = ws.clone();
+        let handle = cli.start_session(&SessionRequest { spec }).unwrap();
+        handle.send("hi").unwrap();
+        let done = loop {
+            if let Event::Done(d) = handle
+                .events()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+            {
+                break d;
+            }
+        };
+        assert!(done.is_error && done.model_rejected, "{done:?}");
+        let (control, events) = handle.into_parts();
+        control.close();
+        let after: Vec<Event> = events.iter().collect();
+        assert!(
+            !after.iter().any(|e| matches!(e, Event::Error { .. })),
+            "{after:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_context_and_the_mode_go_with_the_first_message_only() {

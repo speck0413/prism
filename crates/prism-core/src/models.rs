@@ -446,6 +446,53 @@ pub fn unpin(
     Ok(done)
 }
 
+/// Whether a chat's model setting names a model its backend offers, from what Prism already
+/// holds (no fetching): its `[models]` entry, the harness's list as this process last read it,
+/// or the cached catalogue for Claude. `Some(false)` only when such a list says no; `None` when
+/// nothing can tell (no list read yet, a word Claude Code may know as its own alias).
+pub fn chat_model_known(cfg: &Config, setting: &str) -> Option<bool> {
+    known_with(cfg, setting, || {
+        catalogue::cached(&cfg.models.catalogue_url)
+    })
+}
+
+fn known_with(
+    cfg: &Config,
+    setting: &str,
+    cached: impl FnOnce() -> Option<Catalogue>,
+) -> Option<bool> {
+    let setting = setting.trim();
+    if matches!(setting, "" | "auto") || cfg.models.entries.contains_key(setting) {
+        return Some(true);
+    }
+    if cfg.model_entry(setting).is_some() {
+        // `pi:`, `codex:`, `opencode:` or `agy:` (or the built-in agy): the harness's list, if
+        // one was read.
+        return match setting.split_once(':') {
+            Some((h, _)) if crate::discovery::has_list(h) => {
+                Some(crate::discovery::cached(setting).is_some())
+            }
+            _ => None,
+        };
+    }
+    let provider = crate::backend::provider_of(cfg, &cfg.backend)?;
+    let catalogue = cached()?;
+    // `opus[1m]`: the context-size suffix is Claude Code's.
+    let id = setting.split('[').next().unwrap_or(setting);
+    let listed = catalogue.find(provider, id).is_some()
+        || catalogue
+            .models(provider)
+            .iter()
+            .any(|m| catalogue::in_family(&m.id, id));
+    if listed {
+        Some(true)
+    } else if id.chars().any(|c| c.is_ascii_digit()) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +533,42 @@ mod tests {
         assert!(out.starts_with("model = \"ID-1\"\nsubmodel = \"sonnet\""));
         assert!(out.contains("{ name = \"a\", model = \"ID-1\", agent"));
         assert!(out.contains("# model = \"opus\""));
+    }
+
+    /// F11: a name its backend does not offer is refused from what Prism holds; what cannot be
+    /// told passes.
+    #[test]
+    fn chat_model_names_are_checked_against_what_prism_holds() {
+        let cat = Catalogue::parse(
+            r#"{"anthropic":{"models":{"claude-haiku-5-5":{"name":"Haiku 5.5"},"claude-sonnet-5-5":{"name":"Sonnet 5.5"}}}}"#,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.models.entries.insert(
+            "qwen4-35b-a3b".into(),
+            crate::config::ModelEntry {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                ..Default::default()
+            },
+        );
+        let known = |m: &str| known_with(&cfg, m, || Some(cat.clone()));
+        for ok in [
+            "auto",
+            "",
+            "haiku",
+            "sonnet[1m]",
+            "claude-haiku-5-5",
+            "qwen4-35b-a3b",
+        ] {
+            assert_eq!(known(ok), Some(true), "{ok}");
+        }
+        for bad in ["claude-haiku-9-9", "qwen5"] {
+            assert_eq!(known(bad), Some(false), "{bad}");
+        }
+        // A word Claude Code may know itself, and anything without a catalogue, passes.
+        assert_eq!(known("opusplan"), None);
+        assert_eq!(known_with(&cfg, "qwen5", || None), None);
+        // A harness's name passes until its list has been read.
+        assert_eq!(known("codex:gpt-9-nope-unread"), None);
     }
 }

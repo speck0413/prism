@@ -488,6 +488,7 @@ fn check_chat(
     opening: bool,
 ) -> Result<(), RpcError> {
     let cfg = Config::load(ws).map_err(internal)?;
+    known_model(ws, &cfg, model)?;
     let Some(tool) = prism_core::checkup::chat_tool(&cfg, model) else {
         return Ok(());
     };
@@ -504,6 +505,24 @@ fn check_chat(
         check_sign_in(c, ws)?;
     }
     Ok(())
+}
+
+/// A model name its backend does not offer is refused here, in plain words, before it reaches
+/// the chat (where it would start a new conversation only to fail).
+fn known_model(ws: &Workspace, cfg: &Config, model: Option<&str>) -> Result<(), RpcError> {
+    match model {
+        Some(m) if prism_core::models::chat_model_known(cfg, m) == Some(false) => Err(err(
+            ErrorKind::BadParams,
+            prism_core::templates::message(Some(ws), "chat_model_unknown", &[("model", m.trim())]),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// [`known_model`] with the workspace's settings.
+fn check_model(ws: &Workspace, model: &str) -> Result<(), RpcError> {
+    let cfg = Config::load(ws).map_err(internal)?;
+    known_model(ws, &cfg, Some(model))
 }
 
 // ---- methods ----
@@ -674,6 +693,7 @@ fn session_model(c: &Call) -> Res {
     sessions::update_old_holder(&ws, &paths);
     let model = c.opt_str("model")?.unwrap_or("auto");
     let effort = effort_param(c)?;
+    check_model(&ws, model)?;
     let (_lock, state) = accepting_input(&ws, &paths, &c.received, || c.starting())?;
     // In the inbox, in order with the messages: a choice sent before a message applies to it,
     // one sent after it applies from the next one.
@@ -1455,6 +1475,7 @@ fn session_control(c: &Call) -> Res {
         "model" => {
             let model = c.opt_str("model")?.unwrap_or("auto");
             let effort = effort_param(c)?;
+            check_model(&ws, model)?;
             sessions::update_old_holder(&ws, &paths);
             let (_lock, state) = accepting_input(&ws, &paths, &c.received, || c.starting())?;
             require_choices(&state)?;

@@ -176,6 +176,18 @@ pub fn url(configured: &str) -> String {
         .unwrap_or_else(|| configured.to_string())
 }
 
+/// The cached copy of the catalogue from `configured` (any age), without fetching: `None` when
+/// there is none.
+pub fn cached(configured: &str) -> Option<Catalogue> {
+    let dir = cache_dir();
+    let stamp = std::fs::read_to_string(dir.join("catalogue.url")).ok()?;
+    if stamp.trim() != url(configured) {
+        return None;
+    }
+    let text = std::fs::read_to_string(dir.join("catalogue.json")).ok()?;
+    Catalogue::parse(&text).ok().filter(|c| !c.is_empty())
+}
+
 /// Fetch `url` as text: `file://` paths are read directly, anything else goes through the `curl`
 /// binary (no TLS dependency in prism itself).
 pub fn fetch(url: &str) -> Result<String> {

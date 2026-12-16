@@ -1905,6 +1905,52 @@ fn session_model_changes_the_model_and_effort_from_the_next_message() {
     r.close();
 }
 
+/// F11: a model name the backend does not list is refused in plain words when it is chosen,
+/// before it reaches the chat; known names and families still go through.
+#[test]
+fn an_unknown_model_name_is_refused_in_plain_words() {
+    let t = T::new();
+    std::fs::write(
+        t.p("catalogue.json"),
+        r#"{"anthropic": {"models": {
+  "claude-haiku-9-1": {"name": "H1", "release_date": "2026-10-01", "cost": {"input": 1.0}}}}}"#,
+    )
+    .unwrap();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    // The picker's list reads the catalogue (and keeps its copy), as the web does on opening.
+    r.call("chat.choices", json!({"path": p}));
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for bad in ["claude-haiku-9-9", "qwen5"] {
+        let (kind, words) = r.fail("session.model", json!({"path": p, "id": id, "model": bad}));
+        assert_eq!(kind, "bad_params");
+        assert!(words.contains(bad) && !words.contains("--model"), "{words}");
+        let (kind, _) = r.fail(
+            "session.control",
+            json!({"path": p, "id": id, "cmd": "model", "model": bad}),
+        );
+        assert_eq!(kind, "bad_params");
+        let (kind, _) = r.fail(
+            "session.send",
+            json!({"path": p, "id": id, "text": "hi", "model": bad}),
+        );
+        assert_eq!(kind, "bad_params");
+    }
+    assert_eq!(t.fake_calls(), 0, "nothing reached the backend");
+    for good in ["haiku", "claude-haiku-9-1", "auto"] {
+        r.call("session.model", json!({"path": p, "id": id, "model": good}));
+    }
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "one", "model": "haiku"}),
+    );
+    t.wait_text(&t.proj(), &id, "echo one");
+    r.close();
+}
+
 #[test]
 fn auto_sizes_each_message_and_asks_before_it_changes_the_model() {
     let t = T::new();

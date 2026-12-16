@@ -741,6 +741,9 @@ fn pump(
     let ws = spec.ws.clone();
     let mut rec = Recorder::new(spec, live.is_none());
     let mut got_result = false;
+    // The last result said the call failed (a model the backend refused): it has told the
+    // person already, and the exit that follows says nothing new.
+    let mut failed_result = false;
     'lines: for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
         if live.is_some() {
             if let Ok(mut t) = watch.turn_start.lock() {
@@ -860,6 +863,9 @@ fn pump(
                     kill_now(child);
                 }
             }
+            if let Event::Done(d) = &event {
+                failed_result = d.is_error;
+            }
             if matches!(event, Event::Done(_)) {
                 got_result = true;
                 if let Ok(mut t) = result_at.lock() {
@@ -920,6 +926,9 @@ fn pump(
     let failure = match status {
         _ if killed || tripped.is_some() => None,
         _ if got_result && end.reaped.load(Ordering::SeqCst) => None,
+        // Claude Code keeps running after it refused the model and exits with an error only
+        // when its input closes, at the next message: no stale error for that one.
+        Ok(s) if !s.success() && failed_result && !mid_turn => None,
         Ok(s) if s.success() => mid_turn.then(|| format!("{name} ended without a result")),
         Ok(s) => Some(format!(
             "{name} exited with {s}: {}",

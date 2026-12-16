@@ -83,6 +83,11 @@ pub fn entry(value: &str) -> Option<ModelEntry> {
 
 type Cache = HashMap<String, (Instant, Vec<Model>)>;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+/// Whether this process has read `h`'s model list (and so can tell a name it does not offer).
+pub fn has_list(h: &str) -> bool {
+    CACHE.lock().is_ok_and(|c| c.contains_key(h))
+}
+
 pub fn cached(value: &str) -> Option<Model> {
     let (h, _) = value.split_once(':')?;
     CACHE
