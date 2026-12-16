@@ -507,8 +507,10 @@ fn spawn(
         watch.clone(),
     );
     thread::spawn(move || {
+        // Held until the agent is reaped (on Windows the job object does the work, and the guard
+        // is empty).
+        let _guard = guard;
         reap_group(&monitored, &seen, &flag, one_shot, &w);
-        drop(guard);
     });
     let in_flight = InFlight::new();
     let reader = thread::spawn(move || {
