@@ -1,0 +1,153 @@
+// Add a project on an iPhone (WebKit): a home folder with more folders than fit on the screen and
+// a folder of git projects (so "Projects found" has plenty to show). The folder list must keep
+// its room and scroll; the breadcrumbs, the ".." row and the filter move around; one folder is
+// added. `node folders.cjs tree DIR` only makes the folder tree (the demo uses it too).
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const DOCS = ['art', 'bank', 'books', 'budget', 'cars', 'class-notes', 'contracts', 'cooking', 'design', 'drafts',
+  'ebooks', 'family', 'fitness', 'garden', 'gifts', 'health', 'house', 'insurance', 'journal', 'letters', 'manuals',
+  'maps', 'medical', 'music-sheets', 'office', 'old-photos', 'podcasts', 'projects', 'receipts', 'recipes', 'resumes',
+  'school', 'scans', 'taxes', 'travel', 'warranty', 'work'];
+const REPOS = ['blog', 'budget-app', 'cli-tools', 'dotfiles', 'game-jam', 'garden-planner', 'home-lab', 'invoice-bot',
+  'notes-app', 'photo-sorter', 'recipe-site', 'shop', 'trip-planner', 'weather-station'];
+function tree(home) {
+  const mk = (...p) => fs.mkdirSync(path.join(home, ...p), { recursive: true });
+  for (const d of ['Desktop', 'Downloads', 'Music', 'Pictures', 'Public', 'Templates', 'Videos', '.cache']) mk(d);
+  for (const d of DOCS) mk('Documents', d);
+  for (const r of REPOS) mk('Documents', 'projects', r, '.git');
+  for (const r of ['blog', 'shop']) mk('Documents', 'projects', r, '.prism');
+  for (const d of ['clients', 'haunted-house', 'holiday-cards', 'invoices', 'reports']) mk('Documents', 'work', d);
+  for (const d of ['acme-website-redesign-2026', 'northwind']) mk('Documents', 'work', 'clients', d);
+  for (const d of ['assets', 'copy']) mk('Documents', 'work', 'clients', 'acme-website-redesign-2026', d);
+}
+if (process.argv[2] === 'tree') { tree(process.argv[3]); process.exit(0); }
+
+const { webkit, devices } = require('playwright');
+const BIN = process.env.PRISM_BIN;
+const HOME = process.env.FOLDERS_HOME;
+const SHOTS = process.env.FOLDERS_SHOTS;
+let server = null;
+
+function start() {
+  return new Promise((resolve, reject) => {
+    const p = spawn(BIN, ['web', '--listen', '127.0.0.1:0', '--root', path.join(HOME, 'Documents', 'projects')],
+      { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, HOME } });
+    let out = '';
+    const timer = setTimeout(() => reject(new Error('prism web did not start: ' + out)), 15000);
+    p.stdout.on('data', (d) => {
+      out += d;
+      const m = out.match(/open http:\/\/127\.0\.0\.1:(\d+)\//);
+      if (m) { clearTimeout(timer); server = p; resolve(Number(m[1])); }
+    });
+    p.on('exit', (c) => { clearTimeout(timer); if (!server) reject(new Error('prism web exited ' + c + ': ' + out)); });
+  });
+}
+function check(cond, what) {
+  if (!cond) throw new Error('failed: ' + what);
+  console.log('ok', what);
+}
+
+(async () => {
+  tree(HOME);
+  const browser = await webkit.launch();
+  const port = await start();
+  try {
+    const ctx = await browser.newContext({ ...devices['iPhone 15'], deviceScaleFactor: 2, colorScheme: 'light' });
+    const page = await ctx.newPage();
+    page.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });
+    const shot = async (name) => { if (SHOTS) { fs.mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: `${SHOTS}/${name}.png` }); } };
+    // A first load can be cut short when the page reloads itself once; load again then.
+    await page.goto(`http://127.0.0.1:${port}/`).catch(() => page.goto(`http://127.0.0.1:${port}/`));
+    await page.locator('#nav-open').tap();
+    await page.locator('#nav .app-navtop', { hasText: 'Add a project' }).tap();
+    const ap = page.locator('#add-project');
+    await ap.getByRole('button', { name: 'Folder Documents' }).waitFor();
+    // "Projects found" has filled in before the list is measured.
+    await ap.locator('.app-likelysum', { hasText: '(12)' }).waitFor();
+    await page.waitForTimeout(300);
+    await shot('open');
+    const list = ap.getByRole('list', { name: 'Folders' });
+    const room = async () => list.evaluate((el) => el.getBoundingClientRect().height);
+    const r0 = await room();
+    check(r0 >= 120, `the folder list has room for at least three folders on an iPhone (${Math.round(r0)} px)`);
+    const crumbs = ap.getByRole('navigation', { name: 'Where you are' });
+    const crumbNames = async () => (await crumbs.locator('.app-fcrumb').allInnerTexts()).map((s) => s.trim());
+    check(JSON.stringify(await crumbNames()) === '["Home"]', `the breadcrumbs start at Home (${await crumbNames()})`);
+    check(await ap.getByRole('button', { name: 'Up one folder' }).count() === 0, 'no ".." row at the top of Home');
+
+    await ap.getByRole('button', { name: 'Folder Documents' }).tap();
+    await ap.getByRole('button', { name: 'Folder work' }).waitFor({ state: 'attached' });
+    // The list scrolls by itself; the crumbs, the filter button and the buttons stay in view.
+    const inList = (name) => list.evaluate((el, name) => {
+      const row = [...el.querySelectorAll('.app-folder')].find((b) => b.getAttribute('aria-label') === name);
+      const a = el.getBoundingClientRect(); const b = row.getBoundingClientRect();
+      return b.top >= a.top - 1 && b.bottom <= a.bottom + 1;
+    }, name);
+    check(!(await inList('Folder work')), 'work is below the bottom of the list at first');
+    await list.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    await page.waitForTimeout(200);
+    check(await list.evaluate((el) => el.scrollTop) > 0 && await inList('Folder work'), 'the list scrolls down to work');
+    const inView = async (loc) => loc.evaluate((el) => { const r = el.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.height > 0; });
+    check(await inView(crumbs) && await inView(ap.getByRole('button', { name: 'Find a folder' })), 'the breadcrumbs and the search button stay at the top');
+    check(await inView(ap.getByRole('button', { name: /^Add this folder/ })) && await inView(ap.getByRole('button', { name: 'Cancel' })), 'Cancel and Add this folder stay at the bottom');
+    check(await ap.locator('.app-folder', { hasText: 'projects' }).count() === 1, 'projects is listed in Documents');
+    await ap.getByRole('button', { name: 'Folder work' }).tap();
+    await ap.getByRole('button', { name: 'Folder clients' }).tap();
+    await ap.getByRole('button', { name: 'Folder acme-website-redesign-2026' }).tap();
+    await ap.getByRole('button', { name: 'Folder assets' }).tap();
+    await page.waitForFunction(() => document.querySelector('#add-project [aria-current="page"]')?.textContent.trim() === 'assets');
+    check(JSON.stringify(await crumbNames()) === '["Home","Documents","work","clients","acme-website-redesign-2026","assets"]', `the breadcrumbs name every folder (${await crumbNames()})`);
+    // A long path: the crumbs scroll sideways and show their end, the folder you are in.
+    const end = await crumbs.evaluate((el) => {
+      const cur = el.querySelector('[aria-current="page"]').getBoundingClientRect(); const r = el.getBoundingClientRect();
+      return { wide: el.scrollWidth > el.clientWidth, shown: cur.right <= r.right + 1 && cur.left >= r.left - 1, oneLine: r.height < 48 };
+    });
+    check(end.wide && end.shown && end.oneLine, `a long path stays on one line and shows the folder you are in (${JSON.stringify(end)})`);
+    await page.waitForTimeout(200);
+    await shot('long-path');
+    // Up two levels with the breadcrumbs, then one with "..".
+    await crumbs.getByRole('button', { name: 'clients' }).tap();
+    await page.waitForFunction(() => document.querySelector('#add-project [aria-current="page"]')?.textContent.trim() === 'clients');
+    check(await ap.getByRole('button', { name: 'Folder northwind' }).count() === 1, 'a breadcrumb goes up two levels to clients');
+    await shot('breadcrumbs');
+    const up = ap.getByRole('button', { name: 'Up one folder' });
+    check(await up.evaluate((el) => el.parentElement.firstElementChild === el && el.textContent.includes('..')), 'the ".." row is the first row of the list');
+    await up.tap();
+    await page.waitForFunction(() => document.querySelector('#add-project [aria-current="page"]')?.textContent.trim() === 'work');
+    check(true, '".." goes up one folder to work');
+    // The filter: narrows as you type, says so when nothing matches, Enter opens the one match.
+    await ap.getByRole('button', { name: 'Find a folder' }).tap();
+    const filter = ap.getByRole('textbox', { name: 'Filter folders' });
+    await filter.waitFor();
+    const shown = async () => (await list.locator('.app-folder:not(.app-up):visible .app-fname').allInnerTexts()).map((s) => s.trim());
+    await filter.fill('H');
+    check(JSON.stringify(await shown()) === '["haunted-house","holiday-cards"]', `"H" leaves the two folders with an h, any case (${await shown()})`);
+    await filter.press('Enter');
+    await page.waitForTimeout(300);
+    check((await crumbNames()).at(-1) === 'work', 'Enter with two matches opens nothing');
+    await filter.fill('zzz');
+    check(await ap.getByText('No folders match').isVisible(), 'no match says "No folders match"');
+    await filter.press('Escape');
+    await page.waitForTimeout(300);
+    check(await ap.isVisible() && await filter.count() === 0 && (await shown()).length === 5, 'Esc closes the filter, not the sheet, and shows every folder again');
+    await ap.getByRole('button', { name: 'Find a folder' }).tap();
+    await filter.fill('zzz');
+    await ap.getByRole('button', { name: 'Clear the filter' }).tap();
+    check(await filter.count() === 0 && (await shown()).length === 5, 'the clear button closes the filter');
+    await ap.getByRole('button', { name: 'Find a folder' }).tap();
+    await filter.fill('AUNT');
+    check(JSON.stringify(await shown()) === '["haunted-house"]' && await up.isHidden(), 'part of a name leaves one folder (and no ".." while filtering)');
+    await shot('filter');
+    await filter.press('Enter');
+    await page.waitForFunction(() => document.querySelector('#add-project [aria-current="page"]')?.textContent.trim() === 'haunted-house');
+    check(true, 'Enter on the single match opens it');
+    await ap.getByRole('button', { name: 'Add this folder: haunted-house' }).tap();
+    await page.locator('#setup-sheet').getByText("This folder isn't set up yet").waitFor();
+    check(true, 'the folder is added (it asks to set it up)');
+  } finally {
+    await browser.close();
+    if (server) server.kill();
+  }
+})().catch((e) => { console.error(e); process.exitCode = 1; if (server) server.kill(); });

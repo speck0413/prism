@@ -12,7 +12,8 @@
 #   ACTS_SHOTS=DIR     screenshots of the message actions (default: $WEB_SHOTS/actions)
 #   MS_SHOTS=DIR       screenshots of Settings > Models > Model servers (default: $WEB_SHOTS/modelserver)
 #   DM_SHOTS=DIR       screenshots of Settings > Document models (default: $WEB_SHOTS/docmodels)
-#   WEB_E2E_ONLY=clean-install|main|remote|push|viewer|actions|modelserver|actions-ios|docmodels  run one of the scripts
+#   FOLDERS_SHOTS=DIR  screenshots of Add a project on an iPhone (default: $WEB_SHOTS/folders)
+#   WEB_E2E_ONLY=clean-install|main|remote|push|viewer|actions|modelserver|actions-ios|docmodels|folders  run one of the scripts
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
@@ -143,6 +144,7 @@ export REMOTE_SHOTS="${REMOTE_SHOTS:-$WEB_SHOTS/remote}" PUSH_SHOTS="${PUSH_SHOT
 export VIEWER_SHOTS="${VIEWER_SHOTS:-$WEB_SHOTS/viewer}" ACTS_SHOTS="${ACTS_SHOTS:-$WEB_SHOTS/actions}" ACTS_ROOT="$work/aroot"
 export MS_SHOTS="${MS_SHOTS:-$WEB_SHOTS/modelserver}" MS_ROOT="$work/mroot" IOS_ROOT="$work/iroot"
 export DM_SHOTS="${DM_SHOTS:-$WEB_SHOTS/docmodels}" DM_ROOT="$work/root" DM_WORK="$work"
+export FOLDERS_SHOTS="${FOLDERS_SHOTS:-$WEB_SHOTS/folders}" FOLDERS_HOME="$work/fhome"
 mkdir -p "$WEB_SHOTS" "$REMOTE_SHOTS" "$PUSH_SHOTS" "$VIEWER_SHOTS" "$ACTS_SHOTS" "$MS_SHOTS" "$DM_SHOTS"
 only="${WEB_E2E_ONLY:-}"
 if [ -z "$only" ] || [ "$only" = clean-install ]; then node "$here/clean-install.cjs"; fi
@@ -151,17 +153,19 @@ if [ -z "$only" ] || [ "$only" = remote ]; then HOME="$work/home" node "$here/re
 if [ -z "$only" ] || [ "$only" = push ]; then node "$here/push.cjs"; fi
 if [ -z "$only" ] || [ "$only" = viewer ]; then node "$here/viewer.cjs"; fi
 if [ -z "$only" ] || [ "$only" = actions ]; then node "$here/actions.cjs"; fi
-# The iPhone (WebKit) run needs WebKit's system libraries (`npx playwright install-deps webkit`).
+# The iPhone (WebKit) runs need WebKit's system libraries (`npx playwright install-deps webkit`).
 # Without them it says so and is skipped, unless WEB_E2E_WEBKIT=1 makes it required.
-if [ -z "$only" ] || [ "$only" = actions-ios ]; then
-  if node -e "require('playwright').webkit.launch().then(b=>b.close()).catch(()=>process.exit(1))" 2>/dev/null; then
-    node "$here/actions-ios.cjs"
-  elif [ "${WEB_E2E_WEBKIT:-}" = 1 ] || [ "$only" = actions-ios ]; then
-    echo "actions-ios: WebKit cannot start here (missing system libraries: npx playwright install-deps webkit)" >&2; exit 1
-  else
-    echo "SKIPPED actions-ios: WebKit cannot start here (npx playwright install-deps webkit); set WEB_E2E_WEBKIT=1 to require it"
+for ios in actions-ios folders; do
+  if [ -z "$only" ] || [ "$only" = "$ios" ]; then
+    if node -e "require('playwright').webkit.launch().then(b=>b.close()).catch(()=>process.exit(1))" 2>/dev/null; then
+      node "$here/$ios.cjs"
+    elif [ "${WEB_E2E_WEBKIT:-}" = 1 ] || [ "$only" = "$ios" ]; then
+      echo "$ios: WebKit cannot start here (missing system libraries: npx playwright install-deps webkit)" >&2; exit 1
+    else
+      echo "SKIPPED $ios: WebKit cannot start here (npx playwright install-deps webkit); set WEB_E2E_WEBKIT=1 to require it"
+    fi
   fi
-fi
+done
 if [ -z "$only" ] || [ "$only" = modelserver ]; then node "$here/modelserver.cjs"; fi
 if [ -z "$only" ] || [ "$only" = docmodels ]; then node "$here/docmodels.cjs"; fi
 echo "screenshots: $WEB_SHOTS $REMOTE_SHOTS $PUSH_SHOTS $VIEWER_SHOTS"

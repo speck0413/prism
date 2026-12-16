@@ -692,10 +692,25 @@ dialog.ui-sheet .ui-dialog-body { min-height: 0; }
    Cancel and Add, all inside the sheet at any height. */
 dialog#add-project { height: min(640px, calc(100dvh - 64px)); }
 @media (max-width: 599px) { dialog#add-project { height: 85dvh; } }
-#add-project .ui-dialog-body { display: flex; flex-direction: column; overflow: hidden; padding-bottom: var(--ui-space-2); }
+#add-project .ui-dialog-body { display: flex; flex-direction: column; overflow: hidden auto; padding-bottom: var(--ui-space-2); }
 #add-project .app-folders { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
 #add-project .app-folders > * { flex: none; }
-#add-project .app-folderlist { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; }
+#add-project [hidden] { display: none !important; }
+/* The folder list keeps room for a few folders whatever is open above it (if a tiny screen still
+   runs out, the body scrolls rather than hiding the list). */
+#add-project .app-folderlist { flex: 1 1 auto; min-height: min(132px, 12dvh); max-height: none; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+#add-project .app-likelylist { max-height: 24dvh; }
+/* Breadcrumbs: one line; a long path scrolls sideways and starts at its end (the folder you are in). */
+.app-fcrumbs { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 2px; overflow-x: auto; white-space: nowrap; scrollbar-width: none; overscroll-behavior: contain; }
+.app-fcrumbs::-webkit-scrollbar { display: none; }
+.app-fcrumb { flex: none; max-width: 12em; min-height: 44px; padding: 0 var(--ui-space-1); border: 0; border-radius: 8px; background: transparent; color: var(--ui-primary); font: var(--ui-type-dense); line-height: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.app-fcrumb[aria-current] { max-width: none; color: var(--ui-text-primary); font-weight: 600; cursor: default; }
+.app-fcrumbsep { flex: none; color: var(--ui-text-secondary); }
+.app-findbtn { flex: none; min-width: 44px; min-height: 44px; }
+.app-findbtn[aria-expanded="true"] { background: var(--ui-accent-soft); }
+.app-filter { display: flex; align-items: center; gap: var(--ui-space-1); }
+.app-filter .ui-input { flex: 1 1 auto; min-width: 0; }
+.app-up .app-vsub { margin-left: var(--ui-space-1); }
 /* The activity of a turn: thinking and tool calls in one group. Running: open, half the
    conversation high, scrolling as it fills. Done: one row that says what was done (a big tap
    target), with Undo for a Code turn. */

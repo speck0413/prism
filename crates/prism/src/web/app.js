@@ -45,6 +45,9 @@ const ICONS = {
   image: '<rect x="4" y="5" width="16" height="14" rx="1.5"/><circle cx="9" cy="10" r="1.5"/><path d="M4 17l5-4 4 3 3-2 4 3"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7a2 2 0 002 2h3"/>',
   back: '<path d="M15 5l-7 7 7 7"/>',
+  up: '<path d="M12 19V6"/><path d="M6 11l6-6 6 6"/>',
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
   more: '<path d="M6 12h.01M12 12h.01M18 12h.01"/>',
   clip: '<path d="M8 12l6-6a3 3 0 014 4l-8 8a5 5 0 01-7-7l7-7"/>',
   think: '<path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 00-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0012 3z"/>',
@@ -5733,7 +5736,8 @@ const folders = { at: null, list: null, error: null, likely: null, cloning: fals
 // Likely projects (folders with .git or .prism under the projects folders) and a git address to
 // clone, above the folder browser.
 function likelyBox(close) {
-  // Folded to one row when nothing new was found, so the folder browser keeps its room.
+  // Folded to one row when nothing new was found, and always on a phone, so the folder browser
+  // keeps its room.
   const box = h('details', { class: 'app-likely' });
   const list = h('div', { class: 'app-likelybody' });
   const url = h('input', { class: 'ui-input', type: 'text', id: 'clone-url', placeholder: 'Or clone: https://github.com/you/app.git', 'aria-label': 'Git address to clone', autocapitalize: 'off', autocomplete: 'off', enterkeyhint: 'go',
@@ -5759,7 +5763,7 @@ function likelyBox(close) {
     const rows = (l ? l.projects : []).filter((x) => !app.projects.some((p) => p.path === x.path)).map((x) => h('button', { class: 'app-frow app-folder', type: 'button', 'aria-label': `Project ${x.name}`, onclick: () => addFolder(x.path) },
       h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')), h('span', { class: 'app-fname' }, x.name),
       x.prism ? h('span', { class: 'ui-chip', 'data-status': 'ok' }, 'Prism') : x.git ? h('span', { class: 'ui-chip' }, 'Git') : null, h('span', { class: 'grow' }), h('span', { class: 'app-fcaret', 'aria-hidden': 'true' }, '+')));
-    if (l && !box.dataset.seen) { box.dataset.seen = '1'; box.open = rows.length > 0; }
+    if (l && !box.dataset.seen) { box.dataset.seen = '1'; box.open = rows.length > 0 && !matchMedia('(max-width: 599px)').matches; }
     setKids(list, 
       !l ? h('div', { class: 'ui-skeleton' }) : rows.length ? h('div', { class: 'app-folderlist app-likelylist', role: 'list', 'aria-label': 'Likely projects' }, rows) : h('div', { class: 'app-fempty' }, 'No other projects found there.'),
       h('div', { class: 'app-fixrow' }, url, go));
@@ -5775,21 +5779,61 @@ function addProjectSheet() {
   const typed = h('input', { class: 'ui-input', type: 'text', placeholder: 'Or type a path, like ~/projects/shop', 'aria-label': 'Folder path', autocapitalize: 'off', autocomplete: 'off', enterkeyhint: 'go',
     onkeydown: (e) => { if (e.key === 'Enter' && typed.value.trim()) { e.preventDefault(); addFolder(typed.value.trim()); } } });
   const open = h('button', { class: 'ui-btn', type: 'button', onclick: () => { if (typed.value.trim()) addFolder(typed.value.trim()); } }, 'Open');
+  // Where you are, as tappable folders; a long path scrolls sideways and shows its end.
+  const crumbs = h('nav', { class: 'app-fcrumbs', 'aria-label': 'Where you are' });
+  // The filter narrows this folder's list as you type; Esc or the clear button closes it.
+  const find = h('button', { class: 'ui-btn ui-btn-quiet app-findbtn', type: 'button', 'aria-label': 'Find a folder', 'aria-expanded': 'false', onclick: () => (filter.hidden ? openFilter() : closeFilter()) }, icon('search'));
+  const q = h('input', { class: 'ui-input', type: 'text', placeholder: 'Filter folders', 'aria-label': 'Filter folders', autocapitalize: 'off', autocomplete: 'off', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'go',
+    oninput: () => narrow(),
+    onkeydown: (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); escAt = Date.now(); closeFilter(); }
+      if (e.key === 'Enter') { e.preventDefault(); const hit = shownRows(); if (hit.length === 1) hit[0].click(); }
+    } });
+  const filter = h('div', { class: 'app-filter', hidden: true }, q,
+    h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': 'Clear the filter', onclick: () => closeFilter() }, icon('close')));
+  let escAt = 0;
+  const openFilter = () => { filter.hidden = false; find.setAttribute('aria-expanded', 'true'); q.focus(); };
+  const closeFilter = () => { q.value = ''; filter.hidden = true; find.setAttribute('aria-expanded', 'false'); narrow(); };
+  const listEl = h('div', { class: 'app-folderlist', role: 'list', 'aria-label': 'Folders' });
+  let rows = []; let upRow = null; let none = null;
+  const shownRows = () => rows.filter((r) => !r.hidden);
+  const narrow = () => {
+    const s = q.value.trim().toLowerCase();
+    for (const r of rows) r.hidden = !!s && !r.dataset.name.toLowerCase().includes(s);
+    if (upRow) upRow.hidden = !!s;
+    if (none) none.hidden = !(s && rows.length && !shownRows().length);
+  };
   const draw = () => {
     const l = folders.list;
     if (folders.error) { setKids(body, likely, errorBox(folders.error), h('div', { class: 'app-fixrow' }, typed, open)); return; }
     if (!l) { setKids(body, likely, h('div', { class: 'ui-skeleton' })); return; }
-    const rows = l.dirs.map((x) => h('button', { class: 'app-frow app-folder', type: 'button', 'aria-label': `Folder ${x.name}`, onclick: () => browse(x.path) },
+    rows = l.dirs.map((x) => h('button', { class: 'app-frow app-folder', type: 'button', 'aria-label': `Folder ${x.name}`, 'data-name': x.name, onclick: () => browse(x.path) },
       h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')), h('span', { class: 'app-fname' }, x.name),
       x.prism ? h('span', { class: 'ui-chip', 'data-status': 'ok' }, 'Prism') : null, h('span', { class: 'grow' }), h('span', { class: 'app-fcaret', 'aria-hidden': 'true' }, '›')));
+    const cs = l.crumbs && l.crumbs.length ? l.crumbs : [{ name: l.name, path: l.path }];
+    const up = cs.length > 1 ? cs[cs.length - 2].name : '';
+    upRow = l.parent ? h('button', { class: 'app-frow app-folder app-up', type: 'button', 'aria-label': 'Up one folder', title: up ? `Up to ${up}` : 'Up one folder', onclick: () => browse(l.parent) },
+      h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('up')), h('span', { class: 'app-fname' }, '..'), up ? h('span', { class: 'app-vsub' }, up) : null) : null;
+    none = h('div', { class: 'app-fempty', hidden: true }, 'No folders match');
+    setKids(listEl, upRow, ...rows, rows.length ? none : h('div', { class: 'app-fempty' }, 'No folders in here.'));
+    setKids(crumbs, ...cs.flatMap((c, i) => {
+      const last = i === cs.length - 1;
+      const el = last ? h('span', { class: 'app-fcrumb', 'aria-current': 'page' }, c.name)
+        : h('button', { class: 'app-fcrumb', type: 'button', onclick: () => browse(c.path) }, c.name);
+      return i ? [h('span', { class: 'app-fcrumbsep', 'aria-hidden': 'true' }, '›'), el] : [el];
+    }));
     setKids(body, likely,
       h('div', { class: 'app-chips', role: 'group', 'aria-label': 'Places' }, l.roots.map((r) => h('button', { class: 'ui-btn app-chip', type: 'button', 'aria-pressed': String(l.path === r.path), onclick: () => browse(r.path) }, r.name))),
-      h('div', { class: 'app-folderhead' },
-        l.parent ? h('button', { class: 'ui-btn ui-btn-quiet app-vback', type: 'button', 'aria-label': 'Up one folder', onclick: () => browse(l.parent) }, icon('back')) : null,
-        h('div', { class: 'app-vtitle' }, h('strong', {}, l.name), h('span', { class: 'app-vsub' }, l.path))),
-      h('div', { class: 'app-folderlist', role: 'list', 'aria-label': 'Folders' }, rows.length ? rows : h('div', { class: 'app-fempty' }, 'No folders in here.')),
+      h('div', { class: 'app-folderhead' }, crumbs, find),
+      filter,
+      listEl,
       l.cut ? h('div', { class: 'app-fempty' }, 'Only the first 2000 folders are shown.') : null,
       h('div', { class: 'app-fixrow' }, typed, open));
+    // A new folder: the filter stays open but empty, and the list starts at its top.
+    q.value = '';
+    narrow();
+    listEl.scrollTop = 0;
+    crumbs.scrollLeft = crumbs.scrollWidth;
     add.textContent = 'Add this folder';
     add.setAttribute('aria-label', `Add this folder: ${l.name}`);
   };
@@ -5799,7 +5843,9 @@ function addProjectSheet() {
     draw();
   };
   const add = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => { if (folders.list) addFolder(folders.list.path); } }, 'Add this folder');
-  sheet('add-project', 'Add a project', body, [h('button', { class: 'ui-btn', type: 'button', onclick: () => $('#add-project').close() }, 'Cancel'), add]);
+  const d = sheet('add-project', 'Add a project', body, [h('button', { class: 'ui-btn', type: 'button', onclick: () => $('#add-project').close() }, 'Cancel'), add]);
+  // Esc closes an open filter first, never the sheet with it.
+  d.addEventListener('cancel', (e) => { if (!filter.hidden || Date.now() - escAt < 500) { e.preventDefault(); closeFilter(); } });
   draw();
   browse(folders.at);
 }
