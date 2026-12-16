@@ -2362,10 +2362,11 @@ fn a_card_in_progress_offers_stop_and_no_edit() {
     click_secondary(&mut h, "Card Set up the tests");
     assert!(has(&h, "Stop"));
     assert!(!has(&h, "Do next") && !has(&h, "Hold"));
-    assert!(h
-        .query_all_by_label_contains("This card is running. Stop it first to edit or move it.")
-        .next()
-        .is_some());
+    wait_until(&mut h, "the running card says why", |h| {
+        h.query_all_by_label_contains("This card is running. Stop it first to edit or move it.")
+            .next()
+            .is_some()
+    });
     h.key_press(egui::Key::Escape);
     h.run_ok();
     click(&mut h, "Stop now");
@@ -2490,15 +2491,18 @@ fn edit_and_move_work_on_a_done_card_and_a_running_card_says_why_it_cannot() {
     };
     wait_until(&mut h, "a card runs", |_| running(&plan_of(&env)).is_some());
     let run = running(&plan_of(&env)).unwrap();
+    // The window shows the card as running only once it has re-read the plan from disk; a menu
+    // opened before that still offers Edit and Move.
+    wait_until(&mut h, "the window shows it running", |h| has(h, "In progress"));
     click_secondary(&mut h, &format!("Card {run}"));
     assert!(has(&h, "Comment"), "the menu opened");
     assert!(has(&h, "Edit"), "Edit is listed, disabled");
-    assert!(
+    // The menu's items are laid out over a couple of frames, so wait for all three reasons.
+    wait_until(&mut h, "Edit, Move up and Move down each say why", |h| {
         h.query_all_by_label_contains("This card is running. Stop it first to edit or move it.")
             .count()
-            >= 3,
-        "Edit, Move up and Move down each say why"
-    );
+            >= 3
+    });
     h.key_press(egui::Key::Escape);
     h.run_ok();
     click(&mut h, "Stop now");
