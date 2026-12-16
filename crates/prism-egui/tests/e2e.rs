@@ -808,6 +808,8 @@ fn code_mode_folds_the_turn_into_a_row_and_undo_puts_the_file_back() {
             && h.query_by_label_contains("thought it over").is_some()
             && !h.state().chat_busy()
     });
+    // The model was told about the undo with that message.
+    assert!(env.t("live-input").contains("undid"));
     assert!(h
         .query_by_label_contains("Weighing the two options.")
         .is_none());

@@ -466,8 +466,8 @@ sandbox_cancel: Cancel
 sandbox_not_run: Your message was not run. Nothing runs without the sandbox unless you say so.
 interrupt_wait: The assistant is still finishing this turn.
 interrupt_done: Stopped. You can send a new message.
-undo_told: The person undid the file changes of one of your earlier turns: {{files}} are back as they were before that turn. Read them again before you rely on that turn's edits.
-undo_record: The person undid this turn's file changes: {{files}} are back as they were before it.
+undo_told: The person undid the file changes of one of your earlier turns. Back as they were before that turn: {{files}}. Read them again before you rely on that turn's edits.
+undo_record: The person undid this turn's file changes. Back as they were before it: {{files}}.
 turn_stopped: (The person stopped this answer here; it was not finished.)
 session_pending: Your message is queued. Prism will try again.
 session_starting: This session is still starting.
