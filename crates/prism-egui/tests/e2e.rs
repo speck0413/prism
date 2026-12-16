@@ -2493,7 +2493,9 @@ fn edit_and_move_work_on_a_done_card_and_a_running_card_says_why_it_cannot() {
     let run = running(&plan_of(&env)).unwrap();
     // The window shows the card as running only once it has re-read the plan from disk; a menu
     // opened before that still offers Edit and Move.
-    wait_until(&mut h, "the window shows it running", |h| has(h, "In progress"));
+    wait_until(&mut h, "the window shows it running", |h| {
+        has(h, "In progress")
+    });
     click_secondary(&mut h, &format!("Card {run}"));
     assert!(has(&h, "Comment"), "the menu opened");
     assert!(has(&h, "Edit"), "Edit is listed, disabled");

@@ -3795,7 +3795,10 @@ fn a_busy_holder_finishes_its_turn_before_it_hands_over() {
         worked += 1;
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(worked > 0, "the answer was there before the program was swapped");
+    assert!(
+        worked > 0,
+        "the answer was there before the program was swapped"
+    );
     poll("the new holder", || {
         (t.state(&t.proj(), &id)["pid"] != before["pid"]).then_some(())
     });
