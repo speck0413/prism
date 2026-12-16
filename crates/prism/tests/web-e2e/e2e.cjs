@@ -1999,6 +1999,7 @@ let page;
     await openProject('other');
     await openMenu();
     await menu.locator('.app-navchat', { hasText: /^think/ }).first().click();
+    await chip.filter({ hasText: /qwen4/ }).waitFor({ timeout: 10000 }).catch(() => {});
     check(/qwen4/.test(await chip.innerText()), `a reopened chat's picker shows its pinned entry (${await chip.innerText()})`);
     await shot(page, 'chat-pinned-picker');
     await chip.click();
