@@ -123,7 +123,9 @@ fn a_missing_program_keeps_the_draft_and_files_and_rechecks_after_install() {
     });
     assert!(has(&h, "Remove note.txt"));
     assert!(!has(&h, "Prism could not reach this chat. Try again."));
-    assert!(has(&h, "Claude Code is not installed on this computer."));
+    wait_until(&mut h, "the missing-program note", |h| {
+        has(h, "Claude Code is not installed on this computer.")
+    });
     open_links(&mut h, &env);
     shot_both(&mut h, "clean-send");
     env.sign_in();
