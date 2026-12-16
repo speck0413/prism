@@ -1492,6 +1492,25 @@ fn tool_line(name: &str, input: &serde_json::Value) -> String {
     }
 }
 
+/// The files an Undo put back, as the project names them; a long list is cut with a count.
+fn undone_list(ws: &Workspace, files: &[String]) -> String {
+    const SHOWN: usize = 8;
+    let names: Vec<String> = files
+        .iter()
+        .take(SHOWN)
+        .map(|f| {
+            std::path::Path::new(f)
+                .strip_prefix(&ws.root)
+                .map_or_else(|_| f.clone(), |p| p.display().to_string())
+        })
+        .collect();
+    let mut list = names.join(", ");
+    if files.len() > SHOWN {
+        list.push_str(&format!(" and {} more", files.len() - SHOWN));
+    }
+    list
+}
+
 impl Worker {
     fn run(&mut self, item: Work) {
         if !self.cx.active() {
@@ -1957,9 +1976,27 @@ impl Worker {
         }
         let (text, undone) = modes::undo_turn(&self.ws, &self.mode_key, id);
         if let Some((id, files)) = undone {
+            self.record_undo(&id, &files);
             self.cx.emit(&Event::Undone { id, files });
         }
         self.note(text);
+    }
+
+    /// The model is told with the next message that the person undid a turn's changes, and the
+    /// topic file says so after that turn: neither should go on as if the edit were there.
+    fn record_undo(&mut self, id: &str, files: &[String]) {
+        let list = undone_list(&self.ws, files);
+        let told = self.words("undo_told", &[("files", &list)]);
+        let record = self.words("undo_record", &[("files", &list)]);
+        if let Some(c) = self.chat.as_mut() {
+            c.forced.push(told);
+        }
+        if let Ok(cfg) = prism_core::config::Config::load(&self.ws) {
+            let editor = prism_core::topic_edit::Editor::new(&self.ws, &cfg.topics);
+            if let Err(e) = editor.mark_undone(&self.mode_key, id, &record) {
+                eprintln!("{e:#}");
+            }
+        }
     }
 
     /// The current topic's conversation so far, as the events a viewer shows.
@@ -4891,6 +4928,62 @@ mod tests {
         );
         prism_core::checkpoint::undo(root, &worker.mode_key, &id).unwrap();
         assert!(!root.join("added").exists());
+    }
+
+    /// F5: after Undo, the next message tells the model, and the topic file says so after the
+    /// undone turn.
+    #[test]
+    fn undo_is_told_to_the_model_and_kept_in_the_topic() {
+        use prism_core::topic_edit::{read_blocks, Block};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        let (_driver, mut worker, _rx) = paused_chat(root);
+        let topics = worker.chat.as_mut().unwrap().topics.as_mut().unwrap();
+        topics.message_here("make a file");
+        let topic = topics.index.current.clone();
+        worker.begin_code_turn();
+        worker.seen(Event::ToolUse {
+            id: "w".into(),
+            name: "Write".into(),
+            input: serde_json::json!({"file_path":"added.txt","content":"new"}),
+        });
+        worker.seen(Event::ToolResult {
+            id: "w".into(),
+            is_error: false,
+            preview: String::new(),
+            chars: 0,
+        });
+        std::fs::write(root.join("added.txt"), "new").unwrap();
+        worker.seen(Event::Text {
+            text: "I made added.txt".into(),
+        });
+        worker.seen(Event::Done(prism_core::stream::Done {
+            session_id: "sid".into(),
+            ..Default::default()
+        }));
+        worker.undo(None);
+        assert!(!root.join("added.txt").exists());
+        let forced = worker.chat.as_ref().unwrap().forced.join("\n");
+        assert!(
+            forced.contains("undid") && forced.contains("added.txt"),
+            "{forced}"
+        );
+        let blocks = read_blocks(&worker.ws, &worker.mode_key, &topic);
+        let n = blocks.len();
+        assert!(
+            matches!(&blocks[n - 2], Block::Turn { answer, .. } if answer.contains("I made added.txt")),
+            "{blocks:?}"
+        );
+        assert!(
+            matches!(&blocks[n - 1], Block::Note(note) if note.contains("undid") && note.contains("added.txt")),
+            "{blocks:?}"
+        );
     }
 
     #[test]

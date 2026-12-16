@@ -986,6 +986,33 @@ impl<'a> Editor<'a> {
         Ok(true)
     }
 
+    /// After Undo: `note` goes in the topic file right after the turn of checkpoint `id`, so
+    /// the next model reading the file (and a replay) sees that its changes are gone. False when
+    /// no turn of the chat has that checkpoint.
+    pub fn mark_undone(&self, chat: &str, id: &str, note: &str) -> Result<bool> {
+        let _held = crate::topics::lock_chats(self.ws, &[chat])?;
+        let idx = Index::load(self.ws, chat).context("no such chat")?;
+        for t in &idx.threads {
+            let mut blocks = self.blocks(chat, &t.id)?;
+            let of_turn = |b: &Block| match b {
+                Block::Turn { meta, .. } => {
+                    TurnMeta::parse(meta).and_then(|m| m.checkpoint).as_deref() == Some(id)
+                }
+                Block::Note(_) => false,
+            };
+            let Some(at) = blocks.iter().position(of_turn) else {
+                continue;
+            };
+            blocks.insert(at + 1, Block::Note(note.to_string()));
+            crate::topics::write_whole(
+                &topic_file(self.ws, chat, &t.id),
+                format!("{}{}", header(chat, t), join_blocks(&blocks)).as_bytes(),
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn delete_topic(&self, chat: &str, topic: &str) -> Result<()> {
         let _held = crate::topics::lock_chats(self.ws, &[chat])?;
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
