@@ -104,6 +104,30 @@ pub fn list(h: &str, refresh: bool) -> Result<Vec<Model>> {
             }
         }
     }
+    // A listing that fails or comes back empty is tried once more: the CLI can be busy with
+    // another of its own processes. An empty list is never kept.
+    let rows = match fetch(h) {
+        Ok(rows) if !rows.is_empty() => rows,
+        _ => {
+            std::thread::sleep(Duration::from_millis(400));
+            let rows = fetch(h)?;
+            if rows.is_empty() {
+                bail!(
+                    "{} listed no models. It may not be signed in; sign in, then press Refresh.",
+                    label(h)
+                )
+            }
+            rows
+        }
+    };
+    CACHE
+        .lock()
+        .unwrap()
+        .insert(h.into(), (Instant::now(), rows.clone()));
+    Ok(rows)
+}
+
+fn fetch(h: &str) -> Result<Vec<Model>> {
     let args: &[&str] = match h {
         "codex" => &["debug", "models"],
         "opencode" | "agy" => &["models"],
@@ -122,7 +146,17 @@ pub fn list(h: &str, refresh: bool) -> Result<Vec<Model>> {
         .output()
         .with_context(|| format!("{h} {}", args.join(" ")))?;
     if !out.status.success() {
-        bail!("{h}: {}", String::from_utf8_lossy(&out.stderr).trim())
+        let why = String::from_utf8_lossy(&out.stderr);
+        let why = why.trim();
+        bail!(
+            "{} could not list its models: {}",
+            label(h),
+            if why.is_empty() {
+                format!("it exited with {}", out.status)
+            } else {
+                why.to_string()
+            }
+        )
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut rows = match h {
@@ -144,10 +178,6 @@ pub fn list(h: &str, refresh: bool) -> Result<Vec<Model>> {
             .collect(),
     };
     rows.retain(|m| check(h, "", &m.value).is_ok());
-    CACHE
-        .lock()
-        .unwrap()
-        .insert(h.into(), (Instant::now(), rows.clone()));
     Ok(rows)
 }
 
