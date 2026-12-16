@@ -79,7 +79,7 @@ fn a_message_sent_mid_turn_joins_the_running_turn() {
 }
 
 #[test]
-fn interrupt_restarts_the_turn_and_the_session_continues() {
+fn interrupt_stops_the_turn_and_the_session_continues() {
     let t = T::new();
     let id = t.start();
     let ws = t.ws();
@@ -91,11 +91,16 @@ fn interrupt_restarts_the_turn_and_the_session_continues() {
             .then_some(())
     });
     std::fs::write(t.live_dir(&ws, &id).join("control"), "interrupt\n").unwrap();
-    poll("second claude start", || {
-        (t.fake_calls() == 2).then_some(())
+    poll("the stop", || {
+        t.events(&ws, &id)
+            .iter()
+            .any(|e| e["event"]["type"] == "interrupted")
+            .then_some(())
     });
     t.inbox(&ws, &id, r#"{"text":"after"}"#);
     t.wait_text(&ws, &id, "echo after");
+    // The process ended the turn when asked and went on: no second start.
+    assert_eq!(t.fake_calls(), 1);
 }
 
 #[test]
@@ -151,8 +156,11 @@ fn attach_slash_interrupt_goes_to_the_control_file() {
     a.send("slow");
     a.wait_for("[Bash]");
     a.send("/interrupt");
-    poll("second claude start", || {
-        (t.fake_calls() == 2).then_some(())
+    poll("the stop", || {
+        t.events(&t.ws(), &id)
+            .iter()
+            .any(|e| e["event"]["type"] == "interrupted")
+            .then_some(())
     });
     let ctl = std::fs::read_to_string(t.live_dir(&t.ws(), &id).join("control")).unwrap();
     assert!(ctl.contains("interrupt"), "{ctl}");

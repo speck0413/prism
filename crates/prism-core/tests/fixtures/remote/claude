@@ -51,6 +51,8 @@ for a in "$@"; do [ "$prev" = --model ] && model=$a; prev=$a; done
 inited=0
 content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\(\(\\.\|[^"\\]\)*\)".*/\1/;s/\\n\\nMode: .*//'; }
 while IFS= read -r line; do
+  # Prism's interrupt request (stream-json `control_request`) between turns: nothing to stop.
+  case "$line" in *'"control_request"'*) continue;; esac
   printf '%s\n' "$line" > "$D/live-input"
   full=$(content "$line")
   # The device block of the web app (see `modes::with_device`) is kept apart: the commands of the
@@ -69,7 +71,12 @@ while IFS= read -r line; do
   fi
   if [ "$text" = slow ]; then
     echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 1 && seq 1 200"}}],"usage":{}}}'
-    if IFS= read -r -t 10 more; then
+    if IFS= read -r -t 10 more && case "$more" in *'"control_request"'*) true;; *) false;; esac; then
+      # Stopped during the tool, as claude answers an interrupt request: the turn ends with its
+      # own result and the process goes on.
+      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","session_id":"'$sid'","num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{}}'
+      continue
+    elif [ -n "$more" ]; then
       out=$(seq 1 200 | sed 's/^/line /' | tr '\n' '|' | sed 's/|/\\n/g')
       echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"'"$out"'"}]}}'
       more=$(content "$more")

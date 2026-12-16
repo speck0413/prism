@@ -129,6 +129,8 @@ for a in "$@"; do [ "$prev" = "--model" ] && model="$a"; prev="$a"; done
 echo "$model" >> "$D/models.log"
 content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/;s/\\n\\nMode: .*//'; }
 while IFS= read -r line; do
+  # Prism's interrupt request (stream-json `control_request`) between turns: nothing to stop.
+  case "$line" in *'"control_request"'*) continue;; esac
   text=$(content "$line")
   echo "recv:$text" >> "$D/order.log"
   echo "$line" >> "$D/raw.log"
@@ -142,7 +144,12 @@ while IFS= read -r line; do
   fi
   if [ "$text" = slow ]; then
     echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep"}}],"usage":{}}}'
-    if IFS= read -r -t 5 more; then
+    if IFS= read -r -t 5 more && case "$more" in *'"control_request"'*) true;; *) false;; esac; then
+      # Stopped during the tool, as claude answers an interrupt request.
+      echo "stopped" >> "$D/order.log"
+      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","session_id":"'$sid'","num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{}}'
+      continue
+    elif [ -n "$more" ]; then
       more=$(content "$more")
       echo "recv:$more" >> "$D/order.log"
       reply="handled slow and $more"
@@ -1318,7 +1325,7 @@ fn a_live_session_process_is_not_killed_after_a_result() {
 }
 
 #[test]
-fn chat_interrupt_restarts_with_resume() {
+fn chat_interrupt_stops_the_turn_and_the_session_goes_on() {
     let env = Env::live();
     let mut chat = env.chat(&[]);
     chat.send("slow");
@@ -1328,15 +1335,16 @@ fn chat_interrupt_restarts_with_resume() {
     chat.send("after");
     chat.wait_for("echo after");
     chat.finish();
-    assert_eq!(env.read("t/starts").trim(), "2");
-    let argv: Vec<String> = env.read("t/argv.2").split('\0').map(String::from).collect();
-    let at = argv
-        .iter()
-        .position(|a| a == "--resume")
-        .expect("no --resume");
-    assert_eq!(argv[at + 1], "live-1");
-    // The interrupted turn never produced a result.
-    assert_eq!(dispatch_records(&env).len(), 1);
+    // The process was asked to stop the turn: it ended it with a result and went on.
+    assert_eq!(env.read("t/starts").trim(), "1");
+    assert_eq!(
+        env.read("t/order.log").lines().collect::<Vec<_>>(),
+        ["recv:slow", "stopped", "recv:after", "result"]
+    );
+    // The stopped turn has its own record, with what it cost.
+    let records = dispatch_records(&env);
+    assert_eq!(records.len(), 2);
+    assert!(records[0]["cost_usd"].as_f64().unwrap() > 0.0, "{records:?}");
 }
 
 #[test]

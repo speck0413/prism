@@ -407,6 +407,8 @@ pub struct Live {
     pub killed: Arc<AtomicBool>,
     /// Last session id seen on the stream.
     pub session_id: Arc<Mutex<Option<String>>>,
+    /// Results seen so far: a stop that asked the process to end the turn waits for the next.
+    pub results: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A running process.
@@ -960,6 +962,7 @@ fn track(live: &Live, event: &Event) {
         Event::Init { session_id, .. } => session_id,
         Event::Done(d) => {
             live.busy.store(false, Ordering::SeqCst);
+            live.results.fetch_add(1, Ordering::SeqCst);
             &d.session_id
         }
         _ => return,

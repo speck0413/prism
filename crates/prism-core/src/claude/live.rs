@@ -38,6 +38,7 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
         events: wiring.events,
         busy: wiring.busy,
         session_id: Arc::new(Mutex::new(resume)),
+        results: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         proc: None,
         one_turn: false,
         grants: None,
@@ -106,6 +107,8 @@ struct Session {
     events: Sender<Event>,
     busy: Arc<std::sync::atomic::AtomicBool>,
     session_id: Arc<Mutex<Option<String>>>,
+    /// Results the process reported (see [`Live::results`]).
+    results: Arc<std::sync::atomic::AtomicU64>,
     proc: Option<(Proc, Arc<AtomicBool>)>,
     one_turn: bool,
     grants: Option<Vec<grants::Grant>>,
@@ -156,6 +159,7 @@ impl Session {
             busy: self.busy.clone(),
             killed: killed.clone(),
             session_id: self.session_id.clone(),
+            results: self.results.clone(),
         };
         self.one_turn = one_turn;
         let proc = engine::spawn_live(process, self.events.clone(), live)?;
@@ -333,12 +337,14 @@ impl Session {
             "request": {"subtype": "interrupt"},
         })
         .to_string();
+        // Not `busy`: a message sent meanwhile sets it again before the result comes.
+        let seen = self.results.load(Ordering::SeqCst);
         if !self.write(&line) {
             return false;
         }
         let until = std::time::Instant::now() + STOP_WAIT;
         while std::time::Instant::now() < until {
-            if !self.busy.load(Ordering::SeqCst) {
+            if self.results.load(Ordering::SeqCst) > seen {
                 return true;
             }
             if self
