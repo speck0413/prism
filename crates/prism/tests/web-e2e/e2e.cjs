@@ -573,6 +573,8 @@ let page;
     check(sent.includes('look at it') && /topics\/t\d+\.md/.test(sent) && !sent.includes('echo second'), `a pointer, not the other chat's text (${sent})`);
     await openMenu();
     await navChat('second').click();
+    // The actions are built for the chat on screen: wait until it is the second one.
+    await log.getByText('handled slow', { exact: false }).waitFor({ timeout: 30000 });
     await page.getByRole('button', { name: 'Chat actions' }).click();
     await page.locator('#chat-actions').getByRole('button', { name: 'Delete this chat' }).click();
     const conf = page.getByRole('dialog', { name: 'Delete this chat?' });
