@@ -174,11 +174,44 @@ pub fn dirs(path: Option<&str>, roots: &[PathBuf]) -> Res {
             "prism": p.join(".prism").is_dir(),
         })).collect::<Vec<_>>(),
         "cut": cut,
+        "crumbs": crumbs(&here, &ok),
         "roots": ok.iter().enumerate().map(|(i, p)| json!({
-            "name": if i == 0 && wire::home_dir().is_some() { "Home".to_string() } else { name_of(p) },
+            "name": root_name(i, p),
             "path": p.display().to_string(),
         })).collect::<Vec<_>>(),
     }))
+}
+
+/// A place's name: the first is the home folder (when one is known).
+fn root_name(i: usize, p: &Path) -> String {
+    if i == 0 && wire::home_dir().is_some() {
+        "Home".to_string()
+    } else {
+        name_of(p)
+    }
+}
+
+/// The breadcrumbs of `here`: the closest place it is in, then each folder down to it.
+fn crumbs(here: &Path, ok: &[PathBuf]) -> Vec<Value> {
+    let Some((i, base)) = ok
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| here.starts_with(a))
+        .max_by_key(|(_, a)| a.components().count())
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![json!({ "name": root_name(i, base), "path": base.display().to_string() })];
+    let mut at = base.clone();
+    for c in here
+        .strip_prefix(base)
+        .into_iter()
+        .flat_map(Path::components)
+    {
+        at.push(c);
+        out.push(json!({ "name": name_of(&at), "path": at.display().to_string() }));
+    }
+    out
 }
 
 /// Put a folder on the list of projects (it need not be set up yet; `init` does that).
@@ -443,6 +476,41 @@ mod tests {
             .find(|e| e.file_name().to_string_lossy().contains(".unreadable-"))
             .unwrap();
         assert_eq!(std::fs::read_to_string(kept.path()).unwrap(), torn);
+    }
+
+    #[test]
+    fn crumbs_run_from_the_closest_place_down_to_the_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let inner = root.join("work");
+        let here = inner.join("clients").join("acme");
+        let names = |v: Vec<Value>| {
+            v.iter()
+                .map(|c| {
+                    (
+                        c["name"].as_str().unwrap().to_string(),
+                        c["path"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let p = |x: &Path| x.display().to_string();
+        let got = names(crumbs(
+            &here,
+            &[PathBuf::from("/nowhere"), root.clone(), inner.clone()],
+        ));
+        assert_eq!(
+            got,
+            [
+                ("work".to_string(), p(&inner)),
+                ("clients".to_string(), p(&inner.join("clients"))),
+                ("acme".to_string(), p(&here)),
+            ]
+        );
+        let got = names(crumbs(&root, &[PathBuf::from("/nowhere"), root.clone()]));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, p(&root));
+        assert!(crumbs(Path::new("/elsewhere"), &[root]).is_empty());
     }
 
     #[test]
