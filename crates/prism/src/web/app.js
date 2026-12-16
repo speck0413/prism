@@ -2838,11 +2838,19 @@ function onEvent(e) {
       chat.status = e.status || null;
       break;
     case 'interrupted':
-    case 'done':
+    case 'done': {
       chat.busy = false;
       chat.status = null;
       navLoad(); // a chat that has just got its first message now shows in the menu
+      // A stop keeps what the answer had said so far; the note below says it stopped.
+      const kept = e.type === 'interrupted' && chat.partialText.trim() ? chat.partialText : '';
       dropPartial();
+      if (kept) {
+        chat.lastAnswer = add(answer(kept));
+        chat.lastAnswer.classList.add('stopped');
+        if (chat.curTurn) { chat.lastAnswer.dataset.turn = chat.curTurn.n; chat.lastAnswer.dataset.topic = chat.curTurn.topic; }
+        chat.turnTexts.push(chat.lastAnswer);
+      }
       finishTools();
       finishTurn(!!e.is_error);
       filesChanged();
@@ -2869,6 +2877,7 @@ function onEvent(e) {
       if (e.model_rejected) note("Your account can't use this model. Pick another one with the model button below.", true);
       else if (e.is_error) note("That didn't work. Try sending it again.", true, e.result || null);
       break;
+    }
     case 'rate_limit':
       // Said in words only; the header and the lists show the held state (purple, not an error).
       if (e.status !== 'allowed' && e.status !== 'allowed_warning') note("You've reached a usage limit for now. Try again a little later.", false);

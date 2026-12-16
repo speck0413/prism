@@ -465,6 +465,7 @@ sandbox_cancel: Cancel
 sandbox_not_run: Your message was not run. Nothing runs without the sandbox unless you say so.
 interrupt_wait: The assistant is still finishing this turn.
 interrupt_done: Stopped. You can send a new message.
+turn_stopped: (The person stopped this answer here; it was not finished.)
 session_pending: Your message is queued. Prism will try again.
 session_starting: This session is still starting.
 session_retry: Prism could not reach this chat. Try again.

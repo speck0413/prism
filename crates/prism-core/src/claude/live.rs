@@ -14,6 +14,9 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+/// How long a stop waits for the process to answer its interrupt request before killing it.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHandle> {
     let (handle, wiring) = new_session();
     let mut req = req.clone();
@@ -300,10 +303,13 @@ impl Session {
     }
 
     fn interrupt(&mut self) {
-        self.stop();
         // No Done on an interrupted turn. Its reader has drained, so it
         // cannot charge another step against the next message.
         self.req.spec.meta.limits.finish_turn();
+        if self.stop_turn() {
+            return;
+        }
+        self.stop();
         self.busy.store(false, Ordering::SeqCst);
         let _ = self.events.send(Event::Interrupted {
             text: crate::templates::message(Some(&self.req.spec.ws), "interrupt_done", &[]),
@@ -311,6 +317,40 @@ impl Session {
         if let Err(e) = self.start_idle() {
             self.fail_with(&e);
         }
+    }
+
+    /// Ask the process to stop the turn (stream-json's interrupt request) rather than kill it:
+    /// it ends the turn with a result that keeps the answer so far and the turn's own cost,
+    /// then the stop, and keeps running. False when it cannot be asked or does not answer in
+    /// time.
+    fn stop_turn(&mut self) -> bool {
+        if self.one_turn || !self.busy.load(Ordering::SeqCst) {
+            return false;
+        }
+        let line = serde_json::json!({
+            "type": "control_request",
+            "request_id": format!("stop-{}", crate::remote::new_cid()),
+            "request": {"subtype": "interrupt"},
+        })
+        .to_string();
+        if !self.write(&line) {
+            return false;
+        }
+        let until = std::time::Instant::now() + STOP_WAIT;
+        while std::time::Instant::now() < until {
+            if !self.busy.load(Ordering::SeqCst) {
+                return true;
+            }
+            if self
+                .proc
+                .as_ref()
+                .is_none_or(|(p, _)| p.reader.is_finished())
+            {
+                return false;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
     }
 
     /// Kill the process (not an error) and wait for its output to drain.

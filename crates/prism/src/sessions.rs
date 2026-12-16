@@ -1339,6 +1339,8 @@ struct Chat {
     /// Lines for the agent that ride with the next message (topics, added context).
     forced: Vec<String>,
     turn_text: String,
+    /// The streamed pieces of the answer not yet in `turn_text`: what a stop by kill keeps.
+    turn_partial: String,
     turn_files: Vec<String>,
     /// The files the turn's edit and write tool calls changed.
     turn_changed: Vec<String>,
@@ -3068,9 +3070,11 @@ impl Worker {
             }
             Event::ToolResult { .. } => {}
             Event::Text { text } => {
+                c.turn_partial.clear();
                 c.turn_text.push_str(&text);
                 c.turn_text.push('\n');
             }
+            Event::TextDelta { text } => c.turn_partial.push_str(&text),
             Event::ToolUse { name, input, .. } => {
                 for k in ["file_path", "path"] {
                     if let Some(p) = input.get(k).and_then(|v| v.as_str()) {
@@ -3100,9 +3104,18 @@ impl Worker {
                 }
                 self.stop_replay();
                 self.turn_errors = 0;
+                // What the person saw of the answer stays, even without its whole message.
+                if let Some(c) = self.chat.as_mut() {
+                    let partial = std::mem::take(&mut c.turn_partial);
+                    if !partial.trim().is_empty() {
+                        c.turn_text.push_str(&partial);
+                        c.turn_text.push('\n');
+                    }
+                }
                 let session_id = self.live.lock().unwrap().sid.clone();
                 self.save_turn(&prism_core::stream::Done {
                     session_id,
+                    stop_reason: prism_core::stream::STOPPED.into(),
                     ..Default::default()
                 });
             }
@@ -3129,7 +3142,16 @@ impl Worker {
         let checkpoint = self.end_code_turn();
         let Some(c) = self.chat.as_mut() else { return };
         let msg = std::mem::take(&mut c.turn_msg);
-        let text = std::mem::take(&mut c.turn_text);
+        let mut text = std::mem::take(&mut c.turn_text);
+        c.turn_partial.clear();
+        // A stopped turn says so where the next model and a replay read it.
+        if d.stop_reason == prism_core::stream::STOPPED {
+            let mark = prism_core::templates::message(Some(&self.ws), "turn_stopped", &[]);
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&mark);
+        }
         let files = std::mem::take(&mut c.turn_files);
         let changed = std::mem::take(&mut c.turn_changed);
         let tools = std::mem::take(&mut c.turn_tools);
@@ -4214,6 +4236,7 @@ impl Worker {
                     && matches!(
                         e,
                         Event::Text { .. }
+                            | Event::TextDelta { .. }
                             | Event::ToolUse { .. }
                             | Event::ToolResult { .. }
                             | Event::Usage(_)
@@ -4713,6 +4736,72 @@ mod tests {
         }));
         assert!(worker.code_turn.is_none());
         assert!(worker.chat.unwrap().turn_text.is_empty());
+    }
+
+    /// F15: a stopped turn keeps what the person saw of its answer, marked as stopped, and its
+    /// own cost: from the result the backend sent for the stop, or from the streamed pieces
+    /// when the process was killed.
+    #[test]
+    fn a_stopped_turn_keeps_its_partial_answer_and_its_cost() {
+        use prism_core::topic_edit::{read_blocks, Block, TurnMeta};
+        let mark = prism_core::templates::message(None, "turn_stopped", &[]);
+        assert!(!mark.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let (_driver, mut worker, _rx) = paused_chat(dir.path());
+        let topics = worker.chat.as_mut().unwrap().topics.as_mut().unwrap();
+        topics.message_here("tell a long story");
+        let topic = topics.index.current.clone();
+        let last = |worker: &Worker| {
+            let Some(Block::Turn { answer, meta, .. }) =
+                read_blocks(&worker.ws, &worker.mode_key, &topic).pop()
+            else {
+                panic!()
+            };
+            (answer, TurnMeta::parse(&meta).unwrap())
+        };
+        // Answered stop: the partial message, then a result that carries the turn's cost.
+        worker.seen(Event::TextDelta {
+            text: "Once upon".into(),
+        });
+        worker.seen(Event::Text {
+            text: "Once upon a time".into(),
+        });
+        worker.seen(Event::Done(prism_core::stream::Done {
+            session_id: "sid".into(),
+            cost_usd: 0.003,
+            stop_reason: prism_core::stream::STOPPED.into(),
+            ..Default::default()
+        }));
+        worker.seen(Event::Interrupted {
+            text: String::new(),
+        });
+        let (answer, meta) = last(&worker);
+        assert!(answer.contains("Once upon a time"), "{answer}");
+        assert!(answer.trim_end().ends_with(mark.trim()), "{answer}");
+        assert!((meta.cost_usd - 0.003).abs() < 1e-12);
+
+        // Stop by kill: only the streamed pieces were seen.
+        worker
+            .chat
+            .as_mut()
+            .unwrap()
+            .topics
+            .as_mut()
+            .unwrap()
+            .message_here("another one");
+        worker.seen(Event::TextDelta {
+            text: "There was ".into(),
+        });
+        worker.seen(Event::TextDelta {
+            text: "a fox".into(),
+        });
+        worker.chat.as_mut().unwrap().turn_asked = 1;
+        worker.seen(Event::Interrupted {
+            text: String::new(),
+        });
+        let (answer, _) = last(&worker);
+        assert!(answer.contains("There was a fox"), "{answer}");
+        assert!(answer.trim_end().ends_with(mark.trim()), "{answer}");
     }
 
     #[test]

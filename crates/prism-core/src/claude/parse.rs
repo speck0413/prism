@@ -68,8 +68,25 @@ fn result(v: &Value) -> Vec<Event> {
         .into_iter()
         .collect();
     events.extend(limited_result(v));
-    events.push(Event::Done(done(v)));
+    let d = done(v);
+    let stopped = d.stop_reason == crate::stream::STOPPED;
+    events.push(Event::Done(d));
+    // The answer to Prism's interrupt request: the turn is over, as after a kill (the reader
+    // fills in the words).
+    if stopped {
+        events.push(Event::Interrupted {
+            text: String::new(),
+        });
+    }
     events
+}
+
+/// A result that ends a turn the person stopped (Claude Code's `aborted_streaming`,
+/// `aborted_tools`): not a failure.
+fn stopped(v: &Value) -> bool {
+    v["terminal_reason"]
+        .as_str()
+        .is_some_and(|r| r.starts_with("aborted"))
 }
 
 fn compacted(v: &Value) -> Event {
@@ -287,9 +304,13 @@ fn done(v: &Value) -> Done {
     Done {
         models,
         model_rejected: model_rejected(v),
-        stop_reason: String::new(),
+        stop_reason: if stopped(v) {
+            crate::stream::STOPPED.into()
+        } else {
+            String::new()
+        },
         session_id: str_of(&v["session_id"]),
-        is_error: v["is_error"].as_bool().unwrap_or(false),
+        is_error: v["is_error"].as_bool().unwrap_or(false) && !stopped(v),
         num_turns: v["num_turns"].as_u64().unwrap_or(0),
         duration_ms: v["duration_ms"].as_u64().unwrap_or(0),
         cost_usd,
@@ -532,6 +553,34 @@ mod tests {
             panic!()
         };
         assert!(!d.model_rejected);
+    }
+
+    /// Claude Code 2.1.345's answer to a stream-json interrupt request: the partial answer as
+    /// an assistant message, then a result with the turn's cost (F15).
+    #[test]
+    fn a_stopped_turn_ends_with_its_own_result_and_then_the_stop() {
+        let lines = [
+            r#"{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"The Fox Who Kept the Lantern\n\nEvery autumn, the f"}],"stop_reason":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":13444,"cache_read_input_tokens":14699,"output_tokens":2}},"session_id":"s","uuid":"u1"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"session_id":"s","uuid":"u2"}"#,
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","session_id":"s","total_cost_usd":0.00285249,"usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{"claude-haiku-5-5":{"inputTokens":2,"outputTokens":33,"cacheReadInputTokens":14699,"cacheCreationInputTokens":13444,"costUSD":0.00285249}},"num_turns":1}"#,
+        ];
+        let events: Vec<Event> = lines.iter().flat_map(|l| parse_line(l)).collect();
+        assert!(events.contains(&Event::Text {
+            text: "The Fox Who Kept the Lantern\n\nEvery autumn, the f".into()
+        }));
+        let n = events.len();
+        let Event::Done(d) = &events[n - 2] else {
+            panic!("{events:?}")
+        };
+        assert_eq!(d.stop_reason, crate::stream::STOPPED);
+        assert!(!d.is_error);
+        assert!((d.cost_usd - 0.00285249).abs() < 1e-12);
+        assert!(matches!(&events[n - 1], Event::Interrupted { .. }));
+        // An ordinary failure is still one, and is not a stop.
+        let failed = parse_line(
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s"}"#,
+        );
+        assert!(matches!(&failed[..], [Event::Done(d)] if d.is_error && d.stop_reason.is_empty()));
     }
 
     #[test]

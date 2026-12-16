@@ -31,6 +31,10 @@ pub struct ModelUsage {
     pub cost_usd: f64,
 }
 
+/// [`Done::stop_reason`] of a turn the person stopped: what it said so far and what it cost are
+/// its own, and it did not fail.
+pub const STOPPED: &str = "stopped";
+
 /// Final result of a call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

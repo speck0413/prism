@@ -1023,6 +1023,25 @@ let page;
     const b2 = await body();
     check(!r2.open && r2.h < r2.s + 6 && Math.abs(b2.h - b0.h) < 4, `collapsing it gives the room back (${Math.round(r2.h)}, group ${Math.round(b2.h)} vs ${Math.round(b0.h)})`);
 
+    // Stop keeps the answer so far: the streamed text stays on screen with the stop note (a stop
+    // by kill: this fake does not answer the interrupt request while it pauses).
+    fs.writeFileSync(`${D}/tools.story`, lines([
+      { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Once upon a time ' } } },
+      { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'a fox kept a lantern' } } },
+    ]));
+    fs.writeFileSync(`${D}/pause.story`, '30');
+    const stopsBefore = await log.getByText('Stopped. You can send a new message.').count();
+    await box.fill('story');
+    await box.press('Enter');
+    await log.locator('.app-msg.assistant.partial', { hasText: 'a fox kept a lantern' }).waitFor({ timeout: 20000 });
+    await page.getByRole('button', { name: 'Stop' }).click();
+    await log.getByText('Stopped. You can send a new message.').nth(stopsBefore).waitFor({ timeout: 20000 });
+    const kept = log.locator('.app-msg.assistant.stopped', { hasText: 'Once upon a time a fox kept a lantern' });
+    check(await kept.count() === 1 && await log.locator('.app-msg.assistant.partial').count() === 0, 'a stopped answer keeps what it had said');
+    await shot(page, 'chat-stopped-answer');
+    fs.rmSync(`${D}/pause.story`);
+    await page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+
     // A usage limit: the chat is held, in the kit's purple (never the red of an error), with its
     // reset words, in the header, the menu and the dashboard; the next message ends the hold.
     const resetsAt = Math.floor(Date.now() / 1000) + 3 * 3600;

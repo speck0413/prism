@@ -738,6 +738,7 @@ fn pump(
     let tail_lines = spec.guard.stderr_tail_lines;
     let mut tracker = Tracker::new(spec.guard.clone()).with_limits(spec.meta.limits.clone());
     set_parsing_root(&spec.ws.root);
+    let ws = spec.ws.clone();
     let mut rec = Recorder::new(spec, live.is_none());
     let mut got_result = false;
     'lines: for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
@@ -845,7 +846,13 @@ fn pump(
         // A size limit is there to stop a turn that keeps growing: one whose result came on the
         // same line (Codex reports its usage only with it) has already finished, so it stands.
         let finished = events.iter().any(|e| matches!(e, Event::Done(_)));
-        for event in events {
+        for mut event in events {
+            // A stop the backend answered says so in the same words as a stop by kill.
+            if let Event::Interrupted { text } = &mut event {
+                if text.is_empty() {
+                    *text = crate::templates::message(Some(&ws), "interrupt_done", &[]);
+                }
+            }
             if let Some(live) = &live {
                 track(live, &event);
                 if live.one_turn && matches!(event, Event::Done(_)) {

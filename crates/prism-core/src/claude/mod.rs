@@ -1101,6 +1101,77 @@ done
         }
     }
 
+    /// F15: Stop asks the running process to end the turn (stream-json's interrupt request), so
+    /// the partial answer and the turn's cost arrive as its own result, then the stop; the
+    /// process is not killed or started again.
+    #[cfg(unix)]
+    #[test]
+    fn stop_asks_the_process_to_end_the_turn_and_keeps_its_answer_and_cost() {
+        use crate::stream::Event;
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(t.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let fake = t.path().join("fake");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+echo started >> starts
+while IFS= read -r line; do
+    case "$line" in
+    *control_request*)
+        echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Once upon"}]},"session_id":"live"}'
+        echo '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","session_id":"live","total_cost_usd":0.002}'
+        ;;
+    *) echo '{"type":"system","subtype":"init","session_id":"live","model":"m"}' ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cli = ClaudeCli::new("fake");
+        cli.binary = fake.display().to_string();
+        let mut spec = spec();
+        spec.ws = ws.clone();
+        let handle = cli.start_session(&SessionRequest { spec }).unwrap();
+        handle.send("a long story").unwrap();
+        let next = || {
+            handle
+                .events()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        };
+        while !matches!(next(), Event::Init { .. }) {}
+        handle.control().interrupt();
+        let mut seen = Vec::new();
+        loop {
+            let e = next();
+            let end = matches!(e, Event::Interrupted { .. });
+            seen.push(e);
+            if end {
+                break;
+            }
+        }
+        assert!(seen.contains(&Event::Text {
+            text: "Once upon".into()
+        }));
+        let n = seen.len();
+        let Event::Done(d) = &seen[n - 2] else {
+            panic!("{seen:?}")
+        };
+        assert_eq!(d.stop_reason, crate::stream::STOPPED);
+        assert!(!d.is_error);
+        assert!((d.cost_usd - 0.002).abs() < 1e-12, "{d:?}");
+        let Event::Interrupted { text } = &seen[n - 1] else {
+            unreachable!()
+        };
+        assert!(!text.is_empty());
+        handle.close();
+        let starts = std::fs::read_to_string(t.path().join("starts")).unwrap();
+        assert_eq!(starts.lines().count(), 1, "{starts}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_context_and_the_mode_go_with_the_first_message_only() {
