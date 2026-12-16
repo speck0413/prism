@@ -1428,7 +1428,8 @@ fn a_finished_run_commits_only_its_own_files_so_the_next_run_starts() {
     env.hook(
         1,
         "echo hi > greeting.js; mkdir -p tests; echo t > tests/greeting.test.js; \
-         echo mine > mine.txt; touch -d '+1 hour' mine.txt",
+         echo mine > mine.txt; \
+         touch -t $(date -v+1H +%Y%m%d%H%M.%S 2>/dev/null || date -d '+1 hour' +%Y%m%d%H%M.%S) mine.txt",
     );
     std::fs::write(env.path("t/tool.1"), "").unwrap();
     let out = env.with(
