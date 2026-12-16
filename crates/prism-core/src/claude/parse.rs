@@ -223,14 +223,19 @@ fn limited_result(v: &Value) -> Option<Event> {
     )
 }
 
-/// The free rejection of an unknown or unavailable model: an API error (status 404, reason
-/// `api_error`) that cost nothing, or one whose text names `unrecognized_model`.
+/// The rejection of an unknown or unavailable model: a failed result whose API error is 404
+/// (`not_found_error`, reason `api_error`) or whose text names `unrecognized_model`, and whose
+/// own request used nothing. Its `total_cost_usd` is not a test: a resumed session carries the
+/// cost of its earlier calls in it.
 pub fn model_rejected(v: &Value) -> bool {
-    let free_error =
-        v["is_error"].as_bool() == Some(true) && v["total_cost_usd"].as_f64().unwrap_or(0.0) == 0.0;
+    let failed = v["is_error"].as_bool() == Some(true);
     let not_found = v["api_error_status"].as_u64() == Some(404)
-        && v["terminal_reason"].as_str() == Some("api_error");
-    free_error && (not_found || str_of(&v["result"]).contains(UNRECOGNIZED_MODEL))
+        && (v["terminal_reason"].as_str() == Some("api_error")
+            || v["api_error_type"].as_str() == Some("not_found_error"));
+    let u = usage(&v["usage"]);
+    let nothing_used =
+        u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_creation_tokens == 0;
+    failed && nothing_used && (not_found || str_of(&v["result"]).contains(UNRECOGNIZED_MODEL))
 }
 
 /// The marker Claude Code prints for a model it does not recognise.
@@ -498,6 +503,35 @@ mod tests {
             r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":500,"result":"usage limit","session_id":"s"}"#,
         );
         assert!(!ev.iter().any(|e| matches!(e, Event::Unavailable { .. })));
+    }
+
+    /// Claude Code 2.1.345 on `--model claude-haiku-9-9` in a resumed session: the result
+    /// carries the session's earlier cost, and the model is still the one it refused (F8).
+    #[test]
+    fn a_refused_model_is_recognised_in_a_session_that_already_cost_something() {
+        let line = r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":404,"api_error_type":"not_found_error","terminal_reason":"api_error","session_id":"s","total_cost_usd":0.00861915,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0},"modelUsage":{"claude-haiku-5-5":{"inputTokens":6,"outputTokens":243,"cacheReadInputTokens":60525,"cacheCreationInputTokens":39459,"costUSD":0.00861915}},"num_turns":1,"result":"There's an issue with the selected model (claude-haiku-9-9). It may not exist or you may not have access to it. Run --model to pick a different model."}"#;
+        let Some(Event::Done(d)) = parse_line(line).pop() else {
+            panic!()
+        };
+        assert!(d.model_rejected);
+        // A call that did work before its 404 is not a refused model.
+        let worked = line.replace(r#""input_tokens":0,"#, r#""input_tokens":9,"#);
+        let Some(Event::Done(d)) = parse_line(&worked).pop() else {
+            panic!()
+        };
+        assert!(!d.model_rejected);
+        // Nor is another failure that used nothing.
+        let other = line
+            .replace("404", "500")
+            .replace("not_found_error", "api_error")
+            .replace(
+                r#""terminal_reason":"api_error""#,
+                r#""terminal_reason":"x""#,
+            );
+        let Some(Event::Done(d)) = parse_line(&other).pop() else {
+            panic!()
+        };
+        assert!(!d.model_rejected);
     }
 
     #[test]
