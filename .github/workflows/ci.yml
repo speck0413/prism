@@ -63,4 +63,4 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
-        run: cargo test --workspace --locked ${{ matrix.test_args }}
+        run: cargo test --workspace --locked --no-fail-fast ${{ matrix.test_args }}

@@ -1148,6 +1148,11 @@ mod tests {
             .status
             .success();
         assert!(ok, "git {args:?}");
+        // These tests check exact bytes: a Windows git converts line endings by default (GitHub's
+        // Windows runners set core.autocrlf=true), so every test repository turns that off.
+        if args.first() == Some(&"init") {
+            sh(root, &["config", "core.autocrlf", "false"]);
+        }
     }
 
     #[test]
