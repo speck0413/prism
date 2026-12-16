@@ -1068,11 +1068,11 @@ fn diff_totals(previous: &BTreeMap<String, ModelUsage>, done: &Done) -> Done {
 fn last_reported(ws: &Workspace, session: &str, backend: &str) -> Option<Reported> {
     let text = std::fs::read_to_string(ws.dispatches_path()).ok()?;
     text.lines()
+        .rev()
         .filter(|l| l.contains(session))
         .filter_map(|l| serde_json::from_str::<DispatchRecord>(l).ok())
         .filter(|r| r.session_id == session && r.backend == backend)
-        .filter_map(|r| r.reported)
-        .last()
+        .find_map(|r| r.reported)
 }
 
 /// Whether `now` holds at least `before` for every model and count: a running total that went
