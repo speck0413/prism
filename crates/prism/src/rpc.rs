@@ -1031,6 +1031,8 @@ fn session_attach(c: &Call) -> Res {
     let ws = c.ws().ok();
     let mut looked = Instant::now();
     let mut sync = c.flag("sync", false);
+    // The holder ended after `over` was read: its last events go out first.
+    let mut ended = false;
     let end = loop {
         if beat.elapsed() >= Duration::from_secs(2) {
             beat = Instant::now();
@@ -1058,7 +1060,7 @@ fn session_attach(c: &Call) -> Res {
         if detach.load(Ordering::SeqCst) {
             break "detached";
         }
-        let over = paths.read_state().is_some_and(|s| s.status.is_over());
+        let over = ended || paths.read_state().is_some_and(|s| s.status.is_over());
         let lines = tail.read_batch(&paths.events());
         let quiet = lines.is_empty();
         for line in lines {
@@ -1097,14 +1099,16 @@ fn session_attach(c: &Call) -> Res {
             break "stopped";
         }
         // A holder that died says nothing more: the viewer is told, once its last events are out.
+        // One that stopped since `over` was read ended as it should.
         if looked.elapsed() >= Duration::from_secs(1) {
             looked = Instant::now();
-            if let Some(ws) = &ws {
-                match observe(ws, &paths) {
-                    Holder::Terminal => break "gone",
-                    Holder::Unknown(_) => {}
-                    Holder::Starting | Holder::Live(..) => {}
+            match ws.as_ref().and_then(|ws| holder_ended(ws, &paths)) {
+                Some(Ended::Died) => break "gone",
+                Some(Ended::Stopped) => {
+                    ended = true;
+                    continue;
                 }
+                None => {}
             }
         }
         std::thread::sleep(TICK);
@@ -1113,6 +1117,23 @@ fn session_attach(c: &Call) -> Res {
         v.retain(|f| !Arc::ptr_eq(f, &detach));
     }
     Ok(json!({ "end": end }))
+}
+
+#[derive(Debug, PartialEq)]
+enum Ended {
+    /// Its holder stopped (or was found dead before): the session's last events say how.
+    Stopped,
+    /// This look found its holder dead.
+    Died,
+}
+
+/// Whether the session an attached viewer watches has ended; `None`: it runs, or cannot be told.
+fn holder_ended(ws: &Workspace, paths: &Paths) -> Option<Ended> {
+    match observe(ws, paths) {
+        Holder::Died => Some(Ended::Died),
+        Holder::Terminal => Some(Ended::Stopped),
+        Holder::Starting | Holder::Live(..) | Holder::Unknown(_) => None,
+    }
 }
 
 fn session_detach(c: &Call) -> Res {
@@ -1254,7 +1275,10 @@ fn session_send(c: &Call) -> Res {
 enum Holder<'a> {
     Starting,
     Live(detached::StateLock<'a>, Box<detached::State>),
+    /// The session ended (its holder stopped, or one found it dead before).
     Terminal,
+    /// This look found its holder dead and closed the session.
+    Died,
     Unknown(anyhow::Error),
 }
 
@@ -1292,7 +1316,7 @@ fn inspect<'a>(
         s.status = detached::Status::Stopped;
         s.updated = detached::now();
         lock.write(&s)?;
-        return Ok(Holder::Terminal);
+        return Ok(Holder::Died);
     }
     if s.is_stale(cfg) {
         anyhow::bail!("stale heartbeat from process {}", s.pid);
@@ -1319,7 +1343,7 @@ fn observe_until<'a>(
         let last = clock.elapsed() >= limit;
         let holder =
             inspect(paths, cfg, clock.elapsed() >= PROGRESS).unwrap_or_else(Holder::Unknown);
-        if last || matches!(holder, Holder::Live(..) | Holder::Terminal) {
+        if last || matches!(holder, Holder::Live(..) | Holder::Terminal | Holder::Died) {
             return holder;
         }
         clock.pause();
@@ -1336,7 +1360,7 @@ fn accepting<'a>(
 fn admission(holder: Holder<'_>) -> Result<(detached::StateLock<'_>, detached::State), RpcError> {
     match holder {
         Holder::Live(lock, state) => Ok((lock, *state)),
-        Holder::Terminal => Err(ended()),
+        Holder::Terminal | Holder::Died => Err(ended()),
         Holder::Starting => Err(retry(starting())),
         Holder::Unknown(e) => Err(retry(e)),
     }
@@ -2426,6 +2450,24 @@ mod admission_tests {
         assert_eq!(clock.elapsed(), SEND_LIMIT);
         assert_eq!(p.count_viewers(), 1);
         assert!(tail.read(&p.inbox()).is_empty());
+    }
+
+    /// A holder that stopped after the attach loop last read the state is not told as gone; one
+    /// whose process is dead while its state says it runs is (and the session is closed).
+    #[test]
+    fn an_attached_viewer_tells_a_stopped_holder_from_a_dead_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path());
+        let (id, p) = detached::create(&ws).unwrap();
+        let mut s = detached::State::new(&id, "");
+        s.pid = 999_999_999;
+        s.status = detached::Status::Stopped;
+        p.write_state(&s).unwrap();
+        assert_eq!(holder_ended(&ws, &p), Some(Ended::Stopped));
+        s.status = detached::Status::Idle;
+        p.write_state(&s).unwrap();
+        assert_eq!(holder_ended(&ws, &p), Some(Ended::Died));
+        assert_eq!(p.load_state().unwrap().status, detached::Status::Stopped);
     }
 
     #[test]
