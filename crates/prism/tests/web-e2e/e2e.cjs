@@ -1035,6 +1035,7 @@ let page;
     await box.press('Enter');
     await log.locator('.app-msg.assistant.partial', { hasText: 'a fox kept a lantern' }).waitFor({ timeout: 20000 });
     await page.getByRole('button', { name: 'Stop' }).click();
+    await page.locator('#stop-yes').click();
     await log.getByText('Stopped. You can send a new message.').nth(stopsBefore).waitFor({ timeout: 20000 });
     const kept = log.locator('.app-msg.assistant.stopped', { hasText: 'Once upon a time a fox kept a lantern' });
     check(await kept.count() === 1 && await log.locator('.app-msg.assistant.partial').count() === 0, 'a stopped answer keeps what it had said');
