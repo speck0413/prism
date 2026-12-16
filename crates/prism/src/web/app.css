@@ -845,3 +845,4 @@ body.app-viewing .ui-app { visibility: hidden; }
 /* The mode sheet: room between its three rows (each has a caption). */
 #mode-sheet .app-choice { padding-block: var(--ui-space-2); margin-bottom: var(--ui-space-2); }
 .app-plandoc { display: grid; gap: var(--ui-space-1); }
+.app-listing-error { color: var(--ui-status-error-fg); }

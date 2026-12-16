@@ -373,6 +373,17 @@ let page;
     await harness.selectOption('pi');
     await msheet.getByText('swift', { exact: true }).waitFor();
     check(!/hidden|Sonnet/.test(await msheet.innerText()), 'only allowed models from pi');
+    // A list that cannot be had is said so with its reason; it never reads as a list of only Auto.
+    fs.writeFileSync(path.join(path.dirname(process.env.PRISM_PI_BIN), "pi-list-fails"), '');
+    await msheet.getByRole('button', { name: 'Refresh' }).click();
+    const failed = msheet.locator('[data-listing=error]');
+    await failed.waitFor();
+    const failWords = await failed.innerText();
+    check(/models could not be listed/.test(failWords) && /model cache is locked/.test(failWords), `a failed listing says why (${failWords})`);
+    fs.unlinkSync(path.join(path.dirname(process.env.PRISM_PI_BIN), "pi-list-fails"));
+    await msheet.getByRole('button', { name: 'Refresh' }).click();
+    await failed.waitFor({ state: 'detached' });
+    check(await msheet.getByText('swift', { exact: true }).count() === 1, 'the note is gone once the list comes');
     await msheet.getByLabel('Harness', { exact: true }).selectOption('claude');
     // The harness is chosen above the list, so its rows do not repeat it (" · Claude").
     await msheet.getByRole('menuitemradio', { name: /Haiku 5\.5/ }).waitFor();

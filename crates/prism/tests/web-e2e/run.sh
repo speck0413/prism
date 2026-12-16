@@ -42,6 +42,7 @@ chmod +x "$work/bin/claude"
 # (.prism/tmp, the only place its sandbox lets a chat turn write) and answers in one line.
 cat > "$work/bin/pi" <<'SH'
 #!/bin/sh
+if [ "$1" = "--list-models" ] && [ -e "$(dirname "$0")/pi-list-fails" ]; then echo "the model cache is locked" >&2; exit 1; fi
 if [ "$1" = "--list-models" ]; then printf "%s\n" "openai swift 128K 16K yes yes" "anthropic hidden 128K 16K yes yes"; exit 0; fi
 if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
 n=$(( $(cat .prism/tmp/.pi-n 2>/dev/null || echo 0) + 1 )); echo $n > .prism/tmp/.pi-n

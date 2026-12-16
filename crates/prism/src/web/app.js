@@ -1183,10 +1183,20 @@ function activeHarness(c, value) {
   const key = routeOf(c, value);
   return c.harnesses?.includes(key) ? key : c.harnesses?.[0] || '';
 }
+// How each harness's model list stands: loading, or why it could not be listed. The picker says so
+// in words instead of showing a list that is only Auto.
+const listing = {};
 async function queryHarness(c, path, harness, refresh) {
-  const reply = await rpc.call('chat.choices', { path, harness, refresh });
-  c.models = c.models.filter((m) => m.value === 'auto' || m.harness !== harness)
-    .concat(reply.models.filter((m) => m.value !== 'auto' && m.harness === harness));
+  listing[harness] = { loading: true };
+  try {
+    const reply = await rpc.call('chat.choices', { path, harness, refresh });
+    c.models = c.models.filter((m) => m.value === 'auto' || m.harness !== harness)
+      .concat(reply.models.filter((m) => m.value !== 'auto' && m.harness === harness));
+    delete listing[harness];
+  } catch (e) {
+    listing[harness] = { error: e.message || 'the list did not come back' };
+    throw e;
+  }
 }
 // Changing the harness browses its list. Only choosing a model changes the next message.
 function harnessPicker(c, path, current, label, draw) {
@@ -1197,8 +1207,8 @@ function harnessPicker(c, path, current, label, draw) {
     if (!rpc.up) { toast('Reconnecting…'); return; }
     try {
       await queryHarness(c, path, key, refresh);
-      draw();
-    } catch (e) { toast(e.message); }
+    } catch (e) { if (!e.link) toast(e.message); }
+    draw();
   };
   return h('div', { class: 'app-harness' },
     h('select', { class: 'ui-input', 'aria-label': label, onchange: (e) => load(e.target.value, false) },
@@ -1329,6 +1339,9 @@ async function modelSheet() {
       harnessPicker(c, chat.path, harness, 'Harness', (key) => { if (key) harness = key; draw(); }),
       h('div', { class: 'ui-menu-heading' }, 'Model'),
       h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Model' }, list),
+      listing[harness]?.loading ? h('p', { class: 'ui-secondary', 'data-listing': 'loading' }, 'Loading models…') : null,
+      listing[harness]?.error ? h('p', { class: 'ui-secondary app-listing-error', role: 'alert', 'data-listing': 'error' },
+        `${harnessNames[harness] || harness} models could not be listed. ${listing[harness].error}${/[.!]$/.test(listing[harness].error) ? '' : '.'} Press Refresh to try again.`) : null,
       efforts.length ? h('div', { class: 'ui-menu-heading' }, m && m.own ? 'Thinking' : 'Effort') : null,
       efforts.length ? h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Effort' },
         item(effort === null || effort === undefined, 'Default', m && m.own ? 'Its own setting' : c.effort ? `Your setting: ${EFFORT[c.effort] || c.effort}` : null,

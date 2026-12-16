@@ -46,5 +46,8 @@ fn a_busy_first_listing_is_retried_and_an_empty_one_is_not_kept() {
     // Always failing: the reason is in the message.
     script(99, 0);
     let e = list("codex", true).unwrap_err().to_string();
-    assert!(e.contains("Codex could not list its models: model cache is locked"), "{e}");
+    assert!(
+        e.contains("Codex could not list its models: model cache is locked"),
+        "{e}"
+    );
 }
