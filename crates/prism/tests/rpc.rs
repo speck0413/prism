@@ -1496,6 +1496,14 @@ fn a_holder_killed_in_its_first_turn_comes_back_with_its_session() {
             .ok()
             .filter(|s| s.contains("hang"))
     });
+    // The holder writes the message into the record and then notes it as taken; it dies once
+    // both are done (one killed between them leaves the message untaken as well).
+    let taken = t.live_dir(&t.proj(), &id).join("taken");
+    poll("the message noted as taken", || {
+        std::fs::read_to_string(&taken)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
     crash_holder(t.state(&t.proj(), &id)["pid"].as_u64().unwrap());
     // What a crash leaves: the record has the message and no session yet; Claude's transcript
     // has the turn so far.
@@ -3571,7 +3579,9 @@ fn own_program(t: &T) -> std::path::PathBuf {
     at
 }
 
-fn replace_program(t: &T, at: &std::path::Path) {
+/// The copy that [`replace_program`] puts in place, made ahead: copying the program takes long
+/// on a busy machine, and a turn that is meant to be running at the swap must not end meanwhile.
+fn next_program(t: &T) -> std::path::PathBuf {
     let next = t.p("rbin/prism.next");
     std::fs::copy(env!("CARGO_BIN_EXE_prism"), &next).unwrap();
     // A different size, so the new file differs however fast the clock and inodes are reused.
@@ -3580,7 +3590,11 @@ fn replace_program(t: &T, at: &std::path::Path) {
         .open(&next)
         .and_then(|mut f| f.write_all(b"\0"))
         .unwrap();
-    std::fs::rename(&next, at).unwrap();
+    next
+}
+
+fn replace_program(t: &T, at: &std::path::Path) {
+    std::fs::rename(next_program(t), at).unwrap();
 }
 
 #[test]
@@ -3760,17 +3774,28 @@ fn a_busy_holder_finishes_its_turn_before_it_hands_over() {
     wait_event(&t, &id, "topics", |e| e["type"] == "topics");
     std::fs::write(t.p("t/tools.linger"), "").unwrap();
     std::fs::write(t.p("t/pause.linger"), "5").unwrap();
+    let next = next_program(&t);
     r.call(
         "session.send",
         json!({"path": p, "id": id, "text": "linger"}),
     );
     t.wait_status(&t.proj(), &id, "working");
     let before = t.state(&t.proj(), &id);
-    replace_program(&t, &at);
+    std::fs::rename(&next, &at).unwrap();
     // While the turn runs, the same holder is there; its answer comes, then it hands over.
-    std::thread::sleep(Duration::from_millis(2500));
-    assert_eq!(t.state(&t.proj(), &id)["pid"], before["pid"]);
-    t.wait_text(&t.proj(), &id, "done linger");
+    // The pid is read before the answer is looked for: no answer yet at the later look means the
+    // holder was still in its turn at the earlier one.
+    let mut worked = 0;
+    loop {
+        let pid = t.state(&t.proj(), &id)["pid"].clone();
+        if t.texts(&t.proj(), &id).iter().any(|x| x == "done linger") {
+            break;
+        }
+        assert_eq!(pid, before["pid"], "handed over during the turn");
+        worked += 1;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(worked > 0, "the answer was there before the program was swapped");
     poll("the new holder", || {
         (t.state(&t.proj(), &id)["pid"] != before["pid"]).then_some(())
     });
