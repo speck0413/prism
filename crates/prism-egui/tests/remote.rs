@@ -140,13 +140,14 @@ fn a_file_dropped_on_a_remote_chat_is_staged_on_the_host_and_goes_with_the_messa
     // Staged on the host, not on this computer, and no "use the phone app" note.
     assert!(!has(&h, "phone app"));
     let drafts = s.host.proj().join(".prism/uploads");
-    assert!(
+    // The chip shows as the file is read; the host gets it a moment later.
+    wait_until(&mut h, "the draft on the host", |_| {
         std::fs::read_dir(&drafts)
-            .unwrap()
+            .into_iter()
             .flatten()
-            .any(|d| d.path().join("note.txt").is_file()),
-        "no draft under {drafts:?}"
-    );
+            .flatten()
+            .any(|d| d.path().join("note.txt").is_file())
+    });
     type_into(&mut h, "Message", "read it");
     click(&mut h, "Send");
     wait_until(&mut h, "answer", |h| {
