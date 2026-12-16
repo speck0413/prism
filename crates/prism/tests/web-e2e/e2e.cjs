@@ -1700,7 +1700,9 @@ let page;
     ], usage: {
       input_tokens: 1001, cache_read_input_tokens: 98000, cache_creation_input_tokens: 1000,
     } } }) + '\n';
-    for (const word of ['large', 'Continue.']) fs.writeFileSync(`${D}/tools.${word}`, bigPrompt);
+    // Continue sends the stopped request again, behind messages.md's guard_request words.
+    const again = 'Check what is already done before continuing this interrupted request. large';
+    for (const word of ['large', again]) fs.writeFileSync(`${D}/tools.${word}`, bigPrompt);
     for (const action of ['Continue', 'Stop here']) {
       await box.fill('large');
       await box.press('Enter');
@@ -1709,7 +1711,7 @@ let page;
       check(await log.locator('.app-activity[data-status=running]').count() === 0, 'a stopped turn is no longer running');
       await guard.getByRole('button', { name: action, exact: true }).click({ timeout: 20000 });
       await guard.waitFor({ state: 'detached' });
-      if (action === 'Continue') await log.getByText('done Continue.').waitFor({ timeout: 20000 });
+      if (action === 'Continue') await log.getByText(`done ${again}`).waitFor({ timeout: 20000 });
     }
     check(await log.getByText('done large').count() === 0, 'the size guard stopped both original calls');
     fs.unlinkSync(`${D}/ctx`);
