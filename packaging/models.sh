@@ -13,7 +13,8 @@ ms|ppocr/PP-OCRv6_rec_small.onnx|RapidAI/RapidOCR|v3.10.0|onnx/PP-OCRv6/rec/PP-O
 hf|heron/model.safetensors|docling-project/docling-layout-heron|8f39ad3c0b4c58e9c2d2c84a38465abf757272d8|model.safetensors|00333a43451945aaf89db8ca9c0a17e75d1537c17db60fdb91aa95f4c7929e0c
 hf|tableformer/fast/tableformer_fast.safetensors|docling-project/docling-models|2199320848bb9a8a519d22e4b528185a4f9a6f64|model_artifacts/tableformer/fast/tableformer_fast.safetensors|3119563aab5a7c96fda4d621119b63fd8806272b86c30936d15507616422f718
 "
-sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d' ' -f1; }
+# Read from stdin: given a path with a backslash (Windows: D:\a\_temp), sha256sum puts a "\" before the sum.
+sha256() { { sha256sum < "$1" 2>/dev/null || shasum -a 256 < "$1"; } | cut -d' ' -f1; }
 for m in $models; do
   IFS='|' read -r hub place repo rev file sum <<<"$m"
   out=$dest/$place
