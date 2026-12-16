@@ -188,6 +188,7 @@ mod tests {
             tools: vec![],
             skills: vec![],
             mcp: vec![],
+            reported: None,
         }
     }
 

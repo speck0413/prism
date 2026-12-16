@@ -370,6 +370,19 @@ pub struct DispatchRecord {
     pub skills: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
+    /// The session's running totals as the backend reported them with this result (Claude Code
+    /// carries the last process's totals into a resumed one); absent for a call that ended
+    /// without a result and in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<Reported>,
+}
+
+/// A backend's own running totals for a session, before Prism took off what was already counted.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Reported {
+    pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelUsage>,
 }
 
 impl DispatchRecord {
@@ -1032,6 +1045,34 @@ fn diff_totals(previous: &BTreeMap<String, ModelUsage>, done: &Done) -> Done {
     out
 }
 
+/// The running totals the backend reported with its last result for this session, if the log
+/// has them. A resumed Claude Code process starts from what the last process of the session
+/// saved, not from everything the log holds: another chat in the same folder, or a killed
+/// process, makes it start again from nothing.
+fn last_reported(ws: &Workspace, session: &str, backend: &str) -> Option<Reported> {
+    let text = std::fs::read_to_string(ws.dispatches_path()).ok()?;
+    text.lines()
+        .filter(|l| l.contains(session))
+        .filter_map(|l| serde_json::from_str::<DispatchRecord>(l).ok())
+        .filter(|r| r.session_id == session && r.backend == backend)
+        .filter_map(|r| r.reported)
+        .last()
+}
+
+/// Whether `now` holds at least `before` for every model and count: a running total that went
+/// on from `before`, not one that started again.
+fn covers(now: &BTreeMap<String, ModelUsage>, before: &BTreeMap<String, ModelUsage>) -> bool {
+    before.iter().all(|(k, p)| {
+        now.get(k).is_some_and(|m| {
+            m.usage.input_tokens >= p.usage.input_tokens
+                && m.usage.output_tokens >= p.usage.output_tokens
+                && m.usage.cache_read_tokens >= p.usage.cache_read_tokens
+                && m.usage.cache_creation_tokens >= p.usage.cache_creation_tokens
+                && m.cost_usd >= p.cost_usd
+        })
+    })
+}
+
 /// What the dispatch log holds as cost for this session on this backend.
 fn logged_cost(ws: &Workspace, session: &str, backend: &str) -> f64 {
     let Ok(text) = std::fs::read_to_string(ws.dispatches_path()) else {
@@ -1228,16 +1269,23 @@ impl Recorder {
             usage: self.usage,
             ..Done::default()
         };
-        let _ = self.finish(&done);
+        let _ = self.record(&done, false);
     }
 
-    /// What the log already holds for this session, read once: a resumed session reports its
-    /// whole running total in a new process, and what came before is what the log has.
-    fn seed(&mut self, session: &str) {
+    /// What came before in this session, read once from the log: a resumed session reports a
+    /// running total in a new process. With the backend's last reported totals in the log, the
+    /// new process went on from them if its totals cover them, and started from nothing if not;
+    /// an older log without them is summed.
+    fn seed(&mut self, done: &Done) {
         if !self.seeded && self.reported.is_empty() {
             self.seeded = true;
             if self.spec.price.is_none() {
-                self.reported = logged_totals(&self.spec.ws, session, &self.spec.backend);
+                let session = &done.session_id;
+                self.reported = match last_reported(&self.spec.ws, session, &self.spec.backend) {
+                    Some(r) if covers(&done.models, &r.models) => r.models,
+                    Some(_) => BTreeMap::new(),
+                    None => logged_totals(&self.spec.ws, session, &self.spec.backend),
+                };
             }
         }
     }
@@ -1247,15 +1295,18 @@ impl Recorder {
         if done.models.is_empty() {
             return self.cost_only(done);
         }
-        self.seed(&done.session_id);
+        self.seed(done);
         diff_totals(&self.reported, done)
     }
 
-    /// A result with no per-model totals: only the cost can be taken down, by what the log holds.
+    /// A result with no per-model totals: only the cost can be taken down, by what came before.
     fn cost_only(&self, done: &Done) -> Done {
         let mut out = done.clone();
         if self.spec.price.is_none() {
-            let before = logged_cost(&self.spec.ws, &done.session_id, &self.spec.backend);
+            let before = match last_reported(&self.spec.ws, &done.session_id, &self.spec.backend) {
+                Some(r) => r.cost_usd,
+                None => logged_cost(&self.spec.ws, &done.session_id, &self.spec.backend),
+            };
             if done.cost_usd >= before {
                 out.cost_usd = done.cost_usd - before;
             }
@@ -1269,7 +1320,7 @@ impl Recorder {
         if done.models.is_empty() {
             return self.cost_only(done);
         }
-        self.seed(&done.session_id);
+        self.seed(done);
         let out = diff_totals(&self.reported, done);
         self.reported = done.models.clone();
         out
@@ -1277,6 +1328,16 @@ impl Recorder {
 
     /// Write the record for a result and start counting afresh; the record's own totals.
     fn finish(&mut self, done: &Done) -> Result<Done> {
+        self.record(done, true)
+    }
+
+    /// [`Self::finish`]; `result`: the totals are the backend's own report, kept as the next
+    /// process's starting point.
+    fn record(&mut self, done: &Done, result: bool) -> Result<Done> {
+        let reported = (result && self.spec.price.is_none()).then(|| Reported {
+            cost_usd: done.cost_usd,
+            models: done.models.clone(),
+        });
         let turn = self.since_last(done);
         let done = &turn;
         let id = &done.session_id;
@@ -1292,6 +1353,7 @@ impl Recorder {
             tools: self.spec.meta.tools.clone(),
             skills: self.spec.meta.skills.clone(),
             mcp: self.spec.meta.mcp.clone(),
+            reported,
             model: self
                 .model
                 .clone()
@@ -1672,6 +1734,58 @@ echo '{"type":"result","session_id":"s","num_turns":3}'"#;
             .map(|l| serde_json::from_str::<DispatchRecord>(l).unwrap().cost_usd)
             .sum();
         assert!((sum - 0.60).abs() < 1e-9, "{sum}");
+    }
+
+    /// Claude Code carries only the last process's saved totals into a resumed one. Another
+    /// chat in the same folder (or a killed process) breaks that chain, so the new process starts
+    /// from nothing; the one after it starts from what that one saved (F8: a failed call on an
+    /// unknown model reported the last process's four turns as its own, and the next turn again).
+    #[test]
+    fn a_resumed_process_counts_from_what_the_last_process_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = request(tmp.path(), "", Meta::default()).ws.clone();
+        let at = |cost: f64, out: u64| {
+            let m = ModelUsage {
+                usage: Usage {
+                    output_tokens: out,
+                    ..Usage::default()
+                },
+                cost_usd: cost,
+            };
+            Done {
+                session_id: "S1".into(),
+                cost_usd: cost,
+                models: BTreeMap::from([("m".to_string(), m)]),
+                ..Done::default()
+            }
+        };
+        // Processes, each with its results' running totals:
+        // 1: from nothing, two turns; 2: the chain broke, from nothing, two turns;
+        // 3: the failed call (nothing added); 4: one more turn.
+        let processes: [&[(f64, u64)]; 4] = [
+            &[(0.10, 100), (0.25, 250)],
+            &[(0.04, 40), (0.09, 90)],
+            &[(0.09, 90)],
+            &[(0.11, 110)],
+        ];
+        let mut costs = Vec::new();
+        for results in processes {
+            let mut rec = Recorder::new(request(tmp.path(), "", Meta::default()), false);
+            rec.spec.ws = ws.clone();
+            for (cost, out) in results {
+                costs.push(rec.finish(&at(*cost, *out)).unwrap().cost_usd);
+            }
+        }
+        let want = [0.10, 0.15, 0.04, 0.05, 0.0, 0.02];
+        for (c, w) in costs.iter().zip(want) {
+            assert!((c - w).abs() < 1e-9, "{costs:?}");
+        }
+        let text = std::fs::read_to_string(ws.dispatches_path()).unwrap();
+        let sum: f64 = text
+            .lines()
+            .map(|l| serde_json::from_str::<DispatchRecord>(l).unwrap().cost_usd)
+            .sum();
+        assert!((sum - 0.36).abs() < 1e-9, "{sum}");
     }
 
     /// Run `totals` as separate one-shot processes of one resumed session, each reporting the
