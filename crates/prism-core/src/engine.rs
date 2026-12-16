@@ -1518,8 +1518,9 @@ mod tests {
             // SAFETY: signal 0 only asks whether the group has a process.
             unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 }
         };
+        // macOS runners are slow to end and reap a killed group under a full test run: allow 30 s.
         let reaped_or_gone = |c: &mut Child| {
-            let end = Instant::now() + Duration::from_secs(10);
+            let end = Instant::now() + Duration::from_secs(30);
             while Instant::now() < end {
                 if c.try_wait().unwrap().is_some() && !alive(c.id()) {
                     return true;
@@ -1532,7 +1533,25 @@ mod tests {
         let mut agent = start();
         let mut guard = super::guard_child(&agent).unwrap();
         drop(guard.watchdog.stdin.take());
-        assert!(reaped_or_gone(&mut agent), "the agent outlived its program");
+        let pgid = agent.id().to_string();
+        let gone = reaped_or_gone(&mut agent);
+        let left = || {
+            // `ps -A -o pid,pgid,stat,command` reads the same on Linux and macOS.
+            let all = Command::new("ps")
+                .args(["-A", "-o", "pid,pgid,stat,command"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            all.lines()
+                .filter(|l| l.split_whitespace().nth(1) == Some(pgid.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            gone,
+            "the agent outlived its program; its group still holds:\n{}",
+            left()
+        );
         let _ = guard.watchdog.wait();
         // Disarmed (the agent ended and was reaped): nothing is killed.
         let mut agent = start();
