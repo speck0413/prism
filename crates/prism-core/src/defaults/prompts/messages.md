@@ -90,7 +90,8 @@ run_tests_expected: Existing tests changed, and the review found the change foll
 run_tests_changed: The agent changed tests that existed before the run ({{files}}), so a green check would prove nothing. Look at the change, then run again.
 route_start: Starting on {{model}} (the small size), low effort. A failed check goes up one size, in a new session.
 route_start_ask: Starting on {{model}} (the small size), low effort. A check that fails twice stops the run and asks you what next.
-topic_offer: {{tokens}}k carried, {{cache}}: about ${{carry}} to carry on, ${{fresh}} for a new topic. Enter = carry on | n = new topic | p = bring topics of other chats
+topic_offer: This looks like a new subject. {{tokens}}k carried, {{cache}}: about ${{carry}} to carry on, ${{fresh}} for a new topic.
+topic_offer_keys: Enter = carry on | n = new topic | p = bring topics of other chats
 renderer_fallback: OpenGL did not start. Trying wgpu.
 init_created: created {{path}}
 init_ready: Set up {{dir}}
@@ -168,7 +169,8 @@ topic_none: No topics yet.
 topic_header: Topics in this chat:
 topic_row: {{n}}. {{label}} ({{messages}} messages, {{files}} files){{related}}{{here}}
 topic_related: ", linked to {{labels}}"
-topic_route: This looks like "{{label}}" ({{tokens}}k, {{cache}}, about ${{carry}} to carry on there). Enter = go there | c = carry on here | n = new topic | p = bring topics of other chats
+topic_route: This looks like "{{label}}" ({{tokens}}k, {{cache}}, about ${{carry}} to carry on there).
+topic_route_keys: Enter = go there | c = carry on here | n = new topic | p = bring topics of other chats
 topic_save_failed: Prism could not save this chat. Check the disk space and the folder permissions.
 chat_index_rebuilt: Prism could not read this chat's list of topics, so it kept a copy at {{copy}} and made the list again from the topics. Topic names and messages are back; a topic starts a new session with the agent.
 topic_chat_named: This chat is called "{{name}}".

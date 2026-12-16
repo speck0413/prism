@@ -999,6 +999,9 @@ pub struct Reply {
     /// The offer as one line of text, for a front end without a card (`prism chat`); a window
     /// shows [`Topics::card`] instead.
     pub ask: Option<String>,
+    /// The offer's question without the keys that answer it, for a front end with buttons (the
+    /// answers are [`Topics::offer_choices`]).
+    pub question: Option<String>,
     /// Lines a line-mode chat prints and a window leaves out ("[topic: ...]", "This chat is
     /// called ..."): the window shows the topic in its selector and its chat list (C-03).
     pub quiet: Vec<String>,
@@ -1773,6 +1776,18 @@ impl Topics {
         n.checked_sub(1)
     }
 
+    /// The offer's question: alone for buttons, with the keys that answer it (`keys`) for a
+    /// line-mode chat.
+    fn asking(&self, reply: &mut Reply, question: String, keys: &str) {
+        let keys = self.msg(keys, &[]);
+        reply.ask = Some(
+            format!("{} {}", question.trim_end(), keys)
+                .trim()
+                .to_string(),
+        );
+        reply.question = Some(question);
+    }
+
     /// A message the user typed (not a command).
     pub fn message(&mut self, text: &str, at: u64) -> Reply {
         let mut r = self.message_inner(text, at);
@@ -1858,7 +1873,7 @@ impl Topics {
                 },
                 &[],
             );
-            reply.ask = Some(self.msg(
+            let question = self.msg(
                 "topic_route",
                 &[
                     ("label", &target.label),
@@ -1866,7 +1881,8 @@ impl Topics {
                     ("cache", &cache),
                     ("carry", &usd(carry_cost(&self.cfg, target.tokens, warm))),
                 ],
-            ));
+            );
+            self.asking(&mut reply, question, "topic_route_keys");
             self.pending = Some(Pending::Route {
                 text: text.to_string(),
                 target: target.id,
@@ -1886,7 +1902,7 @@ impl Topics {
                     },
                     &[],
                 );
-                reply.ask = Some(self.msg(
+                let question = self.msg(
                     "topic_offer",
                     &[
                         ("tokens", &k(thread.tokens)),
@@ -1894,7 +1910,8 @@ impl Topics {
                         ("carry", &usd(carry_cost(&self.cfg, thread.tokens, warm))),
                         ("fresh", &usd(fresh_cost(&self.cfg))),
                     ],
-                ));
+                );
+                self.asking(&mut reply, question, "topic_offer_keys");
                 self.pending = Some(Pending::Offer(text.to_string()));
                 return reply;
             }

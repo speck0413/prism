@@ -1141,6 +1141,7 @@ impl Routed {
             code_turn: None,
             gates_asked: None,
             rule_asked: None,
+            offer_asked: None,
             cid: None,
             replay: std::collections::VecDeque::new(),
             replay_asked: None,
@@ -1385,6 +1386,8 @@ struct Worker {
     gates_asked: Option<(String, prism_core::checkpoint::GateCopy)>,
     /// The card that asks to keep a rule the agent proposed: its id and the rule.
     rule_asked: Option<(String, String)>,
+    /// The card of the topic offer (its id) while a message waits for its answer.
+    offer_asked: Option<String>,
     /// The sender's id of the message being handled.
     cid: Option<String>,
     /// The person's later messages an Edit or Resend sends again, oldest first.
@@ -1491,6 +1494,10 @@ fn tool_line(name: &str, input: &serde_json::Value) -> String {
         s
     }
 }
+
+/// The key of the offer's card for what Enter does in a line-mode chat (its answer is an empty
+/// line).
+const OFFER_ENTER: &str = "enter";
 
 /// The files an Undo put back, as the project names them; a long list is cut with a count.
 fn undone_list(ws: &Workspace, files: &[String]) -> String {
@@ -2267,7 +2274,8 @@ impl Worker {
             self.note("Wait until the answer is finished, then try again.");
             return true;
         }
-        let reply = if t.waiting() {
+        let waiting = t.waiting();
+        let reply = if waiting {
             t.answer(line)
         } else if line.starts_with('/') {
             t.command(line)
@@ -2277,6 +2285,18 @@ impl Worker {
         let Some(r) = reply else {
             return false;
         };
+        // Typed instead of a button: the card is answered.
+        if let Some(id) = self.offer_asked.take().filter(|_| waiting) {
+            let key = if line.trim().is_empty() {
+                OFFER_ENTER
+            } else {
+                line.trim()
+            };
+            self.cx.emit(&Event::Answered {
+                id,
+                key: key.to_string(),
+            });
+        }
         let edited = is_edit_command(line);
         self.topics_apply(r);
         if edited {
@@ -2328,7 +2348,7 @@ impl Worker {
             self.note(reply.say.join("\n"));
         }
         if let Some(ask) = &reply.ask {
-            self.note(ask.clone());
+            self.offer_card(ask, reply.question.as_deref());
         }
         if let Some(sw) = &reply.switch {
             self.switch(match sw {
@@ -2353,6 +2373,57 @@ impl Worker {
         }
         if let Some(again) = reply.again {
             self.chat_line(&again);
+        }
+    }
+
+    /// The topic offer as a card with a button for each answer (what Enter, n and p do in a
+    /// line-mode chat); a note when it has no choices.
+    fn offer_card(&mut self, ask: &str, question: Option<&str>) {
+        let choices = self
+            .chat
+            .as_ref()
+            .and_then(|c| c.topics.as_ref())
+            .and_then(|t| t.offer_choices())
+            .filter(|c| !c.is_empty());
+        let Some(choices) = choices else {
+            return self.note(ask.to_string());
+        };
+        let choices: Vec<(&str, String)> = choices
+            .iter()
+            .map(|(k, label)| {
+                (
+                    if k.is_empty() {
+                        OFFER_ENTER
+                    } else {
+                        k.as_str()
+                    },
+                    label.clone(),
+                )
+            })
+            .collect();
+        let text = question.unwrap_or(ask).to_string();
+        let id = self.ask_card("topic", text, &choices, None);
+        self.offer_asked = Some(id);
+    }
+
+    /// The topic offer's card was answered (`key` as the card has it).
+    fn offer_answer(&mut self, key: &str) {
+        let Some(id) = self.offer_asked.take() else {
+            return;
+        };
+        self.cx.emit(&Event::Answered {
+            id,
+            key: key.to_string(),
+        });
+        let line = if key == OFFER_ENTER { "" } else { key };
+        let reply = self
+            .chat
+            .as_mut()
+            .and_then(|c| c.topics.as_mut())
+            .filter(|t| t.waiting())
+            .and_then(|t| t.answer(line));
+        if let Some(r) = reply {
+            self.topics_apply(r);
         }
     }
 
@@ -2739,6 +2810,9 @@ impl Worker {
         }
         if self.fallback.as_ref().is_some_and(|f| f.id == id) {
             return self.fallback_answer(key);
+        }
+        if self.offer_asked.as_deref() == Some(id) {
+            return self.offer_answer(key);
         }
         if self.rewind_asked.as_ref().is_some_and(|(r, _, _)| r == id) {
             let Some((id, n, text)) = self.rewind_asked.take() else {
@@ -4741,6 +4815,60 @@ mod tests {
         let events = std::fs::read_to_string(holder.cx.paths.events()).unwrap();
         let last: serde_json::Value = serde_json::from_str(events.lines().last().unwrap()).unwrap();
         assert_eq!(last["event"]["card"]["current"], "let us research TVs");
+    }
+
+    /// F9: the topic offer reaches every viewer as a card with a button per answer (what Enter, n
+    /// and p do in a line-mode chat), and a button answers it.
+    #[test]
+    fn the_topic_offer_is_a_card_with_buttons_that_answer_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (holder, mut worker, _) = paused_chat(dir.path());
+        let t = worker.chat.as_mut().unwrap().topics.as_mut().unwrap();
+        t.message("let us research TVs", 1);
+        t.turn_done("one", 50000, &[], "answer", 2);
+        let reply = t.message("which audio mixer works with surround sound", 3);
+        assert!(reply.ask.as_deref().is_some_and(|a| a.contains("Enter =")));
+        worker.topics_apply(reply);
+        let events = || -> Vec<serde_json::Value> {
+            std::fs::read_to_string(holder.cx.paths.events())
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].clone())
+                .collect()
+        };
+        let all = events();
+        let ask = all
+            .iter()
+            .find(|e| e["type"] == "ask")
+            .unwrap_or_else(|| panic!("{all:?}"));
+        let keys: Vec<&str> = ask["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["enter", "n", "p"]);
+        let text = ask["text"].as_str().unwrap();
+        assert!(
+            !text.contains("Enter =") && text.contains("carried"),
+            "{text}"
+        );
+        assert!(!all
+            .iter()
+            .any(|e| e["type"] == "note" && e["text"].as_str().unwrap_or("").contains("Enter =")));
+        let id = ask["id"].as_str().unwrap().to_string();
+        worker.choose(&id, "p");
+        let all = events();
+        assert!(
+            all.iter()
+                .any(|e| e["type"] == "answered" && e["id"] == id.as_str() && e["key"] == "p"),
+            "{all:?}"
+        );
+        // `p` went to the offer (no other chat to bring: a new topic straight away).
+        let t = worker.chat.as_ref().unwrap().topics.as_ref().unwrap();
+        assert!(t.offer_choices().is_none_or(|c| c.is_empty()));
+        assert_eq!(t.index.threads.len(), 2);
+        assert!(worker.offer_asked.is_none());
     }
 
     #[test]

@@ -851,6 +851,12 @@ impl App {
                 c.busy = false;
                 c.running = false;
                 // A host's question with choices is a card to answer here; without any it is a note.
+                // The topic offer of a chat of this window: its question as a note, its answers
+                // in the topic bar.
+                if !remote && id.starts_with("topic-") {
+                    c.notice(text, false);
+                    return;
+                }
                 if remote && !id.starts_with("guard-") && choices.is_empty() {
                     c.notice(text, false);
                 } else {
