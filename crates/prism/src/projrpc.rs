@@ -1,6 +1,10 @@
 //! Adding and removing projects from a client, and the folder browser it picks them with. The
 //! browser lists folders only, and only inside the user's home and the roots the server was
-//! started with (`prism web --root`). Removing a project takes it off the list, never off disk.
+//! started with (`prism web --root`). Removing a project takes it off the list; the folder stays
+//! as it is unless the person picks the trash or deleting it for good.
+//!
+//! A folder put on the list is set up for Prism at once (the same as `prism init`); one listed
+//! before that is set up the first time it is used ([`auto_setup`]).
 //!
 //! The web page lists the projects under its root by itself; `web-projects.json` in the state
 //! folder holds the ones added from outside the root and the ones taken off the list.
@@ -215,9 +219,80 @@ fn crumbs(here: &Path, ok: &[PathBuf]) -> Vec<Value> {
     out
 }
 
-/// Put a folder on the list of projects (it need not be set up yet; `init` does that).
+/// Set a folder up for Prism when neither it nor a folder above it is (the full `prism init`), and
+/// give an older `.prism/` its `.gitignore`. The plain sentence why, when it cannot be.
+pub fn set_up(dir: &Path) -> Result<(), String> {
+    if let Ok(ws) = Workspace::find(dir) {
+        let _ = prism_core::init::ensure_gitignore(&ws);
+        return Ok(());
+    }
+    prism_core::init::init(dir)
+        .map(|_| prism_core::registry::record_local(dir))
+        .map_err(|e| setup_failure(&e))
+}
+
+/// [`set_up`] for a folder a person put on the list: it becomes a project of its own, even inside
+/// a folder that is set up already.
+fn set_up_here(dir: &Path) -> Result<(), String> {
+    if dir.join(".prism").is_dir() {
+        return set_up(dir);
+    }
+    prism_core::init::init(dir)
+        .map(|_| prism_core::registry::record_local(dir))
+        .map_err(|e| setup_failure(&e))
+}
+
+fn setup_failure(e: &anyhow::Error) -> String {
+    let io = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>());
+    match io.map(std::io::Error::kind) {
+        Some(std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
+            "Prism can't write in this folder, so it couldn't set it up.".to_string()
+        }
+        _ => format!("Prism couldn't set up this folder: {e:#}"),
+    }
+}
+
+/// The real root of every project the page lists: the registered local projects and the ones
+/// added from the page, less the ones taken off the list.
+pub fn listed_roots() -> Vec<PathBuf> {
+    let listed = Listed::load();
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let hidden: Vec<PathBuf> = listed.hidden.iter().map(|h| real(Path::new(h))).collect();
+    Registry::user()
+        .list()
+        .into_iter()
+        .filter(|e| !e.is_remote())
+        .map(|e| e.path)
+        .chain(listed.added.iter().cloned())
+        .map(|p| real(Path::new(&p)))
+        .filter(|p| !hidden.contains(p))
+        .collect()
+}
+
+/// The workspace of `dir`, setting it up first when it is a listed project inside the shared
+/// folders that has no `.prism/` yet (added before projects were set up when added). Anything
+/// else not set up: the sentence that says so.
+pub fn auto_setup(dir: &Path, roots: &[PathBuf]) -> Result<Workspace, String> {
+    if let Ok(ws) = Workspace::find(dir) {
+        let _ = prism_core::init::ensure_gitignore(&ws);
+        return Ok(ws);
+    }
+    let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let shared = allowed(roots).iter().any(|a| real.starts_with(a));
+    if !shared || !listed_roots().contains(&real) {
+        return Err(format!(
+            "{} has no .prism/ yet; run init for it first",
+            dir.display()
+        ));
+    }
+    set_up(&real)?;
+    Workspace::find(&real).map_err(|e| format!("{e:#}"))
+}
+
+/// Put a folder on the list of projects, setting it up for Prism.
 pub fn add(path: &str, roots: &[PathBuf]) -> Res {
     let p = inside(path, &allowed(roots))?;
+    let setup_error = set_up_here(&p).err();
     let shown = p.display().to_string();
     let mut notes: Vec<String> = Vec::new();
     let fail = |e: anyhow::Error| err(ErrorKind::Internal, format!("{e:#}"));
@@ -241,19 +316,82 @@ pub fn add(path: &str, roots: &[PathBuf]) -> Res {
     Ok(json!({
         "path": shown,
         "name": Entry::local(shown.clone()).name(),
-        "initialised": p.join(".prism/prism.toml").is_file(),
+        "initialised": setup_error.is_none(),
+        "setup_error": setup_error,
         "note": notes.join(" "),
     }))
 }
 
-/// Take a project off the list; nothing on disk changes.
-pub fn remove(path: &str) -> Res {
+/// What happens to a removed project's folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Folder {
+    Keep,
+    Trash,
+    Delete,
+}
+
+impl Folder {
+    pub fn parse(word: Option<&str>) -> Result<Self, RpcError> {
+        match word.unwrap_or("keep") {
+            "keep" | "" => Ok(Folder::Keep),
+            "trash" => Ok(Folder::Trash),
+            "delete" => Ok(Folder::Delete),
+            _ => Err(err(
+                ErrorKind::BadParams,
+                "`folder` is keep, trash or delete",
+            )),
+        }
+    }
+}
+
+/// Take a project off the list. With `Keep` nothing on disk changes; `Trash` and `Delete` act
+/// only on a folder inside the shared folders (the same check as adding one), never on the home
+/// folder or a shared root itself, nor on a folder that holds another listed project. `stop`
+/// ends the project's chats first.
+pub fn remove(path: &str, folder: Folder, roots: &[PathBuf], stop: impl Fn(&Path)) -> Res {
     let p = wire::expand_path(path, wire::home_dir().as_deref())?;
+    let gone = if folder == Folder::Keep {
+        None
+    } else {
+        let ok = allowed(roots);
+        let c = inside(path, &ok)?;
+        if ok.iter().any(|a| a.starts_with(&c)) {
+            return Err(err(
+                ErrorKind::BadPath,
+                "That is your home folder (or holds it), so it can't be moved or deleted from here.",
+            ));
+        }
+        if let Some(o) = listed_roots()
+            .iter()
+            .find(|o| **o != c && o.starts_with(&c))
+        {
+            return Err(err(
+                ErrorKind::BadPath,
+                format!(
+                    "This folder holds another project ({}), so it can't be moved or deleted from here.",
+                    name_of(o)
+                ),
+            ));
+        }
+        stop(&c);
+        Some(c)
+    };
     let shown = p
         .canonicalize()
         .unwrap_or_else(|_| p.clone())
         .display()
         .to_string();
+    if let Some(c) = &gone {
+        match folder {
+            Folder::Trash => trash(c)?,
+            _ => std::fs::remove_dir_all(c).map_err(|e| {
+                err(
+                    ErrorKind::BadPath,
+                    format!("The folder couldn't be deleted: {e}"),
+                )
+            })?,
+        }
+    }
     let was = Registry::user()
         .forget_path(&p.display().to_string())
         .map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?
@@ -270,7 +408,123 @@ pub fn remove(path: &str) -> Res {
     })
     .map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
     let was = was || dropped;
-    Ok(json!({ "removed": was }))
+    Ok(json!({ "removed": was, "folder": match folder {
+        Folder::Keep => "kept", Folder::Trash => "trashed", Folder::Delete => "deleted" } }))
+}
+
+/// The home trash of the freedesktop.org Trash spec: `$XDG_DATA_HOME/Trash` (else
+/// `~/.local/share/Trash`); on macOS `~/.Trash`.
+fn trash_dir() -> Option<PathBuf> {
+    let home = wire::home_dir()?;
+    if cfg!(target_os = "macos") {
+        return Some(home.join(".Trash"));
+    }
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    Some(data.join("Trash"))
+}
+
+/// A path as the Trash spec writes it in `Path=`: bytes outside the unreserved set and `/` are
+/// %-escaped.
+fn trash_escape(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Move `dir` to the trash: on Linux and the BSDs with its `.trashinfo` (so the desktop's trash
+/// can put it back), on macOS into `~/.Trash`. Windows has no simple way: refused in words.
+fn trash(dir: &Path) -> Result<(), RpcError> {
+    if cfg!(windows) {
+        return Err(err(
+            ErrorKind::BadParams,
+            "Moving a folder to the Recycle Bin isn't possible from here on Windows. Leave the folder or delete it.",
+        ));
+    }
+    let failed = |e: std::io::Error| {
+        err(
+            ErrorKind::BadPath,
+            format!("The folder couldn't be moved to the trash: {e}"),
+        )
+    };
+    let root =
+        trash_dir().ok_or_else(|| err(ErrorKind::BadPath, "no home folder is known here"))?;
+    let mac = cfg!(target_os = "macos");
+    let files = if mac {
+        root.clone()
+    } else {
+        root.join("files")
+    };
+    let info = root.join("info");
+    std::fs::create_dir_all(&files).map_err(failed)?;
+    if !mac {
+        std::fs::create_dir_all(&info).map_err(failed)?;
+    }
+    let base = name_of(dir);
+    let now = prism_core::text::local_iso(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    );
+    for n in 1..1000 {
+        let name = if n == 1 {
+            base.clone()
+        } else {
+            format!("{base}.{n}")
+        };
+        let to = files.join(&name);
+        if to.symlink_metadata().is_ok() {
+            continue;
+        }
+        let note = info.join(format!("{name}.trashinfo"));
+        if !mac {
+            use std::io::Write as _;
+            // Made first and only if new: the spec's way of claiming the name.
+            let mut f = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&note)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(failed(e)),
+            };
+            let text = format!(
+                "[Trash Info]\nPath={}\nDeletionDate={}\n",
+                trash_escape(dir),
+                &now[..now.len().min(19)]
+            );
+            f.write_all(text.as_bytes()).map_err(failed)?;
+        }
+        return match std::fs::rename(dir, &to) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&note);
+                if e.raw_os_error() == Some(18) {
+                    // EXDEV: the folder is on another drive than the trash.
+                    Err(err(
+                        ErrorKind::BadPath,
+                        "This folder is on another drive than the trash, so it can't be moved there. Leave it or delete it.",
+                    ))
+                } else {
+                    Err(failed(e))
+                }
+            }
+        };
+    }
+    Err(err(
+        ErrorKind::BadPath,
+        "The trash has too many folders of this name.",
+    ))
 }
 
 /// Where likely projects are looked for and a clone goes: the server's roots, else the usual

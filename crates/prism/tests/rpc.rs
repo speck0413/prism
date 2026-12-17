@@ -479,14 +479,15 @@ fn errors_are_typed() {
 
     let bare = t.p("rhome/bare");
     std::fs::create_dir_all(&bare).unwrap();
-    for method in [
-        "status",
-        "sessions",
-        "session.start",
-        "run",
-        "logs",
-        "context",
-    ] {
+    // Not on the list: nothing is set up by itself; status says so instead of failing.
+    let st = r.call("status", json!({"path": bare.display().to_string()}));
+    assert_eq!(st["setup"], false, "{st}");
+    assert!(
+        st["setup_error"].as_str().unwrap().contains(".prism"),
+        "{st}"
+    );
+    assert!(!bare.join(".prism").exists());
+    for method in ["sessions", "session.start", "run", "logs", "context"] {
         let (kind, _) = r.fail(
             method,
             json!({"path": bare.display().to_string(), "args": ["x"]}),
@@ -2804,9 +2805,10 @@ fn the_folder_browser_lists_folders_in_the_home_folder_only() {
     assert_eq!(kind, "bad_path", "outside home");
     let (kind, _) = r.fail("fs.dirs", json!({"path": "~/shop/../.."}));
     assert_eq!(kind, "bad_path", "no way out with ..");
-    // Add a folder that is not set up, set it up, take it off the list (it stays on disk).
+    // Add a folder: it is set up at once; take it off the list later (it stays on disk).
     let a = r.call("projects.add", json!({"path": "~/shop"}));
-    assert_eq!(a["initialised"], false);
+    assert_eq!(a["initialised"], true);
+    assert!(home.join("shop/.prism/prism.toml").is_file());
     assert_eq!(a["name"], "shop");
     let listed = std::fs::read_to_string(t.p("state/web-projects.json")).unwrap();
     assert!(listed.contains("shop"), "{listed}");
@@ -2823,7 +2825,7 @@ fn the_folder_browser_lists_folders_in_the_home_folder_only() {
         json!({"parent": "~/shop", "name": "fresh"}),
     );
     assert_eq!(n["name"], "fresh");
-    assert_eq!(n["initialised"], false);
+    assert_eq!(n["initialised"], true);
     assert!(home.join("shop/fresh/.git").exists(), "git init ran");
     let listed = std::fs::read_to_string(t.p("state/web-projects.json")).unwrap();
     assert!(listed.contains("fresh"), "{listed}");
@@ -2884,10 +2886,8 @@ fn the_folder_browser_lists_folders_in_the_home_folder_only() {
     );
     let (kind, _) = r.fail("projects.kind", json!({"path": "~/shop/talk", "kind": "x"}));
     assert_eq!(kind, "bad_params");
-    let (kind, _) = r.fail(
-        "projects.kind",
-        json!({"path": "~/shop/fresh", "kind": "chat"}),
-    );
+    std::fs::create_dir_all(home.join("plain")).unwrap();
+    let (kind, _) = r.fail("projects.kind", json!({"path": "~/plain", "kind": "chat"}));
     assert_eq!(kind, "not_initialised");
     let (kind, _) = r.fail(
         "projects.create",
@@ -2913,6 +2913,159 @@ fn the_folder_browser_lists_folders_in_the_home_folder_only() {
         "only the two projects made above: {added:?}"
     );
     assert_eq!(listed["hidden"].as_array().unwrap().len(), 1);
+    r.close();
+}
+
+/// The lines of `git status --porcelain` in `dir`.
+fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+    let o = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "git {args:?}: {o:?}");
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn a_listed_folder_is_set_up_by_itself_and_keeps_prism_out_of_git() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let home = t.p("rhome");
+    let repo = home.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-q"]);
+    let a = r.call("projects.add", json!({"path": "~/repo"}));
+    assert_eq!(a["initialised"], true, "{a}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join(".prism/.gitignore")).unwrap(),
+        prism_core::init::GITIGNORE
+    );
+    // A chat in it: nothing of .prism/ but its .gitignore shows in git.
+    let p = repo.display().to_string();
+    let id = r.call("session.start", json!({"path": p}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "hi"}));
+    t.wait_text(&repo, &id, "echo hi");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    let status = git_in(&repo, &["status", "--porcelain", "--untracked-files=all"]);
+    assert_eq!(status.trim(), "?? .prism/.gitignore", "{status}");
+
+    // Listed before projects were set up when added: set up the first time it is used.
+    std::fs::remove_dir_all(repo.join(".prism")).unwrap();
+    assert_eq!(r.call("status", json!({"path": p}))["setup"], true);
+    assert!(repo.join(".prism/prism.toml").is_file());
+    // An older .prism/ without a .gitignore gets one when it is opened; a person's own is kept.
+    std::fs::remove_file(repo.join(".prism/.gitignore")).unwrap();
+    r.call("sessions", json!({"path": p}));
+    assert!(repo.join(".prism/.gitignore").is_file());
+    std::fs::write(repo.join(".prism/.gitignore"), "mine/\n").unwrap();
+    r.call("sessions", json!({"path": p}));
+    assert_eq!(
+        std::fs::read_to_string(repo.join(".prism/.gitignore")).unwrap(),
+        "mine/\n"
+    );
+
+    // A folder Prism cannot write in: listed, not set up, and status says why in words.
+    use std::os::unix::fs::PermissionsExt;
+    let ro = home.join("locked");
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(ro.join("probe"), "").is_err() {
+        let a = r.call("projects.add", json!({"path": "~/locked"}));
+        assert_eq!(a["initialised"], false, "{a}");
+        let why = a["setup_error"].as_str().unwrap();
+        assert!(why.contains("can't write in this folder"), "{why}");
+        let st = r.call("status", json!({"path": "~/locked"}));
+        assert_eq!(st["setup"], false);
+        assert_eq!(st["setup_error"], why);
+        let (kind, msg) = r.fail("sessions", json!({"path": "~/locked"}));
+        assert_eq!((kind.as_str(), msg.as_str()), ("not_initialised", why));
+    }
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    r.close();
+}
+
+#[test]
+fn removing_a_project_keeps_trashes_or_deletes_its_folder() {
+    let mut t = T::new();
+    let data = t.p("rhome/.local/share");
+    t.extra_env
+        .push(("XDG_DATA_HOME".into(), data.display().to_string()));
+    let mut r = Rpc::open(&t);
+    let home = t.p("rhome");
+    for d in ["keep", "bin1", "gone", "outer/inner"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+        r.call("projects.add", json!({"path": format!("~/{d}")}));
+    }
+    std::fs::write(home.join("gone/notes.txt"), "x").unwrap();
+    // Keep (the default): off the list, on disk as it was.
+    let k = r.call("projects.remove", json!({"path": "~/keep"}));
+    assert_eq!(
+        (k["removed"].as_bool(), k["folder"].as_str()),
+        (Some(true), Some("kept"))
+    );
+    assert!(home.join("keep/.prism").is_dir());
+    // Trash: the folder and its .trashinfo in the home trash.
+    let b = r.call(
+        "projects.remove",
+        json!({"path": "~/bin1", "folder": "trash"}),
+    );
+    assert_eq!(b["folder"], "trashed");
+    assert!(!home.join("bin1").exists());
+    assert!(data.join("Trash/files/bin1/.prism").is_dir());
+    let info = std::fs::read_to_string(data.join("Trash/info/bin1.trashinfo")).unwrap();
+    let real = home.canonicalize().unwrap().join("bin1");
+    assert!(info.starts_with("[Trash Info]\nPath="), "{info}");
+    assert!(
+        info.contains(&format!("Path={}\n", real.display())),
+        "{info}"
+    );
+    assert!(info.contains("DeletionDate=2"), "{info}");
+    // A second one of the same name gets its own name.
+    std::fs::create_dir_all(home.join("bin1")).unwrap();
+    r.call(
+        "projects.remove",
+        json!({"path": "~/bin1", "folder": "trash"}),
+    );
+    assert!(data.join("Trash/files/bin1.2").is_dir());
+    assert!(data.join("Trash/info/bin1.2.trashinfo").is_file());
+    // Delete: gone for good.
+    let g = r.call(
+        "projects.remove",
+        json!({"path": "~/gone", "folder": "delete"}),
+    );
+    assert_eq!(g["folder"], "deleted");
+    assert!(!home.join("gone").exists());
+    // Refused, in words: the home folder, a folder holding another project, outside home.
+    for (path, words) in [
+        ("~", "home folder"),
+        ("~/outer", "holds another project (inner)"),
+    ] {
+        for how in ["trash", "delete"] {
+            let (kind, msg) = r.fail("projects.remove", json!({"path": path, "folder": how}));
+            assert_eq!(kind, "bad_path", "{path} {how}");
+            assert!(msg.contains(words), "{msg}");
+        }
+    }
+    assert!(home.join("outer/inner/.prism").is_dir());
+    let outside = t.p("ws").display().to_string();
+    let (kind, _) = r.fail(
+        "projects.remove",
+        json!({"path": outside, "folder": "delete"}),
+    );
+    assert_eq!(kind, "bad_path");
+    assert!(t.p("ws/.prism").is_dir());
+    let (kind, _) = r.fail(
+        "projects.remove",
+        json!({"path": "~/outer", "folder": "burn"}),
+    );
+    assert_eq!(kind, "bad_params");
     r.close();
 }
 

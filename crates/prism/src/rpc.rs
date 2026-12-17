@@ -153,18 +153,12 @@ impl Call {
         Ok(dir)
     }
 
-    /// The workspace at or above `path`.
+    /// The workspace at or above `path`. A listed project with no `.prism/` yet is set up here,
+    /// the first time it is used; when that fails, the error says why in plain words.
     fn ws(&self) -> Result<Workspace, RpcError> {
         let dir = self.dir()?;
-        let ws = Workspace::find(&dir).map_err(|_| {
-            err(
-                ErrorKind::NotInitialised,
-                format!(
-                    "{} has no .prism/ yet; run init for it first",
-                    dir.display()
-                ),
-            )
-        })?;
+        let ws = projrpc::auto_setup(&dir, &self.shared.roots)
+            .map_err(|why| err(ErrorKind::NotInitialised, why))?;
         prism_core::registry::record_local(&ws.root);
         Ok(ws)
     }
@@ -571,7 +565,23 @@ fn init(c: &Call) -> Res {
 }
 
 fn status(c: &Call) -> Res {
-    let ws = c.ws()?;
+    let ws = match c.ws() {
+        Ok(ws) => ws,
+        // Not set up (and it could not be): the folder's summary, saying so and why.
+        Err(e) if e.kind == ErrorKind::NotInitialised => {
+            let dir = c.dir()?;
+            let summary = dashboard::summary_with(
+                &Entry::local(dir.display().to_string()),
+                &DashContext::default(),
+            );
+            let mut v = serde_json::to_value(summary).map_err(internal)?;
+            v["kind"] = json!("app");
+            v["setup"] = json!(false);
+            v["setup_error"] = json!(e.message);
+            return Ok(v);
+        }
+        Err(e) => return Err(e),
+    };
     let signed_in = if needs_claude(&ws) {
         let info = claude_info(Some(&ws));
         info.version
@@ -588,6 +598,18 @@ fn status(c: &Call) -> Res {
     let mut v = serde_json::to_value(summary).map_err(internal)?;
     let chat = prism_core::config::Config::load(&ws).is_ok_and(|cfg| cfg.project.is_chat());
     v["kind"] = json!(if chat { "chat" } else { "app" });
+    v["setup"] = json!(true);
+    // A folder of repos that is not one itself: builds, runs and Changes work per repo.
+    let inner = prism_core::gitguard::inner_repos(&ws.root);
+    if !inner.is_empty() {
+        v["inner_repos"] = inner
+            .iter()
+            .map(|p| {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                json!({ "name": name, "path": p.display().to_string() })
+            })
+            .collect();
+    }
     Ok(v)
 }
 
@@ -2421,7 +2443,17 @@ fn projects_kind(c: &Call) -> Res {
 }
 
 fn projects_remove(c: &Call) -> Res {
-    projrpc::remove(c.str("path")?)
+    let folder = projrpc::Folder::parse(c.opt_str("folder")?)?;
+    projrpc::remove(c.str("path")?, folder, &c.shared.roots, |dir| {
+        // The project's chats end first, so nothing writes into a folder going away.
+        if let Some(ws) = Workspace::find(dir).ok().filter(|w| w.root == dir) {
+            for st in detached::list(&ws) {
+                if !st.status.is_over() {
+                    let _ = sessions::stop_in(&ws, &st.id);
+                }
+            }
+        }
+    })
 }
 
 fn projects_likely(c: &Call) -> Res {

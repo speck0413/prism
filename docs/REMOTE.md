@@ -91,7 +91,7 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 |---|---|---|
 | `hello` | `protocol`?, `path`?, `signin`? (default true) | `{protocol, version, os, arch, prism_path, claude:{path,version,error}, loggedIn}` |
 | `init` | `path` | `{created:[...], already_initialised}` |
-| `status` | `path` | the dashboard `Summary` of that workspace (name, state, needs_you_reason, task, tasks_done/total, cost_today_usd, context_pct, colour, ...) |
+| `status` | `path` | the dashboard `Summary` of that workspace (name, state, needs_you_reason, task, tasks_done/total, cost_today_usd, context_pct, colour, ...), plus `kind` and `setup` (true when the folder has `.prism/`; false with `setup_error`, a plain sentence, when it is not set up and could not be) |
 | `sessions` | `path` | `{sessions:[{id,status,stale,heartbeat_age,started,model,task,viewers,chat}]}`, newest first; `viewers` is how many attach streams look at the session now |
 | `session.start` | `path`, `model`?, `effort`?, `task`?, `mode`? (`auto`, `chat`, `code`), `routed`?, `chat`? (`new` or a saved chat's id) | `{id}` (a detached holder; needs claude installed and signed in). With a `mode` the holder routes every message like a chat on this machine does. With `chat` it is that saved chat: its topics and slash commands work as in the chat windows (`note` and `topics` events), and on reopening it replays the current topic |
 | `session.model` | `path`, `id`, `model` (`auto`, a family or a model of your own), `effort`? | `{ok}`: from the next message on; `session_ended` when the holder is gone |
@@ -141,8 +141,8 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 | `cards.ask` | `path`, `plan`, `kind` (`why`, `add`, `split`), `card`?, `area`?, `text`? | `{text, cards}`: the interviewer's answer and, for `add` and `split`, the cards it proposes; nothing in the plan changes |
 | `build.start` | `path`, `plan` | `{started}`: builds the finished plan card by card on the host; it goes on when the client goes; follow it with `plan.get` |
 | `build.stop` | `path`, `plan`, `now`? | `{stopping}`: after the card that runs, or (`now`) at once |
-| `projects.add` | `path` (a folder in the host's home folder or the server's root) | `{path, name, initialised}`: the folder is on the web app's list (and in the registry); `initialised` false means it needs `init` |
-| `projects.remove` | `path` | `{removed}`: off the list; the folder is not touched |
+| `projects.add` | `path` (a folder in the host's home folder or the server's root) | `{path, name, initialised, setup_error}`: the folder is on the web app's list (and in the registry) and set up for Prism (as `init`); `initialised` false with `setup_error` when it could not be |
+| `projects.remove` | `path`, `folder?` (`keep` default, `trash`, `delete`) | `{removed, folder}`: off the list; `keep` leaves the folder alone, `trash` moves it to the home trash (freedesktop.org spec, `~/.Trash` on macOS, refused on Windows), `delete` removes it. Trash and delete stop the project's chats first and refuse the home folder, a shared root and a folder that holds another listed project |
 | `projects.likely` | | `{projects:[{name,path,git,prism,plan}], root}`: folders right under the server's roots (else `~/projects`, `~/Documents/projects`, `~/src`, `~/code` and the home folder) that hold `.git` or `.prism` |
 | `projects.clone` | `url` (`https://`, `ssh://` or `git@host:path`) | as `projects.add`: the repository is cloned into the first of those folders and put on the list |
 | `fs.dirs` | `path`? (default the home folder) | `{path, name, parent, prism, dirs:[{name,path,prism}], cut, roots:[{name,path}]}`: the folders in a folder (no files, no hidden folders), for a folder browser; only inside the home folder and the server's root, else `bad_path` |
@@ -188,7 +188,7 @@ A failed request has `error: {code, message, data:{type}}`; `type` is one of:
 
 | type | meaning |
 |---|---|
-| `not_initialised` | the folder has no `.prism/` (use `init`) |
+| `not_initialised` | the folder has no `.prism/` (use `init`). A listed project is set up the first time a method needs it; this error then says why that failed |
 | `claude_missing` | claude was not found or does not run on the host |
 | `not_signed_in` | claude is not signed in; sign in on the host yourself |
 | `bad_path` | the path is empty, relative, or not a directory on the host |
