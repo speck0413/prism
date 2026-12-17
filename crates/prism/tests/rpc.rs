@@ -3057,15 +3057,24 @@ fn removing_a_project_keeps_trashes_or_deletes_its_folder() {
     );
     assert_eq!(b["folder"], "trashed");
     assert!(!home.join("bin1").exists());
-    assert!(data.join("Trash/files/bin1/.prism").is_dir());
-    let info = std::fs::read_to_string(data.join("Trash/info/bin1.trashinfo")).unwrap();
-    let real = home.canonicalize().unwrap().join("bin1");
-    assert!(info.starts_with("[Trash Info]\nPath="), "{info}");
-    assert!(
-        info.contains(&format!("Path={}\n", real.display())),
-        "{info}"
-    );
-    assert!(info.contains("DeletionDate=2"), "{info}");
+    // macOS keeps its trash in ~/.Trash with no notes; elsewhere the freedesktop.org home trash.
+    let mac = cfg!(target_os = "macos");
+    let files = if mac {
+        home.join(".Trash")
+    } else {
+        data.join("Trash/files")
+    };
+    assert!(files.join("bin1/.prism").is_dir());
+    if !mac {
+        let info = std::fs::read_to_string(data.join("Trash/info/bin1.trashinfo")).unwrap();
+        let real = home.canonicalize().unwrap().join("bin1");
+        assert!(info.starts_with("[Trash Info]\nPath="), "{info}");
+        assert!(
+            info.contains(&format!("Path={}\n", real.display())),
+            "{info}"
+        );
+        assert!(info.contains("DeletionDate=2"), "{info}");
+    }
     // A second one of the same name gets its own name.
     std::fs::create_dir_all(home.join("bin1")).unwrap();
     r.call("projects.add", json!({"path": "~/bin1"}));
@@ -3073,8 +3082,8 @@ fn removing_a_project_keeps_trashes_or_deletes_its_folder() {
         "projects.remove",
         json!({"path": "~/bin1", "folder": "trash"}),
     );
-    assert!(data.join("Trash/files/bin1.2").is_dir());
-    assert!(data.join("Trash/info/bin1.2.trashinfo").is_file());
+    assert!(files.join("bin1.2").is_dir());
+    assert!(mac || data.join("Trash/info/bin1.2.trashinfo").is_file());
     // Delete: gone for good.
     let g = r.call(
         "projects.remove",

@@ -1510,7 +1510,7 @@ mod tests {
     fn an_agent_and_what_it_started_end_when_its_program_does_and_not_otherwise() {
         let start = || {
             let mut c = Command::new("/bin/sh");
-            c.args(["-c", "sleep 30 & sleep 30; wait"]);
+            c.args(["-c", "sleep 300 & sleep 300; wait"]);
             super::own_group(&mut c);
             c.spawn().unwrap()
         };
@@ -1518,9 +1518,11 @@ mod tests {
             // SAFETY: signal 0 only asks whether the group has a process.
             unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 }
         };
-        // macOS runners are slow to end and reap a killed group under a full test run: allow 30 s.
+        // On macOS a pipe is made close-on-exec only after it is made, so a child another test
+        // starts in that moment can hold the watchdog's pipe open until it ends; the watchdog
+        // then acts late. The agent sleeps far longer than the wait, so only the watchdog ends it.
         let reaped_or_gone = |c: &mut Child| {
-            let end = Instant::now() + Duration::from_secs(30);
+            let end = Instant::now() + Duration::from_secs(90);
             while Instant::now() < end {
                 if c.try_wait().unwrap().is_some() && !alive(c.id()) {
                     return true;
@@ -1547,11 +1549,11 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        assert!(
-            gone,
-            "the agent outlived its program; its group still holds:\n{}",
-            left()
-        );
+        if !gone {
+            let held = left();
+            super::kill_group(agent.id());
+            panic!("the agent outlived its program; its group still holds:\n{held}");
+        }
         let _ = guard.watchdog.wait();
         // Disarmed (the agent ended and was reaped): nothing is killed.
         let mut agent = start();
