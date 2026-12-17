@@ -609,6 +609,14 @@ dialog.ui-sheet { border-radius: 24px; }
    iOS 26, 100vh/100dvh can come out short of the screen and left a blank band under the tab bar.
    The tab bar's own padding is the bottom safe area, once (base.css). */
 .ui-app { position: fixed; inset: 0; height: auto; }
+/* Sheets and dialogs the same way: an open one is fixed to the window, so a percentage height is
+   a share of the window itself, where dvh could come out short in that Home Screen app. */
+dialog.ui-dialog { max-height: calc(100% - 64px); }
+dialog.ui-sheet { max-height: min(640px, calc(100% - 64px)); }
+@media (max-width: 599px) {
+  dialog.ui-dialog { height: 100%; max-height: 100%; }
+  dialog.ui-sheet { max-height: 85%; }
+}
 /* The top of a Home Screen app: the status bar style is "default" (index.html), so iOS gives the
    status bar its own opaque area and draws no scroll-edge blur over the page (iOS 26); the safe
    area inset is then 0 there and the bar needs no extra room. */
@@ -690,8 +698,8 @@ dialog.ui-sheet .ui-dialog-body { min-height: 0; }
 }
 /* Add a project: places, the folder, the folder list (the only scroller), the typed path, then
    Cancel and Add, all inside the sheet at any height. */
-dialog#add-project { height: min(640px, calc(100dvh - 64px)); }
-@media (max-width: 599px) { dialog#add-project { height: 85dvh; } }
+dialog#add-project { height: min(640px, calc(100% - 64px)); }
+@media (max-width: 599px) { dialog#add-project { height: 85%; } }
 #add-project .ui-dialog-body { display: flex; flex-direction: column; overflow: hidden auto; padding-bottom: var(--ui-space-2); }
 #add-project .app-folders { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
 #add-project .app-folders > * { flex: none; }

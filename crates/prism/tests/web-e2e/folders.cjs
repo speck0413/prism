@@ -69,6 +69,9 @@ function check(cond, what) {
     await page.waitForTimeout(300);
     await shot('open');
     const list = ap.getByRole('list', { name: 'Folders' });
+    // Sized from the window's edges (not dvh, which iOS 26 can make short in a Home Screen app).
+    const geo = await ap.evaluate((d) => { const r = d.getBoundingClientRect(); return { bottom: r.bottom, h: r.height, vh: innerHeight }; });
+    check(Math.abs(geo.bottom - geo.vh) <= 1 && Math.abs(geo.h - 0.85 * geo.vh) <= 2, `the sheet sits on the bottom edge at 85% of the window (${JSON.stringify(geo)})`);
     const room = async () => list.evaluate((el) => el.getBoundingClientRect().height);
     const r0 = await room();
     check(r0 >= 120, `the folder list has room for at least three folders on an iPhone (${Math.round(r0)} px)`);
@@ -146,6 +149,32 @@ function check(cond, what) {
     await ap.getByRole('button', { name: 'Add this folder: haunted-house' }).tap();
     await page.locator('#setup-sheet').getByText("This folder isn't set up yet").waitFor();
     check(true, 'the folder is added (it asks to set it up)');
+    await ctx.close();
+
+    // A real scroll gesture over the list. Playwright's mobile WebKit can only tap (no drag, no
+    // wheel), so the same iPhone-size window without mobile emulation turns the wheel: the list
+    // under the pointer scrolls, and the sheet and its head and foot do not move.
+    const ctx2 = await browser.newContext({ viewport: devices['iPhone 15'].viewport, colorScheme: 'light' });
+    const p2 = await ctx2.newPage();
+    p2.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });
+    await p2.goto(`http://127.0.0.1:${port}/`).catch(() => p2.goto(`http://127.0.0.1:${port}/`));
+    await p2.locator('#nav-open').click();
+    await p2.locator('#nav .app-navtop', { hasText: 'Add a project' }).click();
+    const ap2 = p2.locator('#add-project');
+    await ap2.locator('.app-likelysum', { hasText: '(12)' }).waitFor();
+    await ap2.getByRole('button', { name: 'Folder Documents' }).click();
+    await p2.waitForFunction(() => document.querySelector('#add-project [aria-current="page"]')?.textContent.trim() === 'Documents');
+    const list2 = ap2.getByRole('list', { name: 'Folders' });
+    const where = () => ap2.evaluate((d) => ({ list: d.querySelector('[aria-label="Folders"]').scrollTop, body: d.querySelector('.ui-dialog-body').scrollTop,
+      head: d.querySelector('.app-fcrumbs').getBoundingClientRect().top, foot: d.querySelector('.ui-dialog-foot').getBoundingClientRect().top }));
+    const w0 = await where();
+    const box = await list2.boundingBox();
+    await p2.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await p2.mouse.wheel(0, 400);
+    await p2.waitForFunction(() => document.querySelector('#add-project [aria-label="Folders"]').scrollTop > 0, null, { timeout: 5000 }).catch(() => {});
+    const w1 = await where();
+    check(w1.list > 0 && w1.body === w0.body && w1.head === w0.head && w1.foot === w0.foot, `a wheel over the list scrolls the list only (${JSON.stringify([w0, w1])})`);
+    await ctx2.close();
   } finally {
     await browser.close();
     if (server) server.kill();
