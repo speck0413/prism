@@ -4,6 +4,7 @@
 // site that refuses framing gets the plain "Open in browser" message, one that allows it shows.
 const { webkit, chromium, devices } = require('playwright');
 const { enter } = require('./enter.cjs');
+const { textPdf, pptx, png, wav, csv } = require('./fixtures.cjs');
 const { spawn } = require('child_process');
 const http = require('http');
 const path = require('path');
@@ -28,25 +29,6 @@ function start() {
   });
 }
 
-// A text PDF of `pages` pages (page N says "Section N").
-function textPdf(pages) {
-  const objects = ['<< /Type /Catalog /Pages 2 0 R >>', '', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
-  const kids = [];
-  for (let n = 1; n <= pages; n++) {
-    const content = `BT /F1 12 Tf 72 720 Td (Page ${n} Section ${n} of the board) Tj ET`;
-    objects.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
-    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${objects.length} 0 R >>`);
-    kids.push(`${objects.length} 0 R`);
-  }
-  objects[1] = `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${pages} >>`;
-  let out = '%PDF-1.4\n';
-  const offsets = objects.map((o, i) => { const at = out.length; out += `${i + 1} 0 obj\n${o}\nendobj\n`; return at; });
-  const xref = out.length;
-  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` + offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('');
-  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-  return Buffer.from(out, 'latin1');
-}
-
 let n = 0;
 async function shot(page, name) {
   n += 1;
@@ -54,6 +36,7 @@ async function shot(page, name) {
   await page.screenshot({ path: file });
   console.log('shot', file);
 }
+const fileUrlOf = (proj, rel) => `/api/file?path=${encodeURIComponent(proj)}&file=${encodeURIComponent(rel)}`;
 function check(cond, what) {
   if (!cond) throw new Error('failed: ' + what);
   console.log('ok', what);
@@ -294,6 +277,156 @@ function outside() {
     await page.locator('.app-msg.user').filter({ hasText: 'read the late file' }).last().waitFor({ timeout: 20000 });
     check(true, 'the message sent during an upload went by itself once the file was ready');
     await page.unroute('**/api/upload?*name=late.txt*');
+
+    // A file the agent links in chat opens as a preview, with Save; by type.
+    const docsDir = path.join(demo, 'docs');
+    fs.writeFileSync(path.join(docsDir, 'notes.md'), '# Notes heading\n\nSome **bold** words and a [sibling](report.html).\n');
+    fs.writeFileSync(path.join(docsDir, 'pic.png'), png());
+    fs.writeFileSync(path.join(docsDir, 'two pages.pdf'), textPdf(2));
+    fs.writeFileSync(path.join(docsDir, 'parts.csv'), csv());
+    fs.writeFileSync(path.join(docsDir, 'deck.pptx'), pptx('Roadmap milestone'));
+    fs.writeFileSync(path.join(docsDir, 'blob.bin'), Buffer.from([0, 1, 2, 3, 4]));
+    fs.writeFileSync(path.join(docsDir, 'beep.wav'), wav());
+    fs.writeFileSync(path.join(docsDir, 'main.rs'), 'fn main() { println!("hi"); }\n');
+    fs.writeFileSync(path.join(demo, '..', 'secret.md'), 'outside the project');
+    await msg.fill('here: [the notes](docs/notes.md) [the picture](./docs/pic.png) [the pdf](docs/two%20pages.pdf) [parts](docs/parts.csv) [the deck](docs/deck.pptx) [blob](docs/blob.bin) [beep](docs/beep.wav) [code](docs/main.rs) [gone](docs/gone.pdf) [out](../secret.md) [up](docs/../docs/notes.md) [anchor](#top)');
+    await enter(msg);
+    const said = page.locator('.app-msg.assistant').filter({ hasText: 'the notes' }).last();
+    await said.waitFor({ timeout: 20000 });
+    const tap = (label) => said.locator('a', { hasText: new RegExp(`^${label}$`) });
+    check(await tap('the notes').getAttribute('data-view') === 'docs/notes.md', 'a project path in an answer is a tappable link');
+    check(await tap('the picture').getAttribute('data-view') === 'docs/pic.png', 'a ./ path is tidied');
+    check(await tap('up').getAttribute('data-view') === 'docs/notes.md', 'a path with .. that stays inside is tidied');
+    check(await said.locator('a', { hasText: /^out$/ }).count() === 0 && await said.locator('a', { hasText: /^anchor$/ }).count() === 0, 'a path that leaves the project and an #anchor are not links');
+    const dlg = (name) => page.getByRole('dialog', { name: `Viewing ${name}` });
+    const saveOf = (name) => dlg(name).getByRole('link', { name: `Save ${name}` });
+    const closeIt = async () => { await page.getByRole('button', { name: 'Close' }).click(); await page.locator('.app-web').waitFor({ state: 'detached' }); };
+    const saveWorks = async (name, rel) => {
+      const href = await saveOf(name).getAttribute('href');
+      check(href.includes('/api/file?') && href.includes('download=1') && href.includes(encodeURIComponent(rel)), `Save for ${name} points at the download (${href})`);
+      check(await saveOf(name).getAttribute('download') === name, `Save for ${name} names the file`);
+      const got = await page.evaluate(async (u) => { const r = await fetch(u); return { s: r.status, d: r.headers.get('content-disposition') }; }, href);
+      check(got.s === 200 && /^attachment; filename="/.test(got.d) && got.d.includes("filename*=UTF-8''"), `the download for ${name} is an attachment (${got.d})`);
+    };
+
+    await tap('the notes').click();
+    await dlg('notes.md').locator('.app-fv-md h1, .app-fv-md .md-h', { hasText: 'Notes heading' }).first().waitFor({ timeout: 10000 });
+    check((await dlg('notes.md').locator('.app-fv-md strong').innerText()) === 'bold', 'Markdown is rendered');
+    await saveWorks('notes.md', 'docs/notes.md');
+    await shot(page, 'file-markdown');
+    // A link inside the Markdown opens the next file.
+    await dlg('notes.md').locator('.app-fv-md a', { hasText: 'sibling' }).click();
+    await dlg('report.html').waitFor();
+    await closeIt();
+
+    await tap('the picture').click();
+    await page.waitForFunction(() => { const i = document.querySelector('.app-fv-img'); return i && i.complete && i.naturalWidth === 1; }, null, { timeout: 10000 });
+    check(true, 'a picture shows');
+    await saveWorks('pic.png', 'docs/pic.png');
+    await closeIt();
+
+    await tap('the pdf').click();
+    await page.waitForFunction(() => document.querySelectorAll('.app-pdf-page[data-state="drawn"]').length === 2, null, { timeout: 30000 });
+    const pdfInfo = await page.evaluate(() => [...document.querySelectorAll('.app-pdf-page canvas')].map((c) => {
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let dark = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] < 100 && d[i + 3] > 0) dark++;
+      return { w: c.width, dark };
+    }));
+    check(pdfInfo.length === 2 && pdfInfo.every((c) => c.w > 200 && c.dark > 20), `every page of the PDF is drawn (${JSON.stringify(pdfInfo)})`);
+    check(await page.locator('.app-pdf-page').count() === 2 && await page.locator('.app-pdf').getAttribute('aria-label') === '2 pages', 'both pages are in the scroll');
+    await saveWorks('two pages.pdf', 'docs/two pages.pdf');
+    await shot(page, 'file-pdf');
+    await closeIt();
+
+    await tap('parts').click();
+    await dlg('parts.csv').locator('.app-fv-table').waitFor();
+    check((await dlg('parts.csv').locator('th').allInnerTexts()).join('|') === 'Part|Stock', 'a CSV is a table with its first row as the header');
+    check((await dlg('parts.csv').locator('tbody tr').count()) === 2 && (await dlg('parts.csv').locator('tbody td').nth(2).innerText()) === 'Cap, big', 'its rows follow, quoted commas kept');
+    await saveWorks('parts.csv', 'docs/parts.csv');
+    await closeIt();
+
+    await tap('the deck').click();
+    await dlg('deck.pptx').locator('.app-fv-md', { hasText: 'Roadmap milestone' }).waitFor({ timeout: 20000 });
+    check((await dlg('deck.pptx').locator('.app-fv-note').innerText()) === 'Preview shows the text; Save gives the real file.', 'a PowerPoint file previews as text, and says so');
+    check(fs.existsSync(path.join(demo, '.prism/converted/docs/deck.pptx.md')), 'the conversion is kept under .prism');
+    await saveWorks('deck.pptx', 'docs/deck.pptx');
+    await shot(page, 'file-pptx');
+    await closeIt();
+
+    await tap('blob').click();
+    await dlg('blob.bin').locator('.app-fv-other').waitFor();
+    const other = await dlg('blob.bin').locator('.app-fv-other').innerText();
+    check(other.includes('blob.bin') && other.includes('5 B') && await dlg('blob.bin').getByRole('link', { name: 'Save' }).count() >= 1, `an unknown type shows its name, size and Save (${other.replace(/\n/g, ' | ')})`);
+    await closeIt();
+
+    await tap('beep').click();
+    await dlg('beep.wav').locator('audio.app-fv-audio').waitFor();
+    const ranged = await page.evaluate(async (u) => { const r = await fetch(u, { headers: { Range: 'bytes=0-9' } }); return [r.status, (await r.arrayBuffer()).byteLength]; }, fileUrlOf(demo, 'docs/beep.wav'));
+    check(ranged[0] === 206 && ranged[1] === 10, `sound and video get byte ranges (${ranged})`);
+    await closeIt();
+
+    await tap('code').click();
+    await dlg('main.rs').locator('.app-code', { hasText: 'println' }).waitFor();
+    check(true, 'code shows as text');
+    await closeIt();
+
+    await tap('gone').click();
+    await dlg('gone.pdf').locator('.app-web-refused').waitFor();
+    check((await dlg('gone.pdf').locator('.app-web-refused').innerText()) === "That file isn't in the project.", 'a missing file says so plainly');
+    check(await dlg('gone.pdf').getByRole('link', { name: /^Save/ }).count() === 0, 'and offers no Save');
+    await closeIt();
+
+    // From the Files tab the same viewer opens, Save there too.
+    await tab('Files');
+    if (!(await page.getByRole('button', { name: 'File notes.md' }).isVisible())) await page.getByRole('button', { name: 'Folder docs' }).click();
+    await page.getByRole('button', { name: 'File notes.md' }).click();
+    await dlg('notes.md').locator('.app-fv-md').waitFor();
+    check(await saveOf('notes.md').count() === 1, 'a file opened from Files has Save');
+    await closeIt();
+    await tab('Chat');
+
+    // A chat project keeps what is attached in a visible files/ folder, the same for every chat.
+    const chatty = path.join(ROOT, 'chatty');
+    fs.mkdirSync(chatty, { recursive: true });
+    require('child_process').execFileSync(BIN, ['init'], { cwd: chatty, stdio: 'ignore', env: process.env });
+    fs.appendFileSync(path.join(chatty, '.prism', 'prism.toml'), '\n[project]\nkind = "chat"\n');
+    try {
+      await page.reload();
+      await page.locator('#nav-open').click();
+      await page.locator('#nav .app-navproject', { hasText: /^chatty$/ }).click();
+      const cmsg = page.locator('#message');
+      await cmsg.waitFor();
+      const sheet = path.resolve(__dirname, '../../../prism-core/tests/fixtures/attachments/sheet.pdf');
+      for (const [i, word] of ['first', 'second'].entries()) {
+        await page.locator('#file-input').setInputFiles(sheet);
+        await page.waitForFunction(() => document.querySelector('#attached .app-chip') && !document.querySelector('#attached .up'), null, { timeout: 30000 });
+        await cmsg.fill(`${word} look`);
+        await enter(cmsg);
+        await page.locator('.app-msg.user').filter({ hasText: `${word} look` }).last().waitFor({ timeout: 30000 });
+        await page.locator('.app-msg.assistant').filter({ hasText: `echo ${word} look` }).last().waitFor({ timeout: 30000 }).catch(() => {});
+      }
+      const names = fs.readdirSync(path.join(chatty, 'files')).sort();
+      check(JSON.stringify(names) === JSON.stringify(['sheet (2).pdf', 'sheet.pdf']), `attachments land in files/ with a number on a clash (${names})`);
+      check(!fs.existsSync(path.join(chatty, '.prism', 'chats')) || !fs.readdirSync(path.join(chatty, '.prism', 'chats')).some((c) => fs.existsSync(path.join(chatty, '.prism', 'chats', c, 'uploads'))), 'nothing is kept in the chat\'s hidden uploads');
+      await tab('Files');
+      await page.getByRole('button', { name: 'Folder files' }).click();
+      await page.getByRole('button', { name: 'File sheet.pdf' }).waitFor({ timeout: 10000 });
+      await page.getByRole('button', { name: 'File sheet (2).pdf' }).waitFor();
+      check(true, 'the Files tab shows them under files/');
+      check(await page.getByRole('button', { name: /^File .*\.md$/ }).count() === 0, 'no converted copy clutters files/');
+      await page.getByRole('button', { name: 'File sheet.pdf' }).click();
+      await page.waitForFunction(() => document.querySelectorAll('.app-pdf-page[data-state="drawn"]').length >= 1, null, { timeout: 30000 });
+      check(await saveOf('sheet.pdf').count() === 1, 'a file of files/ opens with Save');
+      await shot(page, 'chat-project-files');
+      await closeIt();
+    } finally {
+      fs.rmSync(chatty, { recursive: true, force: true });
+    }
+    await page.reload();
+    await page.locator('#nav-open').waitFor();
+    await page.locator('#nav-open').click();
+    await menu.locator('.app-navproject', { hasText: /^demo$/ }).click();
+    await page.locator('#message').waitFor();
 
     // Outside sites: one that refuses framing gets the plain message; one that allows it shows.
     for (const p of ['deny', 'csp']) {

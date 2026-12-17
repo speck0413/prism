@@ -80,11 +80,16 @@ impl Web {
     }
 
     fn get(&self, path: &str) -> (String, String) {
+        self.get_with(path, "")
+    }
+
+    /// As `get`, with more request header lines (each ending in CRLF).
+    fn get_with(&self, path: &str, extra: &str) -> (String, String) {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         write!(
             s,
-            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{extra}\r\n",
             self.port
         )
         .unwrap();
@@ -328,6 +333,132 @@ fn an_upload_is_saved_ignored_by_git_and_named_by_a_safe_project_path() {
         let (head, _) = get(bad);
         assert!(head.starts_with("HTTP/1.1 404"), "{bad}: {head}");
     }
+}
+
+#[test]
+fn a_project_file_is_served_by_type_saved_with_its_name_and_never_from_outside() {
+    let t = T::new();
+    let w = Web::start(&t);
+    let app = t.p("root/app").canonicalize().unwrap();
+    std::fs::create_dir_all(app.join("out")).unwrap();
+    std::fs::write(app.join("out/my deck é.pptx"), b"PK-deck").unwrap();
+    std::fs::write(app.join("out/a.csv"), "a,b\n1,2\n").unwrap();
+    std::fs::write(app.join("out/clip.mp4"), b"0123456789").unwrap();
+    std::fs::write(t.p("root/outside.txt"), "outside").unwrap();
+    let proj = app.display().to_string();
+    let get = |file: &str, more: &str| w.get(&format!("/api/file?path={proj}&file={file}{more}"));
+    let header = |head: &str, name: &str| {
+        head.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}: ")))
+            .map(str::to_string)
+    };
+    // Shown in the app: its own type, never as a download, and a page cannot run scripts here.
+    let (head, body) = get("out/a.csv", "");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "a,b\n1,2\n");
+    assert!(header(&head, "Content-Disposition").is_none(), "{head}");
+    assert!(
+        header(&head, "Content-Security-Policy").is_some_and(|v| v.contains("sandbox")),
+        "{head}"
+    );
+    // Save: an attachment with the file's name, plain and in RFC 5987 form.
+    let (head, body) = get("out/my%20deck%20%C3%A9.pptx", "&download=1");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "PK-deck");
+    let d = header(&head, "Content-Disposition").unwrap();
+    assert_eq!(
+        d,
+        "attachment; filename=\"my deck _.pptx\"; filename*=UTF-8''my%20deck%20%C3%A9.pptx"
+    );
+    assert!(head.contains("presentationml.presentation"), "{head}");
+    // Video and audio need byte ranges (iOS Safari plays nothing without them).
+    let (head, body) = w.get_with(
+        &format!("/api/file?path={proj}&file=out/clip.mp4"),
+        "Range: bytes=2-5\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+    assert_eq!(body, "2345");
+    assert_eq!(
+        header(&head, "Content-Range").as_deref(),
+        Some("bytes 2-5/10")
+    );
+    assert_eq!(header(&head, "Accept-Ranges").as_deref(), Some("bytes"));
+    let (head, body) = w.get_with(
+        &format!("/api/file?path={proj}&file=out/clip.mp4"),
+        "Range: bytes=0-0\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 206") && body == "0", "{head}");
+    let (head, _) = w.get_with(
+        &format!("/api/file?path={proj}&file=out/clip.mp4"),
+        "Range: bytes=50-60\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 416"), "{head}");
+    // Nothing outside the project, hidden, or missing, with or without download.
+    std::fs::create_dir_all(app.join(".prism/uploads")).unwrap();
+    std::fs::write(app.join(".prism/uploads/notes.txt"), "secret").unwrap();
+    for bad in [
+        "../outside.txt",
+        "out/../../outside.txt",
+        "%2e%2e/outside.txt",
+        "/etc/passwd",
+        &t.p("root/outside.txt").display().to_string(),
+        ".prism/prism.toml",
+        ".git/config",
+        ".prism/uploads/notes.txt",
+        "out/none.pdf",
+        "out",
+    ] {
+        for more in ["", "&download=1"] {
+            let (head, body) = get(bad, more);
+            assert!(head.starts_with("HTTP/1.1 404"), "{bad}{more}: {head}");
+            assert!(
+                !body.contains("outside") && !body.contains("secret"),
+                "{bad}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_documents_text_preview_is_converted_once_and_kept_under_prism() {
+    let t = T::new();
+    let w = Web::start(&t);
+    let app = t.p("root/app").canonicalize().unwrap();
+    std::fs::create_dir_all(app.join("out")).unwrap();
+    std::fs::write(app.join("out/parts.csv"), "Part,Stock\nResistor,42\n").unwrap();
+    let proj = app.display().to_string();
+    let (head, body) = w.get(&format!("/api/preview?path={proj}&file=out/parts.csv"));
+    assert!(
+        head.starts_with("HTTP/1.1 200") && head.contains("text/plain"),
+        "{head}"
+    );
+    assert!(body.contains("Resistor") && body.contains("42"), "{body}");
+    assert!(app.join(".prism/converted/out/parts.csv.md").is_file());
+    for bad in [
+        "../x.csv",
+        "/etc/passwd",
+        "out/none.csv",
+        ".prism/prism.toml",
+        "out/a.bin",
+    ] {
+        std::fs::write(app.join("out/a.bin"), [0u8, 1]).unwrap();
+        let (head, _) = w.get(&format!("/api/preview?path={proj}&file={bad}"));
+        assert!(head.starts_with("HTTP/1.1 404"), "{bad}: {head}");
+    }
+    // The PDF reader the viewer loads on demand is served with a script type.
+    for f in ["pdf.min.mjs", "pdf.worker.min.mjs"] {
+        let (head, body) = w.get(&format!("/vendor/pdfjs/{f}"));
+        assert!(
+            head.starts_with("HTTP/1.1 200") && head.contains("text/javascript"),
+            "{f}: {head}"
+        );
+        assert!(body.len() > 100_000, "{f}");
+    }
+    let (head, body) = w.get("/vendor/pdfjs/LICENSE");
+    assert!(
+        head.starts_with("HTTP/1.1 200") && body.contains("Apache License"),
+        "{head}"
+    );
 }
 
 #[test]

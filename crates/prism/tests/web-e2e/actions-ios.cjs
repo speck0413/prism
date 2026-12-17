@@ -316,6 +316,43 @@ function check(cond, what) {
       check(/press Enter/.test(dgreet), `the desktop greeting keeps press Enter (${JSON.stringify(dgreet)})`);
       await dctx.close();
     }
+
+    // A PDF linked in an answer opens with every page (an iPhone's own PDF frame shows only the
+    // first) and Save downloads the real file.
+    {
+      const fs = require('fs'); const path = require('path');
+      const { textPdf } = require('./fixtures.cjs');
+      fs.mkdirSync(path.join(ROOT, 'acts', 'docs'), { recursive: true });
+      fs.writeFileSync(path.join(ROOT, 'acts', 'docs', 'three.pdf'), textPdf(3));
+      const pctx = await browser.newContext({ ...devices['iPhone 15'], colorScheme: 'light', acceptDownloads: true });
+      const pp = await pctx.newPage();
+      pp.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });
+      await visit(pp, `http://127.0.0.1:${port}/`);
+      await pp.getByRole('button', { name: /^Open project acts \([^)]*iroot\/acts\)/ }).tap();
+      const pb = pp.getByRole('textbox', { name: 'Message' });
+      await pb.tap();
+      await pb.fill('see [the datasheet](docs/three.pdf)');
+      await pp.locator('#send').tap();
+      const link = pp.locator('.app-msg.assistant a', { hasText: 'the datasheet' }).last();
+      await link.waitFor({ timeout: 20000 });
+      await link.tap();
+      await pp.getByRole('dialog', { name: 'Viewing three.pdf' }).waitFor();
+      await pp.waitForFunction(() => document.querySelectorAll('.app-pdf-page[data-state="drawn"]').length === 3, null, { timeout: 40000 });
+      const ink = await pp.evaluate(() => [...document.querySelectorAll('.app-pdf-page canvas')].map((c) => {
+        const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let dark = 0;
+        for (let i = 0; i < d.length; i += 4) if (d[i] < 100 && d[i + 3] > 0) dark++;
+        return dark;
+      }));
+      check(ink.length === 3 && ink.every((n) => n > 20), `an iPhone shows all 3 pages of the PDF (${ink})`);
+      const save = pp.getByRole('link', { name: 'Save three.pdf' });
+      const box = await save.boundingBox();
+      check(box.height >= 44, `Save is a 44 px target on the phone (${box.width}x${box.height})`);
+      const [dl] = await Promise.all([pp.waitForEvent('download', { timeout: 15000 }), save.tap()]);
+      check(dl.suggestedFilename() === 'three.pdf', `Save downloads the file under its name (${dl.suggestedFilename()})`);
+      const saved = await dl.path();
+      check(fs.readFileSync(saved).equals(fs.readFileSync(path.join(ROOT, 'acts', 'docs', 'three.pdf'))), 'the saved file is the real one');
+      await pctx.close();
+    }
   } finally {
     await browser.close();
     if (server) server.kill();

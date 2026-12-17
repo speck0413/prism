@@ -88,6 +88,23 @@ const FILES: &[(&str, &str, &[u8])] = &[
         "text/javascript; charset=utf-8",
         include_bytes!("web/vendor/highlight.min.js"),
     ),
+    // pdf.js 6.5.438, its legacy build (Apache-2.0, web/vendor/pdfjs/LICENSE): the viewer
+    // loads it only when a PDF opens, to show every page (iOS shows a PDF frame's first page only).
+    (
+        "/vendor/pdfjs/pdf.min.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("web/vendor/pdfjs/pdf.min.mjs"),
+    ),
+    (
+        "/vendor/pdfjs/pdf.worker.min.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("web/vendor/pdfjs/pdf.worker.min.mjs"),
+    ),
+    (
+        "/vendor/pdfjs/LICENSE",
+        "text/plain; charset=utf-8",
+        include_bytes!("web/vendor/pdfjs/LICENSE"),
+    ),
     (
         "/sw.js",
         "text/javascript; charset=utf-8",
@@ -363,6 +380,9 @@ fn handle(mut sock: TcpStream, ctx: &Ctx) -> Result<()> {
     if req.path == "/api/file" {
         return uploaded(&mut sock, &req, root);
     }
+    if req.path == "/api/preview" {
+        return preview(&mut sock, &req, root);
+    }
     if req.path == "/api/view" {
         return view_start(&mut sock, &req, root);
     }
@@ -626,9 +646,98 @@ fn project(req: &Request, root: &Path) -> Option<prism_core::workspace::Workspac
     (shared || (p.starts_with(&r) && registered_roots().contains(&r))).then_some(ws)
 }
 
-/// An uploaded picture, for the thumbnails of a sent message: `file` is its project path, which
-/// must be a draft or a saved attachment and end in a picture's extension. A request another site
-/// makes (`Sec-Fetch-Site`) is refused.
+/// Whether a project path may be served to the page: any file of the project, but under `.prism`
+/// only a chat's uploads (a draft or a saved one) and the text copies of documents.
+fn servable(file: &str) -> bool {
+    let file = file.trim_start_matches('/');
+    if !file.starts_with(".prism/") {
+        return true;
+    }
+    let parts = file.split('/').count();
+    (file.starts_with(".prism/uploads/") && parts == 4)
+        || prism_core::attachments::stored(file)
+        || file.starts_with(".prism/converted/")
+}
+
+/// The project and file of a request from this app's own page (another site's request, made with
+/// `Sec-Fetch-Site`, gets nothing), and the file's real path inside the project.
+fn project_file(
+    req: &Request,
+    root: &Path,
+) -> Option<(prism_core::workspace::Workspace, String, PathBuf)> {
+    let cross = req
+        .header("Sec-Fetch-Site")
+        .is_some_and(|v| !matches!(v, "same-origin" | "none"));
+    if req.method != "GET" || cross {
+        return None;
+    }
+    let (ws, file) = (project(req, root)?, query_value(&req.query, "file")?);
+    if !servable(&file) {
+        return None;
+    }
+    let path = prism_core::viewer::confined(&ws.root, &file).filter(|p| {
+        !file.trim_start_matches('/').starts_with(".prism/")
+            || ws
+                .root
+                .canonicalize()
+                .is_ok_and(|r| r.join(file.trim_start_matches('/')) == *p)
+    })?;
+    Some((ws, file, path))
+}
+
+/// The `Content-Disposition` of a saved file: its name, plain (ASCII only) and as RFC 5987.
+fn attachment(file: &str) -> String {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    let plain: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .map(|c| {
+            if matches!(c, '"' | '\\' | '%') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    format!(
+        "Content-Disposition: attachment; filename=\"{plain}\"; filename*=UTF-8''{}\r\n",
+        encode_path(name)
+    )
+}
+
+/// The bytes a `Range: bytes=…` header asks for out of `len`: `None` for no (or a many-part)
+/// range, `Some(None)` when it cannot be met, else the first and last byte.
+fn byte_range(header: Option<&str>, len: u64) -> Option<Option<(u64, u64)>> {
+    let spec = header?.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let (first, last) = match (a.trim(), b.trim()) {
+        ("", n) => {
+            let n: u64 = n.parse().ok()?;
+            (len.saturating_sub(n), len.checked_sub(1)?)
+        }
+        (a, "") => (a.parse().ok()?, len.checked_sub(1)?),
+        (a, b) => (
+            a.parse().ok()?,
+            b.parse::<u64>().ok()?.min(len.saturating_sub(1)),
+        ),
+    };
+    Some((first <= last && first < len).then_some((first, last)))
+}
+
+/// `GET /api/file?path=PROJECT&file=REL[&download=1]`: a file of the project, from this app's own
+/// page, with its type (a picture's thumbnail, a video or a PDF to show). The same check as the
+/// viewer's (`viewer::confined`, a project this page lists). It runs under a sandbox policy, so a
+/// page opened on its own has no rights here. With `download=1` it is a download with the file's
+/// name (Save). Byte ranges are served, which iOS needs to play audio and video.
 fn uploaded(sock: &mut TcpStream, req: &Request, root: &Path) -> Result<()> {
     let no = |sock: &mut TcpStream| {
         respond(
@@ -638,31 +747,71 @@ fn uploaded(sock: &mut TcpStream, req: &Request, root: &Path) -> Result<()> {
             b"not found",
         )
     };
-    let cross = req
-        .header("Sec-Fetch-Site")
-        .is_some_and(|v| !matches!(v, "same-origin" | "none"));
-    if req.method != "GET" || cross {
-        return no(sock);
-    }
-    let (Some(ws), Some(file)) = (project(req, root), query_value(&req.query, "file")) else {
+    let Some((_, file, path)) = project_file(req, root) else {
         return no(sock);
     };
-    let ext = file.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let ctype = match ext.as_deref() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        _ => return no(sock),
-    };
-    if !file.starts_with(".prism/uploads/") && !prism_core::attachments::stored(&file) {
+    let size = std::fs::metadata(&path)
+        .map(|m| m.len())
+        .unwrap_or(u64::MAX);
+    if size > prism_core::viewer::MAX_FILE {
         return no(sock);
     }
-    let path = prism_core::viewer::confined(&ws.root, &file)
-        .filter(|p| ws.root.canonicalize().is_ok_and(|r| r.join(&file) == *p));
-    match path.and_then(|p| std::fs::read(p).ok()) {
-        Some(body) if body.len() <= MAX_UPLOAD => respond(sock, "200 OK", ctype, &body),
-        _ => no(sock),
+    let Ok(body) = std::fs::read(&path) else {
+        return no(sock);
+    };
+    let mut extra = String::from(
+        "Content-Security-Policy: sandbox\r\nReferrer-Policy: no-referrer\r\nAccept-Ranges: bytes\r\n",
+    );
+    if query_value(&req.query, "download").is_some_and(|v| v == "1") {
+        extra.push_str(&attachment(&file));
+    }
+    let ctype = prism_core::viewer::content_type(&file);
+    let len = body.len() as u64;
+    match byte_range(req.header("Range"), len) {
+        Some(Some((first, last))) => {
+            extra.push_str(&format!("Content-Range: bytes {first}-{last}/{len}\r\n"));
+            respond_with(
+                sock,
+                "206 Partial Content",
+                ctype,
+                &extra,
+                &body[first as usize..=last as usize],
+            )
+        }
+        Some(None) => {
+            extra.push_str(&format!("Content-Range: bytes */{len}\r\n"));
+            respond_with(
+                sock,
+                "416 Range Not Satisfiable",
+                "text/plain; charset=utf-8",
+                &extra,
+                b"",
+            )
+        }
+        None => respond_with(sock, "200 OK", ctype, &extra, &body),
+    }
+}
+
+/// `GET /api/preview?path=PROJECT&file=REL`: a document's text as Markdown (docx, xlsx, pptx and
+/// the like), from the copy kept beside it or under `.prism/converted`, or converted now.
+fn preview(sock: &mut TcpStream, req: &Request, root: &Path) -> Result<()> {
+    let text = project_file(req, root).and_then(|(ws, file, _)| {
+        prism_core::attachments::preview(&ws, file.trim_start_matches('/')).ok()
+    });
+    match text {
+        Some(t) => respond_with(
+            sock,
+            "200 OK",
+            "text/plain; charset=utf-8",
+            "Referrer-Policy: no-referrer\r\n",
+            t.as_bytes(),
+        ),
+        None => respond(
+            sock,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found",
+        ),
     }
 }
 

@@ -747,11 +747,12 @@ function inline(text) {
     else if (kind === 'link' || kind === 'auto') {
       const href = kind === 'link' ? m[2] : m[0];
       const label = kind === 'link' ? inline(m[1]) : [m[0]];
-      // Web pages and the project's HTML files open in the viewer (viewer.js); mail links as is.
+      // Web pages and the project's files (a path inside the project) open in the viewer
+      // (viewer.js); mail links as is; anything else is plain text.
       const web = /^https?:/i.test(href);
-      const page = !SAFE_URL.test(href) && /^[^:?#]+\.html?(#.*)?$/i.test(href);
-      if (SAFE_URL.test(href) || page) {
-        out.push(h('a', { href: page ? '#' : href, target: page ? null : '_blank', rel: 'noopener noreferrer', 'data-view': web || page ? href.replace(/#.*$/, '') : null }, label));
+      const file = web || SAFE_URL.test(href) ? null : fileLinkTarget(href);
+      if (SAFE_URL.test(href) || file) {
+        out.push(h('a', { href: file ? '#' : href, target: file ? null : '_blank', rel: 'noopener noreferrer', 'data-view': web ? href.replace(/#.*$/, '') : file }, label));
       } else out.push(h('span', {}, label));
     } else {
       const inner = m[1] !== undefined ? m[1] : m[2];
@@ -881,8 +882,7 @@ function sentFile(path) {
   const name = path.split('/').pop();
   const pic = PICTURE.test(path);
   const project = chat.path;
-  const file = /\.(docx|xlsx|pptx)$/i.test(name) ? path + '.md' : path;
-  return h('button', { class: 'app-chip app-chip-open', type: 'button', title: name, 'aria-label': `Open ${name}`, onclick: () => openViewer({ path: project, file }) },
+  return h('button', { class: 'app-chip app-chip-open', type: 'button', title: name, 'aria-label': `Open ${name}`, onclick: () => openViewer({ path: project, file: path }) },
     pic ? h('img', { class: 'app-thumb', alt: '', src: `/api/file?path=${encodeURIComponent(project)}&file=${encodeURIComponent(path)}` })
       : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon(fileIcon(name))),
     h('span', { class: 'app-chipname' }, name));
@@ -4770,10 +4770,10 @@ function filesPane() {
 }
 
 // ---- opening a file, a diff or a commit: one viewer with a back button. An HTML file opens as
-// the page it is, over the whole window (viewer.js); Source there shows its text here.
+// the page it is, over the whole window (viewer.js); Source there shows its text here. Every
+// other file opens in the same viewer by its type, with Save.
 function openFile(rel) {
-  if (/\.html?$/i.test(rel)) { openViewer({ path: files.path, file: rel }, () => openFileText(rel)); return; }
-  return openFileText(rel);
+  openViewer({ path: files.path, file: rel }, /\.html?$/i.test(rel) ? () => openFileText(rel) : null);
 }
 async function openFileText(rel) {
   files.view = { title: rel.split('/').pop(), sub: rel, loading: true, kind: 'file' };

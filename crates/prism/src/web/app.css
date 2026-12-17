@@ -121,7 +121,7 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-tool-label { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
 .app-tool pre { margin: 0; padding: var(--ui-space-2); border: 1px solid var(--ui-border-hairline); border-radius: 4px; font: var(--ui-type-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Long output scrolls inside the card, and a swipe there never scrolls the page. */
-.app-tool-out { max-height: 50vh; overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.app-tool-out { max-height: 50vh; overflow: auto; -webkit-overflow-scrolling: touch; }
 .app-tool[data-status=error] .app-tool-out { color: var(--ui-cur-status-fg); border-color: currentColor; }
 .app-note { align-self: stretch; max-width: var(--ui-reading-w); padding: var(--ui-space-2) var(--ui-space-3); border-radius: var(--ui-radius-card); font: var(--ui-type-dense); background: var(--ui-surface-sunken); color: var(--ui-text-secondary); }
 .app-note.error { background: var(--ui-status-error-bg); color: var(--ui-status-error-fg); border: 1px solid var(--ui-status-error-border); }
@@ -685,7 +685,7 @@ dialog.ui-sheet { max-height: min(640px, calc(100% - 64px)); }
 /* ---------------------------------------------------------------- scrollers stop at their edges
    A finger past the edge of a file, a diff or a code box moves nothing: no rubber band that
    slides the line numbers away, and the page behind never scrolls along. */
-.app-vscroll, .app-code, .app-diff, .app-dv, .app-tool-out, .app-tool-in, .md-code pre { overscroll-behavior: none; }
+.app-vscroll, .app-fv, .app-code, .app-diff, .app-dv, .app-tool-out, .app-tool-in, .md-code pre { overscroll-behavior: none; }
 .app-fscroll, .app-transcript, .app-sidescroll, .ui-dialog-body, .app-folderlist { overscroll-behavior: contain; }
 
 /* ---------------------------------------------------------------- sheets: only their list scrolls
@@ -776,6 +776,27 @@ dialog#add-project { height: min(640px, calc(100% - 64px)); }
 .app-web-frame { flex: 1; width: 100%; height: 100%; border: 0; background: #fff; }
 .app-web-refused { margin: auto; max-width: 420px; padding: var(--ui-space-4); display: grid; gap: var(--ui-space-3); justify-items: start; color: var(--ui-text-primary); background: var(--ui-surface-paper); }
 .app-web-probe { position: fixed; left: -10000px; top: 0; width: 1px; height: 1px; visibility: hidden; }
+/* A project's file in the viewer: scrolls inside the window; a picture or PDF may be pinch-zoomed. */
+.app-web-doc { display: block; background: var(--ui-surface-paper); overflow: hidden; }
+.app-fv { height: 100%; overflow: auto; -webkit-overflow-scrolling: touch; padding: var(--ui-space-3); display: grid; align-content: start; gap: var(--ui-space-2); box-sizing: border-box; }
+.app-fv-zoom { touch-action: pan-x pan-y pinch-zoom; }
+.app-fv-center { align-content: center; justify-items: center; }
+.app-fv-img { max-width: 100%; height: auto; justify-self: center; }
+.app-fv-video { width: 100%; max-height: 100%; background: #000; }
+.app-fv-audio { width: 100%; max-width: 560px; }
+.app-fv-md, .app-fv-code { max-width: 100%; overflow-wrap: anywhere; }
+.app-fv-note { margin: 0; font: var(--ui-type-caption); color: var(--ui-text-secondary); }
+.app-fv-tablebox { overflow: auto; max-width: 100%; display: grid; gap: var(--ui-space-2); }
+.app-fv-table { border-collapse: collapse; font: var(--ui-type-body); }
+.app-fv-table th, .app-fv-table td { border: 1px solid var(--ui-border-hairline); padding: 4px 8px; text-align: left; vertical-align: top; }
+.app-fv-table th { background: var(--ui-surface-sunken); position: sticky; top: 0; }
+.app-fv-other { display: grid; gap: var(--ui-space-2); justify-items: center; text-align: center; padding: var(--ui-space-4); }
+.app-fv-icon .app-icon { width: 40px; height: 40px; }
+.app-fv-pdf { padding: var(--ui-space-2); background: var(--ui-surface-sunken); gap: var(--ui-space-2); }
+.app-pdf { display: grid; gap: var(--ui-space-2); justify-items: center; }
+.app-pdf-page { width: 100%; max-width: 1100px; background: #fff; border: 1px solid var(--ui-border-hairline); box-sizing: border-box; overflow: hidden; color: #333; font: var(--ui-type-caption); }
+.app-pdf-canvas { display: block; width: 100%; height: auto; }
+.app-web-save { flex: none; }
 body.app-viewing .ui-app { visibility: hidden; }
 @media (max-width: 599px) { .app-web-out { padding: 0 var(--ui-space-2); } }
 .app-chip-open { cursor: pointer; color: inherit; font: var(--ui-type-caption); text-align: left; }

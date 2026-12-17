@@ -58,11 +58,14 @@ pub fn resolve(root: &Path, text: &str) -> Result<Target> {
 
 /// The file `rel` (a `/`-separated path from the project folder) inside `root`, when it exists,
 /// is a file, stays inside the project once links are followed, and passes through no hidden
-/// folder except `.prism/uploads/` (where a chat's attachments are).
+/// folder except `.prism/uploads/` (where a chat's attachments are) and `.prism/converted/` (their
+/// text copies).
 pub fn confined(root: &Path, rel: &str) -> Option<PathBuf> {
     let rel = rel.trim_start_matches('/');
     let parts: Vec<&str> = rel.split('/').collect();
-    let uploads = rel.starts_with(".prism/uploads/") || crate::attachments::stored(rel);
+    let uploads = rel.starts_with(".prism/uploads/")
+        || rel.starts_with(".prism/converted/")
+        || crate::attachments::stored(rel);
     let bad = parts.iter().enumerate().any(|(i, p)| {
         p.is_empty()
             || *p == ".."
@@ -116,8 +119,14 @@ pub fn content_type(name: &str) -> &'static str {
         "xml" => "application/xml",
         "mp4" => "video/mp4",
         "webm" => "video/webm",
+        "mov" => "video/quicktime",
         "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
         "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         _ if crate::attachments::stored(name)
             && !matches!(ext.as_str(), "docx" | "pptx" | "xlsx") =>
         {
@@ -205,5 +214,40 @@ mod tests {
         assert!(is_html("A.HTM") && is_html("x.html") && !is_html("x.md"));
         assert_eq!(content_type("a.css"), "text/css; charset=utf-8");
         assert_eq!(content_type("noext"), "application/octet-stream");
+        for (name, want) in [
+            ("a.m4a", "audio/mp4"),
+            ("a.ogg", "audio/ogg"),
+            ("a.mp3", "audio/mpeg"),
+            ("a.wav", "audio/wav"),
+            ("a.mp4", "video/mp4"),
+            ("a.webm", "video/webm"),
+            ("a.mov", "video/quicktime"),
+            ("a.avif", "image/avif"),
+            ("a.pdf", "application/pdf"),
+            (
+                "a.pptx",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ),
+            (
+                "a.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            (
+                "a.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+        ] {
+            assert_eq!(content_type(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn converted_text_is_served_but_nothing_else_hidden() {
+        let t = project();
+        let root = t.path().join("p");
+        std::fs::create_dir_all(root.join(".prism/converted/files")).unwrap();
+        std::fs::write(root.join(".prism/converted/files/a.pdf.md"), "x").unwrap();
+        assert!(confined(&root, ".prism/converted/files/a.pdf.md").is_some());
+        assert!(confined(&root, ".prism/converted/../prism.toml").is_none());
     }
 }
