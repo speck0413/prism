@@ -34,7 +34,11 @@ pub(crate) const AGENTS: [(&str, &str); 3] = [
     ("explorer", include_str!("defaults/agents/explorer.md")),
 ];
 const MCP: &str = "{\"mcpServers\":{}}\n";
-const GITIGNORE: &str = "runs/\nchats/\nuploads/\n";
+/// `.prism/.gitignore`: nothing of Prism's folder goes to git but this file itself. Chats,
+/// uploads, runs, memory, prompts and settings all stay on this computer (owner, 2026-12-17: "as
+/// much as possible out of GitHub"). No Prism feature reads `.prism/` from git: checkpoints keep
+/// the gate files in memory and builds never commit `.prism/`.
+pub const GITIGNORE: &str = "# Prism's own folder stays out of git: chats, uploads, runs, memory and settings.\n*\n!.gitignore\n";
 const EMPTY_DIRS: [&str; 3] = ["skills", "agents", "retros"];
 
 /// Create the `.prism/` tree under `root`; returns the paths that were newly created.
@@ -72,12 +76,46 @@ pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(created)
 }
 
+/// Give a set-up folder that has no `.prism/.gitignore` the default one (once, quietly). A
+/// `.gitignore` already there is the person's and is never changed; nor is anything done when
+/// git already tracks files under `.prism/` (Prism never touches the person's index). True when
+/// the file was written.
+pub fn ensure_gitignore(ws: &Workspace) -> Result<bool> {
+    let file = ws.dir().join(".gitignore");
+    if !ws.dir().is_dir() || file.symlink_metadata().is_ok() || prism_tracked(&ws.root) {
+        return Ok(false);
+    }
+    std::fs::write(&file, GITIGNORE).with_context(|| format!("writing {}", file.display()))?;
+    Ok(true)
+}
+
+/// Whether git tracks anything under `root/.prism` (false when `root` is not in a repository or
+/// git is missing). Asked once per folder per process.
+fn prism_tracked(root: &Path) -> bool {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+    if let Some((_, t)) = SEEN.lock().unwrap().iter().find(|(p, _)| p == root) {
+        return *t;
+    }
+    let tracked = std::process::Command::new("git")
+        .args(["ls-files", "-z", "--", ".prism"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
+    SEEN.lock().unwrap().push((root.to_path_buf(), tracked));
+    tracked
+}
+
 /// Make sure `.prism/.gitignore` of an existing workspace ignores `entry` (a line such as
-/// `uploads/`); an older workspace gets it the first time it is needed.
+/// `uploads/`); an older workspace gets it the first time it is needed. A file that ignores
+/// everything (`*`) already does.
 pub fn ensure_ignored(ws: &Workspace, entry: &str) -> Result<()> {
     let file = ws.dir().join(".gitignore");
+    ensure_gitignore(ws)?;
     let text = std::fs::read_to_string(&file).unwrap_or_default();
-    if text.lines().any(|l| l.trim() == entry) {
+    if text.lines().any(|l| l.trim() == entry || l.trim() == "*") {
         return Ok(());
     }
     let mut text = text;
@@ -289,6 +327,65 @@ mod tests {
         }
     }
 
+    fn git(root: &Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}: {o:?}");
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    #[test]
+    fn nothing_of_prism_reaches_git_but_its_own_gitignore() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        git(root, &["init", "-q"]);
+        init(root).unwrap();
+        for f in [
+            "chats/c1/index.json",
+            "uploads/a/b.png",
+            "memory.md",
+            "runs/x.log",
+            "tmp/t",
+        ] {
+            let p = root.join(".prism").join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        let status = git(root, &["status", "--porcelain", "--untracked-files=all"]);
+        assert_eq!(status.trim(), "?? .prism/.gitignore", "{status}");
+    }
+
+    #[test]
+    fn an_older_prism_folder_gets_the_gitignore_once_and_a_persons_own_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(d.path());
+        assert!(!ensure_gitignore(&ws).unwrap(), "no .prism/: nothing");
+        std::fs::create_dir(ws.dir()).unwrap();
+        assert!(ensure_gitignore(&ws).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(ws.dir().join(".gitignore")).unwrap(),
+            GITIGNORE
+        );
+        std::fs::write(ws.dir().join(".gitignore"), "mine/\n").unwrap();
+        assert!(!ensure_gitignore(&ws).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(ws.dir().join(".gitignore")).unwrap(),
+            "mine/\n"
+        );
+        // Files under .prism/ that git already tracks: nothing is done automatically.
+        let t = tempfile::tempdir().unwrap();
+        git(t.path(), &["init", "-q"]);
+        std::fs::create_dir(t.path().join(".prism")).unwrap();
+        std::fs::write(t.path().join(".prism/prism.toml"), "").unwrap();
+        git(t.path(), &["add", ".prism/prism.toml"]);
+        let tws = Workspace::at(t.path());
+        assert!(!ensure_gitignore(&tws).unwrap());
+        assert!(!tws.dir().join(".gitignore").exists());
+    }
+
     #[test]
     fn creates_the_tree() {
         let tmp = tempfile::tempdir().unwrap();
@@ -299,7 +396,7 @@ mod tests {
         }
         assert_eq!(
             std::fs::read_to_string(h.join(".gitignore")).unwrap(),
-            "runs/\nchats/\nuploads/\n"
+            GITIGNORE
         );
         assert_eq!(
             std::fs::read_to_string(h.join("mcp.json")).unwrap().trim(),

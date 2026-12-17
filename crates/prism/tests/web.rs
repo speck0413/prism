@@ -305,7 +305,11 @@ fn an_upload_is_saved_ignored_by_git_and_named_by_a_safe_project_path() {
     let app = t.p("root/app");
     assert_eq!(std::fs::read(app.join(rel)).unwrap(), b"\x89PNG1");
     let ignore = std::fs::read_to_string(app.join(".prism/.gitignore")).unwrap();
-    assert!(ignore.lines().any(|l| l == "uploads/"), "{ignore}");
+    // Everything under .prism/ is ignored (`*`), uploads included.
+    assert!(
+        ignore.lines().any(|l| l == "uploads/" || l == "*"),
+        "{ignore}"
+    );
     // The same name again does not overwrite.
     let (_, v2) = w.upload(&t, "a.png", Some(&origin), b"one");
     let (_, v3) = w.upload(&t, "a.png", Some(&origin), b"two");

@@ -408,7 +408,11 @@ instructions start to slip as context grows (defaults: budget 3.00 USD, max 2000
 Two files hold settings, and the project one wins where both say something.
 - **User settings**: `prism.toml` in the preferences folder. Your local inference servers, which
   backends and programs to use, and anything else that is yours alone.
-- **Project settings**: `.prism/prism.toml`, kept with the project (and in git).
+- **Project settings**: `.prism/prism.toml`, kept with the project. `.prism/.gitignore` (`*`,
+  `!.gitignore`) keeps everything under `.prism/` out of git: chats, uploads, runs, memory and
+  settings stay on this computer. A folder is set up when it is added (or the first time a listed
+  one is used); an older `.prism/` without that file gets it once, unless git already tracks
+  files there or the person has a `.gitignore` of their own.
 
 Prism reads the built-in defaults, then the user file, then the project file, key by key, so a
 project can override a single value and leave the rest. The tables `[remote]`, `[notify]` and
