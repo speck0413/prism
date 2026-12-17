@@ -1278,6 +1278,8 @@ fn the_method_list_names_every_new_method() {
         "build.start",
         "build.stop",
         "projects.add",
+        "projects.create",
+        "projects.kind",
         "projects.remove",
         "fs.dirs",
         "chat.info",
@@ -2815,13 +2817,101 @@ fn the_folder_browser_lists_folders_in_the_home_folder_only() {
         json!({"path": t.p("ws").display().to_string()}),
     );
     assert_eq!(kind, "bad_path");
+    // Start a new project inside a browsed folder: made, git-initialised, listed.
+    let n = r.call(
+        "projects.create",
+        json!({"parent": "~/shop", "name": "fresh"}),
+    );
+    assert_eq!(n["name"], "fresh");
+    assert_eq!(n["initialised"], false);
+    assert!(home.join("shop/fresh/.git").exists(), "git init ran");
+    let listed = std::fs::read_to_string(t.p("state/web-projects.json")).unwrap();
+    assert!(listed.contains("fresh"), "{listed}");
+    let (kind, msg) = r.fail(
+        "projects.create",
+        json!({"parent": "~/shop", "name": "fresh"}),
+    );
+    assert_eq!(kind, "bad_path");
+    assert!(
+        msg.contains("A folder named fresh is already here."),
+        "{msg}"
+    );
+    for bad in ["", "  ", "a/b", "a\\b", ".", "..", ".hidden"] {
+        let (kind, _) = r.fail("projects.create", json!({"parent": "~/shop", "name": bad}));
+        assert_eq!(kind, "bad_params", "{bad:?}");
+    }
+    let (kind, _) = r.fail(
+        "projects.create",
+        json!({"parent": t.p("ws").display().to_string(), "name": "x"}),
+    );
+    assert_eq!(kind, "bad_path", "outside home");
+    assert!(!t.p("ws").join("x").exists());
+    // A chat project: set up at once with its kind in its own config; back to an app clears it.
+    let c = r.call(
+        "projects.create",
+        json!({"parent": "~/shop", "name": "talk", "kind": "chat"}),
+    );
+    assert_eq!(c["initialised"], true);
+    let toml = home.join("shop/talk/.prism/prism.toml");
+    assert!(std::fs::read_to_string(&toml)
+        .unwrap()
+        .contains("[project]\nkind = \"chat\""));
+    assert!(home.join("shop/talk/.git").exists());
+    assert_eq!(
+        r.call("status", json!({"path": "~/shop/talk"}))["kind"],
+        "chat"
+    );
+
+    let k = r.call(
+        "projects.kind",
+        json!({"path": "~/shop/talk", "kind": "app"}),
+    );
+    assert_eq!(k["kind"], "app");
+    assert!(!std::fs::read_to_string(&toml)
+        .unwrap()
+        .contains("[project]"));
+    assert_eq!(
+        r.call("status", json!({"path": "~/shop/talk"}))["kind"],
+        "app"
+    );
+    r.call(
+        "projects.kind",
+        json!({"path": "~/shop/talk", "kind": "chat"}),
+    );
+    assert_eq!(
+        r.call("status", json!({"path": "~/shop/talk"}))["kind"],
+        "chat"
+    );
+    let (kind, _) = r.fail("projects.kind", json!({"path": "~/shop/talk", "kind": "x"}));
+    assert_eq!(kind, "bad_params");
+    let (kind, _) = r.fail(
+        "projects.kind",
+        json!({"path": "~/shop/fresh", "kind": "chat"}),
+    );
+    assert_eq!(kind, "not_initialised");
+    let (kind, _) = r.fail(
+        "projects.create",
+        json!({"parent": "~/shop", "name": "y", "kind": "zzz"}),
+    );
+    assert_eq!(kind, "bad_params");
     let g = r.call("projects.remove", json!({"path": "~/shop"}));
     assert_eq!(g["removed"], true);
     assert!(home.join("shop/.prism").is_dir(), "nothing on disk changes");
     let listed: Value =
         serde_json::from_str(&std::fs::read_to_string(t.p("state/web-projects.json")).unwrap())
             .unwrap();
-    assert_eq!(listed["added"], json!([]));
+    let added: Vec<&str> = listed["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert!(!added.iter().any(|p| p.ends_with("/shop")), "{added:?}");
+    assert_eq!(
+        added.len(),
+        2,
+        "only the two projects made above: {added:?}"
+    );
     assert_eq!(listed["hidden"].as_array().unwrap().len(), 1);
     r.close();
 }

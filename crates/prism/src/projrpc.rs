@@ -7,6 +7,7 @@
 
 use prism_core::registry::{self, Entry, Registry};
 use prism_core::rpc::{self as wire, ErrorKind, RpcError};
+use prism_core::workspace::Workspace;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -408,6 +409,81 @@ pub fn clone(url: &str, roots: &[PathBuf]) -> Res {
         ));
     }
     add(&to.display().to_string(), roots)
+}
+
+/// Start a new project: make a folder called `name` inside `parent`, `git init` it, put it on the list.
+pub fn create(parent: &str, name: &str, kind: &str, roots: &[PathBuf]) -> Res {
+    let chat = project_kind(kind)?;
+    let dir = inside(parent, &allowed(roots))?;
+    let name = name.trim();
+    if name.is_empty()
+        || name.contains(['/', '\\'])
+        || name.starts_with('.')
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err(err(
+            ErrorKind::BadParams,
+            "A project name is one plain folder name: no slashes, and not starting with a dot.",
+        ));
+    }
+    let to = dir.join(name);
+    if to.symlink_metadata().is_ok() {
+        return Err(err(
+            ErrorKind::BadPath,
+            format!("A folder named {name} is already here."),
+        ));
+    }
+    std::fs::create_dir(&to).map_err(|e| {
+        err(
+            ErrorKind::BadPath,
+            format!("The folder {name} could not be made: {e}"),
+        )
+    })?;
+    // Best effort: without git the folder is still a project.
+    let _ = std::process::Command::new("git")
+        .arg("init")
+        .current_dir(&to)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if chat {
+        // A chat project is set up at once, with its kind written in its own config.
+        let fail = |e: anyhow::Error| err(ErrorKind::Internal, format!("{e:#}"));
+        prism_core::init::init(&to).map_err(fail)?;
+        let ws = Workspace::find(&to).map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
+        prism_core::config::set_project_kind(&ws, true).map_err(fail)?;
+    }
+    add(&to.display().to_string(), roots)
+}
+
+fn project_kind(kind: &str) -> Result<bool, RpcError> {
+    match kind {
+        "" | "app" => Ok(false),
+        "chat" => Ok(true),
+        _ => Err(err(ErrorKind::BadParams, "A project is an app or a chat.")),
+    }
+}
+
+/// Turn a set-up project into a chat project or back into an app.
+pub fn set_kind(path: &str, kind: &str, roots: &[PathBuf]) -> Res {
+    let chat = project_kind(kind)?;
+    let dir = inside(path, &allowed(roots))?;
+    let ws = Workspace::find(&dir)
+        .ok()
+        .filter(|w| w.root == dir)
+        .ok_or_else(|| {
+            err(
+                ErrorKind::NotInitialised,
+                format!(
+                    "{} has no .prism/ yet; run init for it first",
+                    dir.display()
+                ),
+            )
+        })?;
+    prism_core::config::set_project_kind(&ws, chat)
+        .map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
+    Ok(json!({ "path": dir.display().to_string(), "kind": if chat { "chat" } else { "app" } }))
 }
 
 #[cfg(test)]

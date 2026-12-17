@@ -33,6 +33,7 @@ pub struct Config {
     pub permissions: PermissionsConfig,
     pub sandbox: SandboxConfig,
     pub design: DesignConfig,
+    pub project: ProjectConfig,
     pub detached: DetachedConfig,
     pub temp: TempConfig,
     pub prompt: PromptConfig,
@@ -690,6 +691,40 @@ impl Default for DetachedConfig {
     }
 }
 
+/// `[project]`: what the project is for. `kind = "chat"` is a folder to talk things over in;
+/// absent (or anything else) is an app, so every existing project stays one.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ProjectConfig {
+    pub kind: String,
+}
+
+impl ProjectConfig {
+    pub fn is_chat(&self) -> bool {
+        self.kind == "chat"
+    }
+}
+
+/// Make the project a chat project (`[project] kind = "chat"`) or an app again (the key is removed).
+pub fn set_project_kind(ws: &Workspace, chat: bool) -> Result<()> {
+    let path = ws.config_path();
+    let text = crate::text::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let mut doc: toml_edit::DocumentMut = text.parse().context("invalid prism.toml")?;
+    if chat {
+        if !doc.get("project").is_some_and(|t| t.is_table()) {
+            doc["project"] = toml_edit::table();
+        }
+        doc["project"]["kind"] = toml_edit::value("chat");
+    } else if let Some(t) = doc.get_mut("project").and_then(|t| t.as_table_mut()) {
+        t.remove("kind");
+        if t.is_empty() {
+            doc.remove("project");
+        }
+    }
+    std::fs::write(&path, doc.to_string())?;
+    Ok(())
+}
+
 /// `[design]`: what kind of UI the project builds (written by `prism init`, yours to change).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -989,6 +1024,7 @@ impl Default for Config {
             permissions: PermissionsConfig::default(),
             sandbox: SandboxConfig::default(),
             design: DesignConfig::default(),
+            project: ProjectConfig::default(),
             detached: DetachedConfig::default(),
             temp: TempConfig::default(),
             prompt: PromptConfig::default(),

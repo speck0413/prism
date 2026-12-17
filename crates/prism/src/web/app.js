@@ -242,7 +242,11 @@ function buildTabs() {
       h('span', { 'aria-hidden': 'true', html: `<svg viewBox="0 0 24 24">${ICONS[id]}</svg>` }), h('span', {}, label)));
   }
 }
+// A chat project is a folder to talk in: the screens for building an app stay out of its way.
+const APP_ONLY = ['plan', 'runs', 'board'];
+function isChatProject(path) { const s = app.summaries.get(path); return !!s && s.kind === 'chat'; }
 function show(tab) {
+  if (APP_ONLY.includes(tab) && isChatProject(app.project)) tab = 'chat';
   // A harness notice from Check setup is about Settings: the chat has its own setup card.
   if (tab !== 'settings') for (const t of document.querySelectorAll('#toasts .app-toast-setup')) t.remove();
   app.tab = tab;
@@ -393,6 +397,8 @@ function crumbs() {
   }
   setKids(el, h('span', { class: 'app-crumb' }, title), sub ? h('span', { class: 'app-crumb-sub' }, sub) : null);
   el.setAttribute('aria-label', `${title}${sub ? `, ${sub}` : ''}. Open the menu`);
+  const noApp = isChatProject(app.project);
+  for (const el of document.querySelectorAll('[data-tab]')) if (APP_ONLY.includes(el.dataset.tab)) el.hidden = noApp;
   const more = $('#chat-more');
   if (more) more.hidden = !(app.tab === 'chat' && app.project);
   const panel = $('#side-open');
@@ -407,6 +413,7 @@ function chatActions() {
   sheet('chat-actions', chatTitle(), h('div', { class: 'ui-menu', role: 'menu' },
     row('New chat', newChat),
     row('Topics', topicSheet),
+    isChatProject(chat.path) ? row('Start an app here', () => startApp(chat.path)) : null,
     t ? row('Hand off', () => send('/chat:handoff', true)) : null,
     here && !here.unsaved ? row('Delete this chat', () => deleteChat(chat.path, here)) : null));
 }
@@ -608,6 +615,7 @@ async function loadProjects() {
     }
   }));
   app.loaded = true;
+  if (APP_ONLY.includes(app.tab) && isChatProject(app.project)) show('chat');
   if (app.tab === 'home') renderHome();
   if (!$('#nav').hidden) renderNav();
 }
@@ -5808,6 +5816,51 @@ function addProjectSheet() {
   const openFilter = () => { filter.hidden = false; find.setAttribute('aria-expanded', 'true'); q.focus(); };
   const closeFilter = () => { q.value = ''; filter.hidden = true; find.setAttribute('aria-expanded', 'false'); narrow(); };
   const listEl = h('div', { class: 'app-folderlist', role: 'list', 'aria-label': 'Folders' });
+  // Start a new project in the folder being browsed: a name, then App or Just chat.
+  const newBox = h('div', { class: 'app-newproj' });
+  let newOpen = false; let newKind = 'app'; let creating = false;
+  const drawNew = () => {
+    newBtn.hidden = newOpen;
+    if (!newOpen) { setKids(newBox); return; }
+    const kinds = [['app', 'App', 'plan and build something'], ['chat', 'Just chat', 'a place to talk things over']];
+    setKids(newBox,
+      h('div', { class: 'app-fixrow' }, nameIn),
+      h('div', { class: 'app-kinds', role: 'radiogroup', 'aria-label': 'What kind of project' }, kinds.map(([k, label, hint]) => h('label', { class: 'app-kind' },
+        h('input', { type: 'radio', name: 'new-kind', value: k, checked: newKind === k, onchange: () => { newKind = k; } }),
+        h('span', {}, h('b', {}, label), ` — ${hint}`)))),
+      newErr,
+      h('div', { class: 'app-fixrow app-newbtns' },
+        h('button', { class: 'ui-btn', type: 'button', onclick: () => { newOpen = false; newErr.hidden = true; nameIn.value = ''; drawNew(); } }, 'Cancel'),
+        h('button', { class: 'ui-btn ui-btn-primary', type: 'button', id: 'new-create', onclick: () => createIt() }, 'Create')));
+  };
+  // On the row of the path field, so a short screen keeps its room; the form opens above it.
+  const newBtn = h('button', { class: 'ui-btn', type: 'button', id: 'new-project', onclick: () => { newOpen = true; drawNew(); nameIn.focus(); } }, 'New project');
+  const nameIn = h('input', { class: 'ui-input', type: 'text', id: 'new-name', placeholder: 'Name, like shop', 'aria-label': 'Name of the new project', autocapitalize: 'off', autocomplete: 'off', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'done',
+    oninput: () => { newErr.hidden = true; },
+    onkeydown: (e) => { if (e.key === 'Enter' && nameIn.value.trim()) { e.preventDefault(); createIt(); } } });
+  const newErr = h('p', { class: 'app-newerr', role: 'alert', hidden: true });
+  const createIt = async () => {
+    const name = nameIn.value.trim();
+    if (!name || creating || !folders.list) return;
+    creating = true; newErr.hidden = true;
+    let r;
+    try { r = await rpc.call('projects.create', { parent: folders.list.path, name, kind: newKind }); } catch (e) {
+      creating = false;
+      if (e.link) { toast('Reconnecting. Try again in a moment.'); return; }
+      newErr.textContent = e.message || "The project couldn't be made."; newErr.hidden = false;
+      return;
+    }
+    creating = false;
+    $('#add-project').close();
+    nameIn.value = '';
+    if (r.kind !== 'chat') { try { await rpc.call('init', { path: r.path }); } catch (e) { /* the plan screen says so */ } }
+    await loadProjects();
+    navShow(false);
+    setProject(r.path);
+    if (newKind === 'chat') { show('chat'); await openChat(); newChat(); return; }
+    plan.wantMode = 'import'; show('plan');
+  };
+  drawNew();
   let rows = []; let upRow = null; let none = null;
   const shownRows = () => rows.filter((r) => !r.hidden);
   const narrow = () => {
@@ -5841,7 +5894,8 @@ function addProjectSheet() {
       filter,
       listEl,
       l.cut ? h('div', { class: 'app-fempty' }, 'Only the first 2000 folders are shown.') : null,
-      h('div', { class: 'app-fixrow' }, typed, open));
+      newBox,
+      h('div', { class: 'app-fixrow' }, typed, open, newBtn));
     // A new folder: the filter stays open but empty, and the list starts at its top.
     q.value = '';
     narrow();
@@ -5906,10 +5960,19 @@ async function removeProject(p) {
   await loadProjects();
   renderHome();
 }
+// A chat project becomes an app: the kind is cleared, then Plan offers what it offers for the folder.
+async function startApp(path) {
+  try { await rpc.call('projects.kind', { path, kind: 'app' }); } catch (e) { toast(e.link ? 'Reconnecting. Try again in a moment.' : "It couldn't be changed."); return; }
+  await loadProjects();
+  setProject(path);
+  plan.wantMode = 'import';
+  show('plan');
+}
 function projectSheet(s) {
   menuSheet('project-menu', s.name, [
+    s.kind === 'chat' ? ['Start an app here', true, '', () => startApp(s.path)] : null,
     s.state === 'unknown' && (s.detail || '').includes('not set up') ? ['Set up this folder', true, '', () => setUpSheet(s.path, s.name)] : null,
-    ['Plan it with me', s.state !== 'missing', '', () => { setProject(s.path); plan.wantMode = 'new'; show('plan'); }],
+    s.kind === 'chat' ? null : ['Plan it with me', s.state !== 'missing', '', () => { setProject(s.path); plan.wantMode = 'new'; show('plan'); }],
     ['Remove from the list', true, '', () => removeProject(s), true],
   ]);
 }

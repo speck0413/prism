@@ -71,6 +71,8 @@ pub const METHODS: &[&str] = &[
     "build.start",
     "build.stop",
     "projects.add",
+    "projects.create",
+    "projects.kind",
     "projects.remove",
     "fs.dirs",
     "projects.likely",

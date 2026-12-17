@@ -149,6 +149,47 @@ function check(cond, what) {
     await ap.getByRole('button', { name: 'Add this folder: haunted-house' }).tap();
     await page.locator('#setup-sheet').getByText("This folder isn't set up yet").waitFor();
     check(true, 'the folder is added (it asks to set it up)');
+    // Start a new project in the folder being browsed: name it, Create, land on Plan with New app.
+    await page.locator('#setup-sheet').getByRole('button', { name: 'Not now' }).tap();
+    await page.locator('#nav-open').tap();
+    await page.locator('#nav .app-navtop', { hasText: 'Add a project' }).tap();
+    await ap.getByRole('button', { name: 'New project' }).tap();
+    const nm = ap.getByRole('textbox', { name: 'Name of the new project' });
+    await nm.waitFor();
+    await shot('new-name');
+    await nm.fill('brand-new');
+    await ap.getByRole('button', { name: 'Create', exact: true }).tap();
+    await page.getByRole('button', { name: 'Plan mode: New app' }).waitFor();
+    check(await page.getByRole('button', { name: 'Plan mode: New app' }).getAttribute('aria-pressed') === 'true', 'a new project lands on Plan with New app');
+    const made = path.join(HOME, 'Documents', 'work', 'haunted-house', 'brand-new');
+    check(fs.existsSync(path.join(made, '.git')), 'the new project folder was made inside the browsed folder and has git');
+    await shot('new-plan');
+    // The same name again is refused in plain words and the sheet stays open.
+    await page.locator('#nav-open').tap();
+    await page.locator('#nav .app-navtop', { hasText: 'Add a project' }).tap();
+    await ap.getByRole('button', { name: 'New project' }).tap();
+    await nm.fill('brand-new');
+    await ap.getByRole('button', { name: 'Create', exact: true }).tap();
+    await ap.getByText('A folder named brand-new is already here.').waitFor();
+    check(await ap.isVisible(), 'an existing name is refused in plain words and the sheet stays open');
+    await shot('new-refused');
+    // Just chat: a folder to talk in. It lands on a chat; Plan, Runs and Board are hidden; Files stays.
+    await nm.fill('talk-room');
+    await ap.getByRole('radio', { name: /Just chat/ }).check();
+    await shot('new-chat-type');
+    await ap.getByRole('button', { name: 'Create', exact: true }).tap();
+    await page.locator('#view-chat').waitFor({ state: 'visible' });
+    const tabs = async () => page.evaluate(() => [...document.querySelectorAll('#bottomtabs [data-tab]')].filter((b) => !b.hidden && getComputedStyle(b).display !== 'none').map((b) => b.dataset.tab));
+    check(JSON.stringify(await tabs()) === '["chat","files"]', `a chat project shows only Chat and Files (${await tabs()})`);
+    check(fs.existsSync(path.join(HOME, 'Documents', 'work', 'haunted-house', 'talk-room', '.git')), 'a chat project has git too');
+    check(fs.readFileSync(path.join(HOME, 'Documents', 'work', 'haunted-house', 'talk-room', '.prism', 'prism.toml'), 'utf8').includes('kind = "chat"'), 'the kind is kept in the project\'s own config');
+    await shot('chat-project');
+    await page.locator('#chat-more').tap();
+    await page.getByRole('button', { name: 'Start an app here' }).tap();
+    await page.getByRole('button', { name: 'Plan mode: New app' }).waitFor();
+    check(JSON.stringify(await tabs()) === '["chat","runs","files","plan","board"]', `Start an app here brings the app screens back (${await tabs()})`);
+    check(!fs.readFileSync(path.join(HOME, 'Documents', 'work', 'haunted-house', 'talk-room', '.prism', 'prism.toml'), 'utf8').includes('kind = "chat"'), 'the chat kind is cleared');
+    await shot('chat-to-app');
     await ctx.close();
 
     // A real scroll gesture over the list. Playwright's mobile WebKit can only tap (no drag, no

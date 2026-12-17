@@ -869,3 +869,12 @@ body.app-viewing .ui-app { visibility: hidden; }
 #mode-sheet .app-choice { padding-block: var(--ui-space-2); margin-bottom: var(--ui-space-2); }
 .app-plandoc { display: grid; gap: var(--ui-space-1); }
 .app-listing-error { color: var(--ui-status-error-fg); }
+
+/* Add a project > New project */
+.app-newproj { display: flex; flex-direction: column; gap: var(--ui-space-2); }
+.app-kinds { display: flex; flex-direction: column; gap: var(--ui-space-1); }
+.app-kind { display: flex; gap: var(--ui-space-2); align-items: center; min-height: 32px; }
+.app-newerr { color: var(--ui-status-error-fg); margin: 0; }
+.app-newbtns { justify-content: flex-end; }
+[data-tab][hidden] { display: none !important; }
+.app-fixrow [hidden] { display: none !important; }

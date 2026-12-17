@@ -346,6 +346,8 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "build.start" => build_start(c),
         "build.stop" => build_stop(c),
         "projects.add" => projects_add(c),
+        "projects.create" => projects_create(c),
+        "projects.kind" => projects_kind(c),
         "projects.remove" => projects_remove(c),
         "fs.dirs" => fs_dirs(c),
         "projects.likely" => projects_likely(c),
@@ -583,7 +585,10 @@ fn status(c: &Call) -> Res {
         ..DashContext::default()
     };
     let summary = dashboard::summary_with(&Entry::local(ws.root.display().to_string()), &cx);
-    serde_json::to_value(summary).map_err(internal)
+    let mut v = serde_json::to_value(summary).map_err(internal)?;
+    let chat = prism_core::config::Config::load(&ws).is_ok_and(|cfg| cfg.project.is_chat());
+    v["kind"] = json!(if chat { "chat" } else { "app" });
+    Ok(v)
 }
 
 fn sessions_list(c: &Call) -> Res {
@@ -2400,6 +2405,19 @@ fn build_stop(c: &Call) -> Res {
 
 fn projects_add(c: &Call) -> Res {
     projrpc::add(c.str("path")?, &c.shared.roots)
+}
+
+fn projects_create(c: &Call) -> Res {
+    projrpc::create(
+        c.str("parent")?,
+        c.str("name")?,
+        c.opt_str("kind")?.unwrap_or("app"),
+        &c.shared.roots,
+    )
+}
+
+fn projects_kind(c: &Call) -> Res {
+    projrpc::set_kind(c.str("path")?, c.str("kind")?, &c.shared.roots)
 }
 
 fn projects_remove(c: &Call) -> Res {
