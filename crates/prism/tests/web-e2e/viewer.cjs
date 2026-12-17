@@ -3,6 +3,7 @@
 // read the app's cookies or call its API; /open and a link in an answer open it too; an outside
 // site that refuses framing gets the plain "Open in browser" message, one that allows it shows.
 const { webkit, chromium, devices } = require('playwright');
+const { enter } = require('./enter.cjs');
 const { spawn } = require('child_process');
 const http = require('http');
 const path = require('path');
@@ -192,13 +193,13 @@ function outside() {
     const msg = page.locator('#message');
     await msg.waitFor();
     await msg.fill('/open docs/report.html');
-    await msg.press('Enter');
+    await enter(msg);
     await page.getByRole('dialog', { name: 'Viewing report.html' }).waitFor();
     await frame.locator('#r').waitFor({ timeout: 10000 });
     check(true, '/open docs/report.html opens it from the chat');
     await page.getByRole('button', { name: 'Close' }).click();
     await msg.fill('see [the report](docs/report.html)');
-    await msg.press('Enter');
+    await enter(msg);
     const link = page.locator('.app-msg.assistant a', { hasText: 'the report' }).last();
     await link.waitFor({ timeout: 20000 });
     await link.click();
@@ -209,7 +210,7 @@ function outside() {
     await page.locator('#file-input').setInputFiles({ name: 'card.html', mimeType: 'text/html', buffer: Buffer.from('<h1 id="c">attached card</h1>') });
     await page.waitForFunction(() => document.querySelector('#attached .app-chip[title="card.html"]') && !document.querySelector('#attached .up'));
     await msg.fill('look at this');
-    await msg.press('Enter');
+    await enter(msg);
     const chip = page.locator('.app-msg.user').last().getByRole('button', { name: 'Open card.html' });
     await chip.waitFor({ timeout: 20000 });
     await chip.click();
@@ -234,9 +235,9 @@ function outside() {
       };
     });
     await msg.fill('compare documents');
-    await msg.press('Enter');
+    await enter(msg);
     await page.waitForFunction(() => document.querySelector('#message').value === 'compare documents' && document.querySelectorAll('#attached .app-chip').length === 3);
-    await msg.press('Enter');
+    await enter(msg);
     await page.locator('.app-msg.assistant').filter({ hasText: 'prism docs search' }).last().waitFor({ timeout: 20000 });
     await page.reload();
     const docsRow = page.locator('.app-msg.user').filter({ hasText: 'compare documents' }).last();
@@ -267,7 +268,7 @@ function outside() {
     check(edge.border === '1px' && edge.stripe === '3px' && edge.top !== '0px' && edge.color !== 'rgba(0, 0, 0, 0)', `the converting chip has a straight yellow edge (${JSON.stringify(edge)})`);
     await page.locator('#attached .app-chip.up').screenshot({ path: path.join(SHOTS, 'converting-chip-edge.png') });
     await msg.fill('summarise the manual');
-    await msg.press('Enter');
+    await enter(msg);
     await page.locator('#attached .app-chipstate', { hasText: 'sends when done' }).waitFor({ timeout: 10000 });
     await shot(page, 'attachment-waiting');
     check(await msg.inputValue() === 'summarise the manual', 'a message waits in the box while its file converts');
@@ -278,7 +279,7 @@ function outside() {
     await page.locator('#attached').getByRole('button', { name: 'Remove manual.pdf' }).click();
     await page.locator('#file-input').setInputFiles({ name: 'manual.pdf', mimeType: 'application/pdf', buffer: textPdf(400) });
     await converting.waitFor({ timeout: 20000 });
-    await msg.press('Enter');
+    await enter(msg);
     await page.locator('.app-msg.assistant').filter({ hasText: '(400 pages)' }).last().waitFor({ timeout: 30000 });
     check(true, 'the waiting message went by itself once the conversion ended');
 
@@ -287,7 +288,7 @@ function outside() {
     await page.route('**/api/upload?*name=late.txt*', async (route) => { await new Promise((r) => setTimeout(r, 2500)); await route.continue(); });
     await page.locator('#file-input').setInputFiles({ name: 'late.txt', mimeType: 'text/plain', buffer: Buffer.from('late file\n') });
     await msg.fill('read the late file');
-    await msg.press('Enter');
+    await enter(msg);
     await page.locator('#attached .app-chipstate', { hasText: /Uploading… · sends when done/ }).waitFor({ timeout: 2000 });
     check(!(await page.locator('.ui-toast', { hasText: 'Wait for the upload to finish' }).count()), 'Enter during an upload shows no wait-and-drop toast');
     await page.locator('.app-msg.user').filter({ hasText: 'read the late file' }).last().waitFor({ timeout: 20000 });
@@ -297,7 +298,7 @@ function outside() {
     // Outside sites: one that refuses framing gets the plain message; one that allows it shows.
     for (const p of ['deny', 'csp']) {
       await msg.fill(`/open http://localhost:${sitePort}/${p}`);
-      await msg.press('Enter');
+      await enter(msg);
       const refused = page.locator('.app-web-refused');
       await refused.waitFor({ timeout: 15000 });
       check((await refused.innerText()).includes("doesn't let other apps show it") && await refused.getByRole('button', { name: 'Open in browser' }).isVisible(),
@@ -306,7 +307,7 @@ function outside() {
       await page.getByRole('button', { name: 'Close' }).click();
     }
     await msg.fill(`/open http://localhost:${sitePort}/fine`);
-    await msg.press('Enter');
+    await enter(msg);
     await frame.locator('#fine').waitFor({ timeout: 10000 });
     await page.waitForTimeout(1500);
     check(await page.locator('.app-web-refused').count() === 0, 'a site that allows framing shows inside');
@@ -314,7 +315,7 @@ function outside() {
     await shot(page, 'viewer-outside-site');
     await page.getByRole('button', { name: 'Close' }).click();
     await msg.fill('/open javascript:alert(1)');
-    await msg.press('Enter');
+    await enter(msg);
     await page.getByText('Only web pages (http or https) and files of this project can be opened.').waitFor();
     check(await page.locator('.app-web').count() === 0, 'anything else is refused with one sentence');
   } finally {

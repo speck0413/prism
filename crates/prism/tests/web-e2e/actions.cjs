@@ -3,6 +3,7 @@
 // an older record (no place sent, a topic file without session or message ids) still offer Edit,
 // Resend and Branch from here, and they work.
 const { chromium, devices } = require('playwright');
+const { enter } = require('./enter.cjs');
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -45,7 +46,7 @@ async function earlierTries(browser, url) {
   await page.getByRole('button', { name: /^Open project garden/ }).click();
   const box = page.getByRole('textbox', { name: 'Message' });
   const log = page.getByRole('log', { name: 'Conversation' });
-  const send = async (s) => { await box.fill(s); await box.press('Enter'); };
+  const send = async (s) => { await box.fill(s); await enter(box); };
   const ready = () => page.getByText('Ready', { exact: true }).waitFor();
   const fail = async (s) => {
     fs.writeFileSync(path.join(process.env.PRISM_TEST_DIR, 'fail-next'), '');
@@ -115,7 +116,7 @@ async function firstMessage(page, text) {
   await box.waitFor();
   await page.evaluate(() => newChat());
   await page.getByText('Ask about acts').waitFor();
-  await box.fill(text); await box.press('Enter');
+  await box.fill(text); await enter(box);
   const log = page.getByRole('log', { name: 'Conversation' });
   await log.getByText('echo ' + text).waitFor({ timeout: 20000 });
   await page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
@@ -140,7 +141,7 @@ async function firstMessage(page, text) {
     const mine = log.locator('.app-msg.user:not(.command)');
     const ready = () => page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
     for (const w of ['one', 'two', 'three']) {
-      await box.fill(w); await box.press('Enter');
+      await box.fill(w); await enter(box);
       await log.getByText('echo ' + w).waitFor({ timeout: 20000 });
       await ready();
     }
@@ -214,7 +215,7 @@ async function firstMessage(page, text) {
     // The agent proposes a rule: a card, nothing kept until the person taps Keep.
     const D = process.env.PRISM_TEST_DIR;
     fs.writeFileSync(`${D}/say.propose`, 'Done.\\nSIGNAL: rule dates are written as YYYY-MM-DD');
-    await box.fill('propose'); await box.press('Enter');
+    await box.fill('propose'); await enter(box);
     await page.getByText('Keep this as a rule for every later chat and run?').waitFor({ timeout: 20000 });
     check(fs.readFileSync(rulesFile, 'utf8').split('\n').length === 2, 'a proposed rule is not kept before the tap');
     check(!(await log.innerText()).includes('SIGNAL: rule') && (await log.locator('.app-msg.assistant').last().getAttribute('data-text')) === 'Done.', 'the SIGNAL: rule line is not in the answer or its copy');
@@ -259,7 +260,7 @@ async function firstMessage(page, text) {
     let left = [];
     for (let i = 0; i < 40; i++) { left = await mine.evaluateAll((els) => els.map((e) => e.dataset.text)); if (left.join('|') === 'one') break; await page.waitForTimeout(250); }
     check(left.join('|') === 'one' && await log.getByText('echo three').count() === 0, `Resend of an older message runs it again, the later ones gone (${left})`);
-    await box.fill('four'); await box.press('Enter');
+    await box.fill('four'); await enter(box);
     await log.getByText('echo four').waitFor({ timeout: 20000 });
     await ready();
     // Branch from an older message: a new chat with the conversation up to it.

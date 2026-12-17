@@ -20,6 +20,12 @@ function start() {
     p.on('exit', (c) => { clearTimeout(timer); if (!server) reject(new Error('prism web exited ' + c + ': ' + out)); });
   });
 }
+// A page load can be cancelled when the machine is busy: try again.
+async function visit(page, url) {
+  for (let i = 0; ; i++) {
+    try { await page.goto(url); return; } catch (e) { if (i >= 3) throw e; await page.waitForTimeout(500); }
+  }
+}
 function check(cond, what) {
   if (!cond) throw new Error('failed: ' + what);
   console.log('ok', what);
@@ -32,12 +38,14 @@ function check(cond, what) {
     const ctx = await browser.newContext({ ...devices['iPhone 15'], colorScheme: 'light' });
     const page = await ctx.newPage();
     page.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });
-    await page.goto(`http://127.0.0.1:${port}/`);
+    await visit(page, `http://127.0.0.1:${port}/`);
     await page.getByRole('button', { name: /^Open project acts \([^)]*iroot\/acts\)/ }).tap();
     const box = page.getByRole('textbox', { name: 'Message' });
     const log = page.getByRole('log', { name: 'Conversation' });
     const mine = log.locator('.app-msg.user:not(.command)');
     const acts = page.getByRole('menu', { name: 'Message actions' });
+    // On the phone's keyboard Return adds a line, so a message is sent with the Send button.
+    const sendIt = () => page.locator('#send').tap();
     // Ready is the answer being finished; the holder then records the turn in the chat's topic
     // (and says so in a topics event carrying the message count). A Resend or Edit sent before that
     // waits behind the record, so the question it asks can come late. Wait for the record too.
@@ -59,7 +67,7 @@ function check(cond, what) {
     // later ones?") must come into view, not wait below the screen.
     const long = 'a long message to fill the screen with some words so the chat is tall enough to scroll ';
     for (let i = 0; i < 9; i++) {
-      await box.fill(`m${i} ${long.repeat(3)}`); await box.press('Enter');
+      await box.fill(`m${i} ${long.repeat(3)}`); await sendIt();
       await log.getByText(`echo m${i} `).waitFor({ timeout: 20000 });
       await ready();
     }
@@ -72,7 +80,7 @@ function check(cond, what) {
       await acts.getByRole('menuitem', { name: new RegExp('^' + word) }).tap();
       if (word === 'Edit') {
         await page.locator('#editbar').waitFor({ state: 'visible' });
-        await box.fill('m0 edited'); await box.press('Enter');
+        await box.fill('m0 edited'); await sendIt();
       }
       const card = log.locator('.app-ask').last();
       await card.waitFor({ timeout: 10000 });
@@ -81,11 +89,11 @@ function check(cond, what) {
       await card.getByRole('button', { name: 'Delete the later ones' }).tap();
       await ready();
       await box.blur();
-      if (word === 'Resend') for (let i = 1; i < 4; i++) { await box.fill(`m${i} ${long.repeat(3)}`); await box.press('Enter'); await log.getByText(`echo m${i} `).waitFor({ timeout: 20000 }); await ready(); }
+      if (word === 'Resend') for (let i = 1; i < 4; i++) { await box.fill(`m${i} ${long.repeat(3)}`); await sendIt(); await log.getByText(`echo m${i} `).waitFor({ timeout: 20000 }); await ready(); }
     }
     await box.blur();
     for (const w of ['one', 'two', 'three']) {
-      await box.fill(w); await box.press('Enter');
+      await box.fill(w); await sendIt();
       await log.getByText('echo ' + w).waitFor({ timeout: 20000 });
       await ready();
     }
@@ -96,8 +104,9 @@ function check(cond, what) {
       await touch(mine.nth(i), 'touchend');
       await acts.waitFor({ timeout: 3000 });
     };
+    const two = (await mine.allInnerTexts()).findIndex((t) => t.trim() === 'two');
     // Edit: one tap.
-    await open(1);
+    await open(two);
     await acts.getByRole('menuitem', { name: /^Edit/ }).tap();
     await acts.waitFor({ state: 'hidden', timeout: 3000 });
     check((await box.inputValue()) === 'two' && await page.locator('#editbar').isVisible(), `a tap on Edit puts the message in the box with the edit bar (${JSON.stringify(await box.inputValue())})`);
@@ -119,7 +128,7 @@ function check(cond, what) {
     const deaden = () => page.evaluate(() => { window.__old = rpc.ws; rpc.ws.send = () => {}; });
     const recovered = () => page.waitForFunction(() => rpc.up && rpc.ws && rpc.ws !== window.__old, null, { timeout: 15000 });
     for (const w of ['alpha', 'beta']) {
-      await box.fill(w); await box.press('Enter');
+      await box.fill(w); await sendIt();
       await log.getByText('echo ' + w).waitFor({ timeout: 20000 });
       await ready();
     }
@@ -198,7 +207,7 @@ function check(cond, what) {
       };
     });
     const hp = await heic.newPage();
-    await hp.goto(`http://127.0.0.1:${port}/`);
+    await visit(hp, `http://127.0.0.1:${port}/`);
     await hp.getByRole('button', { name: /^Open project acts \([^)]*iroot\/acts\)/ }).tap();
     await hp.getByRole('textbox', { name: 'Message' }).waitFor();
     await hp.locator('#file-input').setInputFiles({ name: 'IMG_0001.HEIC', mimeType: 'image/heic', buffer: Buffer.from('not really a photo') });
@@ -224,7 +233,7 @@ function check(cond, what) {
         window.createImageBitmap = (blob, ...rest) => (blob && /hei[cf]/.test(blob.type) ? Promise.reject(new Error('no decoder')) : real(blob, ...rest));
       });
       const bp = await bare.newPage();
-      await bp.goto(`http://127.0.0.1:${port}/`);
+      await visit(bp, `http://127.0.0.1:${port}/`);
       await bp.getByRole('button', { name: /^Open project acts \([^)]*iroot\/acts\)/ }).tap();
       await bp.getByRole('textbox', { name: 'Message' }).waitFor();
       await bp.locator('#file-input').setInputFiles({ name: 'IMG_0002.heic', mimeType: 'image/heic', buffer: Buffer.from('not really a photo') });
@@ -234,6 +243,58 @@ function check(cond, what) {
       await bp.locator('.ui-toast', { hasText: /JPEG/ }).first().waitFor({ timeout: 5000 });
       check(true, 'the message names the way out (Photos, Share, Options, Most Compatible)');
       await bare.close();
+    }
+
+    // Return on the phone's on-screen keyboard adds a line; the Send button sends.
+    {
+      const tctx = await browser.newContext({ ...devices['iPhone 15'], hasTouch: true, isMobile: true, deviceScaleFactor: 2, colorScheme: 'light' });
+      const tp = await tctx.newPage();
+      await visit(tp, `http://127.0.0.1:${port}/`);
+      await tp.getByRole('button', { name: /^Open project acts \([^)]*iroot\/acts\)/ }).tap();
+      const tb = tp.getByRole('textbox', { name: 'Message' });
+      const tlog = tp.getByRole('log', { name: 'Conversation' });
+      await tlog.locator('.app-msg.user:not(.command)').first().waitFor({ timeout: 20000 });
+      await tp.waitForTimeout(500);
+      const before = await tlog.locator('.app-msg.user:not(.command)').count();
+      await tb.tap();
+      await tp.keyboard.type('one'); await tp.keyboard.press('Enter'); await tp.keyboard.type('two');
+      check((await tb.inputValue()) === 'one\ntwo', `Return on a touch screen adds a line (${JSON.stringify(await tb.inputValue())})`);
+      check(await tlog.locator('.app-msg.user:not(.command)').count() === before, 'Return on a touch screen sends nothing');
+      check((await tb.getAttribute('enterkeyhint')) === 'enter', 'the touch Return key is labelled return, not send');
+      const sb = await tp.locator('#send').boundingBox();
+      const vp = tp.viewportSize();
+      check(sb && sb.y >= 0 && sb.y + sb.height <= vp.height && sb.x + sb.width <= vp.width, 'the Send button is on the screen with two lines typed');
+      const shotsDir = process.env.ENTER_SHOTS;
+      if (shotsDir) { require('fs').mkdirSync(shotsDir, { recursive: true }); await tp.screenshot({ path: `${shotsDir}/two-lines-iphone.png` }); }
+      await tp.locator('#send').tap();
+      const bubble = tlog.locator('.app-msg.user:not(.command)').last();
+      await bubble.waitFor({ timeout: 15000 });
+      await tp.waitForFunction(() => /one\s*\n?\s*two/.test(document.querySelector('#transcript .app-msg.user:not(.command):last-of-type')?.innerText || ''), null, { timeout: 10000 });
+      const lines = await bubble.evaluate((el) => { const r = document.createRange(); r.selectNodeContents(el); const rects = [...r.getClientRects()]; return new Set(rects.map((x) => Math.round(x.top))).size; });
+      check(lines >= 2, `the sent bubble shows two lines (${lines})`);
+      check((await tb.inputValue()) === '', 'the box is empty after Send');
+      await tctx.close();
+    }
+
+    // A desktop keyboard keeps its rule: Enter sends, Shift+Enter adds a line.
+    {
+      const dctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
+      const dp = await dctx.newPage();
+      await visit(dp, `http://127.0.0.1:${port}/`);
+      await dp.getByRole('button', { name: /^Open project acts \([^)]*iroot\/acts\)/ }).click();
+      const db = dp.getByRole('textbox', { name: 'Message' });
+      const dlog = dp.getByRole('log', { name: 'Conversation' });
+      await dlog.locator('.app-msg.user:not(.command)').first().waitFor({ timeout: 20000 });
+      await dp.waitForTimeout(500);
+      await db.click();
+      await dp.keyboard.type('up'); await dp.keyboard.press('Shift+Enter'); await dp.keyboard.type('down');
+      check((await db.inputValue()) === 'up\ndown', `Shift+Enter on a desktop keyboard adds a line (${JSON.stringify(await db.inputValue())})`);
+      check((await db.getAttribute('enterkeyhint')) === 'send', 'the desktop Enter key stays labelled send');
+      const n = await dlog.locator('.app-msg.user:not(.command)').count();
+      await dp.keyboard.press('Enter');
+      await dp.waitForFunction((n) => document.querySelectorAll('#transcript .app-msg.user:not(.command)').length === n + 1, n, { timeout: 15000 });
+      check((await db.inputValue()) === '', 'Enter on a desktop keyboard sends the message');
+      await dctx.close();
     }
   } finally {
     await browser.close();

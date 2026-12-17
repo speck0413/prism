@@ -9,6 +9,7 @@
 //   2. A plain-HTTP page: "Notifications need the Tailscale (HTTPS) address".
 //   3. The Home Screen app: turn on, the switches, Send test, a run that needs you, the tap.
 const { chromium, devices } = require('playwright');
+const { enter } = require('./enter.cjs');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const http = require('http');
@@ -262,7 +263,7 @@ function fakePush({ endpoint }) {
     for (const i of [k, k + 1]) fs.writeFileSync(`${D}/reply.${i}`, 'SIGNAL: changes_needed tried the obvious fix');
     const ask = page.getByRole('textbox', { name: 'What the run should do' });
     await ask.fill('make it work');
-    await ask.press('Enter');
+    await enter(ask);
     p = await nextPost(60000);
     msg = JSON.parse(decrypt(p.body, sub.jwk, sub.auth));
     check(msg.kind === 'needs_you' && msg.title === 'notify needs you', `a run that stopped says needs you (${msg.title})`);

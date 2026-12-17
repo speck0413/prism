@@ -1367,6 +1367,18 @@ function chatTitle() {
   return chat.id || (chat.want !== 'new' && chat.want !== 'auto') ? 'Chat' : 'New chat';
 }
 
+// An on-screen keyboard (a touch screen that cannot hover) has no Shift+Return, so there Return adds
+// a line and the Send button sends. A physical keyboard keeps Enter = send. Checked on each key, as
+// a keyboard can be attached later. An iPad with a hardware keyboard still reports a coarse pointer,
+// so it cannot be told apart and gets the on-screen rule.
+function onScreenKeys() {
+  try { return matchMedia('(pointer: coarse)').matches && matchMedia('(hover: none)').matches; } catch (_) { return false; }
+}
+function enterSends(e) {
+  return e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing && !onScreenKeys();
+}
+// The label on the on-screen Return key: "return" on a touch screen, else the given word.
+function enterHint(word) { return onScreenKeys() ? 'enter' : word; }
 function chatView() {
   const view = $('#view-chat');
   if (view.dataset.built === chat.path) return;
@@ -1380,11 +1392,11 @@ function chatView() {
   }
   const box = h('textarea', {
     class: 'ui-textarea', id: 'message', rows: '1', 'aria-label': 'Message',
-    placeholder: 'Message', enterkeyhint: 'send', 'aria-controls': 'slash',
+    placeholder: 'Message', enterkeyhint: enterHint('send'), 'aria-controls': 'slash',
     onkeydown: (e) => {
       if (e.isComposing) return;
       if (slashKey(e)) return;
-      if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); submit(); }
+      if (enterSends(e)) { e.preventDefault(); submit(); }
       if (e.key === 'j' && e.ctrlKey) { e.preventDefault(); box.setRangeText('\n', box.selectionStart, box.selectionEnd, 'end'); grow(); }
       if (e.key === 'Escape' && chat.editing) { e.preventDefault(); stopEdit(); box.value = ''; grow(); updateSend(); }
     },
@@ -1428,7 +1440,7 @@ function chatView() {
             h('span', { class: 'lbl' }, 'Ask'), h('span', { 'aria-hidden': 'true' }, '▾')),
           h('span', { class: 'grow' }),
           h('button', { class: 'app-sendbtn', type: 'submit', id: 'send', 'aria-label': 'Send (Enter)', disabled: true }, icon('send'))))),
-    h('div', { class: 'app-hint' }, 'Enter sends. Shift+Enter or Ctrl+J adds a line. / lists the commands.'));
+    h('div', { class: 'app-hint' }, onScreenKeys() ? 'Return adds a line. Tap send to send. / lists the commands.' : 'Enter sends. Shift+Enter or Ctrl+J adds a line. / lists the commands.'));
   chat.el = $('#transcript');
   chat.el.addEventListener('touchstart', pressStart, { passive: true });
   chat.el.addEventListener('touchmove', pressMove, { passive: false });
@@ -3203,14 +3215,14 @@ function runBox() {
   const start = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', id: 'run-start', disabled: going || !runs.request.trim(), onclick: startNow }, 'Start');
   const input = h('textarea', {
     class: 'ui-textarea', id: 'run-request', rows: '1', placeholder: 'What should it do?',
-    'aria-label': 'What the run should do', enterkeyhint: 'go', disabled: going,
+    'aria-label': 'What the run should do', enterkeyhint: enterHint('go'), disabled: going,
     oninput: (e) => {
       runs.request = e.target.value; start.disabled = !runs.request.trim();
       e.target.style.height = 'auto'; e.target.style.height = Math.min(e.target.scrollHeight + 2, 160) + 'px';
     },
     onkeydown: (e) => {
       if (e.isComposing) return;
-      if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); startNow(); }
+      if (enterSends(e)) { e.preventDefault(); startNow(); }
     },
   });
   input.value = runs.request;
@@ -4961,9 +4973,9 @@ function planHome() {
   const greyed = l.modes.filter((x) => x.enabled === false);
   const appSized = mode.value === 'feature' && l.folder === 'planned';
   const idea = h('textarea', {
-    class: 'ui-textarea', id: 'plan-idea', rows: '2', placeholder: hint, 'aria-label': hint.replace('?', ''), enterkeyhint: 'go',
+    class: 'ui-textarea', id: 'plan-idea', rows: '2', placeholder: hint, 'aria-label': hint.replace('?', ''), enterkeyhint: enterHint('go'),
     oninput: (e) => { plan.idea = e.target.value; go.disabled = !importing && !plan.idea.trim(); },
-    onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); startPlan(); } },
+    onkeydown: (e) => { if (enterSends(e)) { e.preventDefault(); startPlan(); } },
   });
   idea.value = plan.idea;
   const earlier = (l.plans || []).map((p) => h('div', { class: 'app-planrow' },
@@ -5235,7 +5247,7 @@ function planLog() {
 // ---- the answer box: Enter sends after a short Undo; Shift+Enter or Ctrl+Enter adds a line
 function planComposer() {
   const box = h('textarea', {
-    class: 'ui-textarea', id: 'plan-answer', rows: '2', 'aria-label': 'Your answer', enterkeyhint: 'send', 'aria-controls': 'plan-ta',
+    class: 'ui-textarea', id: 'plan-answer', rows: '2', 'aria-label': 'Your answer', enterkeyhint: enterHint('send'), 'aria-controls': 'plan-ta',
     placeholder: 'Type your answer. To answer one, start with its number: 4. your wording',
     onkeydown: planKey, oninput: () => { growBox(box); planBar(); },
     onclick: () => planBar(), onkeyup: (e) => { if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') planBar(); },
@@ -5248,7 +5260,7 @@ function planComposer() {
     h('div', { class: 'app-box' }, box,
       h('div', { class: 'app-composer-row' }, h('span', { id: 'plan-chip' }), h('span', { class: 'grow' }),
         h('button', { class: 'app-sendbtn', type: 'submit', id: 'plan-send', 'aria-label': 'Send (Enter)', disabled: true }, icon('send')))),
-    h('div', { class: 'app-hint' }, 'Enter sends. Shift+Enter or Ctrl+Enter adds a line. Tab takes the marked suggestion.'));
+    h('div', { class: 'app-hint' }, onScreenKeys() ? 'Return adds a line. Tap send to send.' : 'Enter sends. Shift+Enter or Ctrl+Enter adds a line. Tab takes the marked suggestion.'));
 }
 function growBox(box) {
   const cs = getComputedStyle(box);
@@ -5337,6 +5349,7 @@ function planKey(e) {
   if (shown && e.key === 'Tab' && !e.shiftKey) { e.preventDefault(); taTake(plan.popup.sel); return; }
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.target.setRangeText('\n', e.target.selectionStart, e.target.selectionEnd, 'end'); growBox(e.target); planBar(); return; }
   if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+    if (!shown && onScreenKeys()) return;
     e.preventDefault();
     const empty = !e.target.value.trim() && plan.cur.lines.some((l) => l.unsent && l.state !== 'open');
     if (shown && !empty) taTake(plan.popup.sel); else submitAnswer();

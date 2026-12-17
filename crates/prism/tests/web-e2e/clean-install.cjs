@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
 const { chromium, webkit, devices } = require('playwright');
+const { enter } = require('./enter.cjs');
 
 const bin = process.env.PRISM_BIN;
 const root = path.join(path.dirname(process.env.WEB_ROOT), 'clean');
@@ -106,7 +107,7 @@ async function needsYou(page) {
     const box = page.getByRole('textbox', { name: 'Message' });
     await box.fill('please keep my draft');
     await watchBubbles(page);
-    await box.press('Enter');
+    await enter(box);
     await chat.getByText('Claude Code is not installed on this computer.').waitFor();
     await checkLinks(chat);
     assert.equal(await box.inputValue(), 'please keep my draft');
@@ -145,7 +146,7 @@ async function needsYou(page) {
     await setup.getByRole('button', { name: 'Check again' }).click();
     await setup.getByText('Prism could not start Claude Code.').waitFor();
     await page.locator('.ui-bottombar').getByRole('button', { name: 'Chat' }).click();
-    await box.press('Enter');
+    await enter(box);
     await chat.getByText('Prism could not start Claude Code.').waitFor();
     await checkLinks(chat);
     assert.equal(await box.inputValue(), 'please keep my draft');
@@ -167,7 +168,7 @@ async function needsYou(page) {
     assert.equal(await box.inputValue(), 'please keep my draft');
     assert.equal(await chat.getByRole('link', { name: 'Get pi' }).count(), 0);
     assert.equal(await chat.locator('.app-msg.user').count(), 0);
-    await box.press('Enter');
+    await enter(box);
     await chat.getByText('echo please keep my draft', { exact: true }).waitFor();
     assert.equal(await chat.getByText('please keep my draft', { exact: true }).count(), 1);
 
@@ -178,7 +179,7 @@ async function needsYou(page) {
     await box.fill('which harness');
     await watchBubbles(page);
     await watchToasts(page);
-    await box.press('Enter');
+    await enter(box);
     await chat.getByText('OpenCode is not installed on this computer.').waitFor();
     assert.equal(await box.inputValue(), 'which harness');
     await needsYou(page);
