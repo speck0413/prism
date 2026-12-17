@@ -1049,7 +1049,7 @@ function editBar() {
   if (!bar) return;
   bar.hidden = !chat.editing;
   if (chat.editing) {
-    setKids(bar, icon('edit'), h('span', { class: 'grow' }, `Editing message ${chat.editing.n + 1}. Enter runs it again from there.`),
+    setKids(bar, icon('edit'), h('span', { class: 'grow' }, `Editing message ${chat.editing.n + 1}. ${onScreenKeys() ? 'Tap send to run it again from there.' : 'Enter runs it again from there.'}`),
       h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => { stopEdit(); const b = $('#message'); b.value = ''; b.dispatchEvent(new Event('input')); } }, 'Cancel'));
   }
 }
@@ -1549,7 +1549,7 @@ function hello(choices = chat.path === models.path ? models.choices : null) {
       status();
       return;
     }
-    chat.el.append(h('div', { class: 'app-hello' }, h('strong', {}, `${chatWords.ask} ${projectName(chat.path)}`), 'Type below and press Enter. Type / for the commands.'));
+    chat.el.append(h('div', { class: 'app-hello' }, h('strong', {}, `${chatWords.ask} ${projectName(chat.path)}`), `Type below and ${onScreenKeys() ? 'tap send' : 'press Enter'}. Type / for the commands.`));
   }
 }
 function add(el) {

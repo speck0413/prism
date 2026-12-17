@@ -266,6 +266,9 @@ function check(cond, what) {
       check(sb && sb.y >= 0 && sb.y + sb.height <= vp.height && sb.x + sb.width <= vp.width, 'the Send button is on the screen with two lines typed');
       const shotsDir = process.env.ENTER_SHOTS;
       if (shotsDir) { require('fs').mkdirSync(shotsDir, { recursive: true }); await tp.screenshot({ path: `${shotsDir}/two-lines-iphone.png` }); }
+      // The empty-chat greeting names the way to send that this screen has.
+      const greet = await tp.evaluate(() => { const keep = chat.el.innerHTML; chat.el.replaceChildren(); hello(); const t = chat.el.querySelector('.app-hello')?.textContent || ''; chat.el.innerHTML = keep; return t; });
+      check(!/press enter/i.test(greet) && /tap send/i.test(greet), `the touch greeting says tap send, not press Enter (${JSON.stringify(greet)})`);
       await tp.locator('#send').tap();
       const bubble = tlog.locator('.app-msg.user:not(.command)').last();
       await bubble.waitFor({ timeout: 15000 });
@@ -294,6 +297,8 @@ function check(cond, what) {
       await dp.keyboard.press('Enter');
       await dp.waitForFunction((n) => document.querySelectorAll('#transcript .app-msg.user:not(.command)').length === n + 1, n, { timeout: 15000 });
       check((await db.inputValue()) === '', 'Enter on a desktop keyboard sends the message');
+      const dgreet = await dp.evaluate(() => { const keep = chat.el.innerHTML; chat.el.replaceChildren(); hello(); const t = chat.el.querySelector('.app-hello')?.textContent || ''; chat.el.innerHTML = keep; return t; });
+      check(/press Enter/.test(dgreet), `the desktop greeting keeps press Enter (${JSON.stringify(dgreet)})`);
       await dctx.close();
     }
   } finally {
