@@ -361,16 +361,21 @@ pub fn remove(path: &str, folder: Folder, roots: &[PathBuf], stop: impl Fn(&Path
                 "That is your home folder (or holds it), so it can't be moved or deleted from here.",
             ));
         }
-        if let Some(o) = listed_roots()
-            .iter()
-            .find(|o| **o != c && o.starts_with(&c))
-        {
+        let listed = listed_roots();
+        if let Some(o) = listed.iter().find(|o| **o != c && o.starts_with(&c)) {
             return Err(err(
                 ErrorKind::BadPath,
                 format!(
                     "This folder holds another project ({}), so it can't be moved or deleted from here.",
                     name_of(o)
                 ),
+            ));
+        }
+        // Only a project on the list may lose its folder: never any other folder by path.
+        if !listed.contains(&c) {
+            return Err(err(
+                ErrorKind::BadPath,
+                "Only a folder on your project list can be moved or deleted from here.",
             ));
         }
         stop(&c);

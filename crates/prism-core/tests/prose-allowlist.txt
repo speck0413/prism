@@ -100,3 +100,4 @@ crates/prism-core/src/statefile.rs :: *
 # Adding, making and removing projects from a client (New project's errors, why a folder could
 # not be set up, moved to the trash or deleted). A person reads them in the web app; no model does.
 crates/prism/src/projrpc.rs :: *
+crates/prism/src/projrpc.rs :: Only a folder on your project list can be moved or deleted from here.

@@ -3068,6 +3068,7 @@ fn removing_a_project_keeps_trashes_or_deletes_its_folder() {
     assert!(info.contains("DeletionDate=2"), "{info}");
     // A second one of the same name gets its own name.
     std::fs::create_dir_all(home.join("bin1")).unwrap();
+    r.call("projects.add", json!({"path": "~/bin1"}));
     r.call(
         "projects.remove",
         json!({"path": "~/bin1", "folder": "trash"}),
@@ -3093,6 +3094,14 @@ fn removing_a_project_keeps_trashes_or_deletes_its_folder() {
         }
     }
     assert!(home.join("outer/inner/.prism").is_dir());
+    // A folder that is not on the list is never moved or deleted by path.
+    std::fs::create_dir_all(home.join("stray")).unwrap();
+    for how in ["trash", "delete"] {
+        let (kind, msg) = r.fail("projects.remove", json!({"path": "~/stray", "folder": how}));
+        assert_eq!(kind, "bad_path", "{how}");
+        assert!(msg.contains("project list"), "{msg}");
+    }
+    assert!(home.join("stray").is_dir());
     let outside = t.p("ws").display().to_string();
     let (kind, _) = r.fail(
         "projects.remove",
