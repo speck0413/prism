@@ -2992,6 +2992,45 @@ fn a_listed_folder_is_set_up_by_itself_and_keeps_prism_out_of_git() {
 }
 
 #[test]
+fn a_folder_of_repos_is_set_up_but_never_made_a_repo() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let u = t.p("rhome/umbrella");
+    for repo in ["poc", "lib"] {
+        std::fs::create_dir_all(u.join(repo)).unwrap();
+        git_in(&u.join(repo), &["init", "-q"]);
+    }
+    r.call("projects.add", json!({"path": "~/umbrella"}));
+    let st = r.call("status", json!({"path": "~/umbrella"}));
+    let names: Vec<&str> = st["inner_repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["lib", "poc"], "{st}");
+    let p = u.display().to_string();
+    let id = r.call("session.start", json!({"path": p}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "hi"}));
+    t.wait_text(&u, &id, "echo hi");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    assert!(!u.join(".git").exists(), "a chat turn made no repo");
+    // A repo added as its own project is set up and is no folder of repos.
+    let a = r.call("projects.add", json!({"path": "~/umbrella/poc"}));
+    assert_eq!(a["initialised"], true);
+    let st = r.call("status", json!({"path": "~/umbrella/poc"}));
+    assert!(st.get("inner_repos").is_none(), "{st}");
+    assert!(!u.join(".git").exists());
+    r.close();
+}
+
+#[test]
 fn removing_a_project_keeps_trashes_or_deletes_its_folder() {
     let mut t = T::new();
     let data = t.p("rhome/.local/share");
