@@ -477,8 +477,76 @@ impl Drop for Watch {
     }
 }
 
+/// How deep [`inner_repos`] looks below a folder.
+const INNER_DEPTH: usize = 3;
+
+/// The git repositories below `root` when `root` is not in one itself: an umbrella folder that
+/// holds projects (`synapse/` with `synapse/poc/.git`). Empty when `root` (or a folder above it)
+/// is a repository, or none is found within three levels; `.prism`, `node_modules`, `target` and
+/// hidden folders are not looked in. Prism never makes such a folder a repository of its own.
+pub fn inner_repos(root: &Path) -> Vec<PathBuf> {
+    if root.ancestors().any(|a| a.join(".git").exists()) {
+        return Vec::new();
+    }
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut kids: Vec<PathBuf> = rd
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                !n.starts_with('.') && n != "node_modules" && n != "target"
+            })
+            .map(|e| e.path())
+            .collect();
+        kids.sort();
+        for k in kids {
+            if k.join(".git").exists() {
+                out.push(k);
+            } else if depth > 1 {
+                walk(&k, depth - 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, INNER_DEPTH, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_umbrella_folder_lists_the_repos_below_it() {
+        let d = tempfile::tempdir().unwrap();
+        let u = d.path();
+        for r in [
+            "poc/.git",
+            "libs/core/.git",
+            "a/b/c/deep/.git",
+            "node_modules/x/.git",
+            ".hid/y/.git",
+        ] {
+            std::fs::create_dir_all(u.join(r)).unwrap();
+        }
+        // A worktree or submodule: .git is a file.
+        std::fs::create_dir_all(u.join("wt")).unwrap();
+        std::fs::write(u.join("wt/.git"), "gitdir: x").unwrap();
+        let got: Vec<String> = super::inner_repos(u)
+            .iter()
+            .map(|p| p.strip_prefix(u).unwrap().display().to_string())
+            .collect();
+        assert_eq!(
+            got,
+            ["libs/core", "poc", "wt"].map(|s| s.replace('/', std::path::MAIN_SEPARATOR_STR))
+        );
+        // A repository itself (or inside one): not an umbrella.
+        std::fs::create_dir(u.join(".git")).unwrap();
+        assert!(super::inner_repos(u).is_empty());
+        assert!(super::inner_repos(&u.join("libs")).is_empty());
+    }
+
     #[test]
     fn the_offered_message_names_the_files() {
         let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

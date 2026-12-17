@@ -630,6 +630,23 @@ impl RealRunner {
 impl Runner for RealRunner {
     fn prepare(&mut self, branch: &str) -> Result<()> {
         if !self.ok(&["rev-parse", "--git-dir"]) {
+            // A folder that holds repos of its own is never wrapped in a new one.
+            let inner = crate::gitguard::inner_repos(&self.ws.root);
+            if !inner.is_empty() {
+                let names: Vec<String> = inner
+                    .iter()
+                    .filter_map(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .collect();
+                bail!(
+                    "{}",
+                    crate::templates::message(
+                        None,
+                        "build_umbrella",
+                        &[("repos", &names.join(", "))]
+                    )
+                );
+            }
             self.git(&["init", "-q"])?;
         }
         // Checkout, staging and discard affect the whole repository, even from a subfolder.
@@ -1897,6 +1914,26 @@ mod tests {
                 "{m}"
             );
         }
+    }
+
+    #[test]
+    fn a_build_in_a_folder_of_repos_never_makes_it_a_repo() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("umbrella");
+        for r in ["poc", "lib"] {
+            std::fs::create_dir_all(root.join(r)).unwrap();
+            let o = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root.join(r))
+                .output()
+                .unwrap();
+            assert!(o.status.success());
+        }
+        crate::init::init(&root).unwrap();
+        let mut r = RealRunner::new(&Workspace::at(&root)).unwrap();
+        let e = r.prepare("prism/plan-x").unwrap_err().to_string();
+        assert!(e.contains("holds git repos (lib, poc)"), "{e}");
+        assert!(!root.join(".git").exists());
     }
 
     #[test]

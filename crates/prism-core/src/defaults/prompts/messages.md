@@ -435,6 +435,7 @@ uncommitted_message_one: Changes to {{files}}
 uncommitted_no_message: Write a commit message first.
 uncommitted_headless: Commit them first (git commit), then start again.
 build_subfolder: This project is inside another Git repository. Open the repository's top folder to build.
+build_umbrella: This folder holds git repos ({{repos}}) but is not one itself. Builds work per repo: add a repo as its own project to build it.
 build_missing_base: Prism cannot find the starting commit for this build. Switch to your project branch before starting a new plan.
 build_no_check: No project check; the agent said it was done.
 build_final_acceptance: Every acceptance line of the plan holds in the finished app.
