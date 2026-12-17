@@ -255,7 +255,7 @@ pub fn resolve(config: &Config, name: &str) -> Result<Arc<dyn Backend>> {
 }
 
 /// Resolve a saved or discovered entry on its own harness. An entry whose server takes one call
-/// at a time (`slots = 1`) takes turns on it, whatever harness runs the call.
+/// at a time (`slots = N`, at most N calls) takes turns on it, whatever harness runs the call.
 fn resolve_model(
     config: &Config,
     name: &str,
@@ -263,15 +263,16 @@ fn resolve_model(
 ) -> Result<Arc<dyn Backend>> {
     let inner = resolve_harness(config, name, model)?;
     Ok(match crate::reach::slot_key(model) {
-        Some(key) => Arc::new(Slotted { inner, key }),
+        Some((key, count)) => Arc::new(Slotted { inner, key, count }),
         None => inner,
     })
 }
 
-/// A backend whose turns each hold the slot of its single-slot server.
+/// A backend whose turns each hold a slot of its limited server.
 struct Slotted {
     inner: Arc<dyn Backend>,
     key: String,
+    count: u32,
 }
 
 impl Backend for Slotted {
@@ -288,7 +289,9 @@ impl Backend for Slotted {
     }
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
         let (inner, req) = (self.inner.clone(), req.clone());
-        crate::reach::in_turn(&self.key, self.inner.name(), move || inner.start_turn(&req))
+        crate::reach::in_turn(&self.key, self.count, self.inner.name(), move || {
+            inner.start_turn(&req)
+        })
     }
     fn can_continue(&self, session: &str, at: Option<&str>) -> bool {
         self.inner.can_continue(session, at)

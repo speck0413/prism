@@ -2839,6 +2839,7 @@ n=$(( $(cat "$D/pn" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$D/pn"
 printf '%s\0' "$@" > "$D/pi-argv.$n"
 cat > "$D/pi-stdin.$n"
+while [ -f "$D/pi-hold" ]; do sleep 0.1; done
 dir=; file=; prev=
 for a in "$@"; do
   case "$prev" in --session-dir) dir=$a;; --session) file=$a;; esac
@@ -3124,6 +3125,66 @@ fn a_local_single_slot_server_takes_turns_and_a_waiting_chat_says_it_is_busy() {
         "session.control",
         json!({"path": p, "id": id, "cmd": "stop"}),
     );
+    r.close();
+    drop(server);
+}
+
+#[test]
+fn a_server_with_two_slots_takes_two_chats_at_once_and_the_third_says_it_is_busy() {
+    let t = pi_project(false);
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let prefs = t.p("state/prefs/prism.toml");
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    std::fs::write(
+        &prefs,
+        format!("[models.duo]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nmodel = \"duo-1\"\nslots = 2\n"),
+    )
+    .unwrap();
+    // The fake pi keeps each call open until the hold file is removed.
+    std::fs::write(t.p("t/pi-hold"), "").unwrap();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let mut chats = Vec::new();
+    for _ in 0..3 {
+        chats.push(
+            r.call(
+                "session.start",
+                json!({"path": p, "chat": "new", "model": "duo"}),
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    for (n, id) in chats.iter().take(2).enumerate() {
+        r.call("session.send", json!({"path": p, "id": id, "text": "go"}));
+        poll("a call to start", || {
+            (!tfile(&t, &format!("pi-argv.{}", n + 1)).is_empty()).then_some(())
+        });
+    }
+    let third = &chats[2];
+    r.call(
+        "session.send",
+        json!({"path": p, "id": third, "text": "go"}),
+    );
+    wait_event(&t, third, "busy", |e| {
+        e["type"] == "status" && e["status"] == "busy:duo"
+    });
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        tfile(&t, "pi-argv.3").is_empty(),
+        "the third call ran with both slots taken"
+    );
+    // One of the two ends: the third starts.
+    std::fs::remove_file(t.p("t/pi-hold")).unwrap();
+    t.wait_text(&t.proj(), third, "pi says hi");
+    for id in &chats {
+        r.call(
+            "session.control",
+            json!({"path": p, "id": id, "cmd": "stop"}),
+        );
+    }
     r.close();
     drop(server);
 }

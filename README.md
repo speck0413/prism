@@ -207,11 +207,11 @@ add a `[models.NAME]` entry to your user settings file with `backend = "pi"` (or
 `agy`) and the model's name. `prism setup model` adds a server of your own. Anthropic models run
 only through Claude Code or OpenCode.
 
-**Local servers: `slots = 1`.** A local model server often handles one call at a time. For a model
-whose `base_url` is on this computer Prism assumes that. Set `slots = 1` (or a higher number) in its
-`[models.NAME]` entry to say it yourself. With one slot, calls from every chat and window take
-turns, and a waiting chat says the model is busy instead of failing. A remote server has no limit
-unless you set one.
+**Server slots: `slots = N`.** A local model server often handles one call at a time. For a model
+whose `base_url` is on this computer Prism assumes that. Set `slots = N` in its `[models.NAME]`
+entry to say how many calls its server takes at once. At most N calls run at once across every chat
+and window on this computer, and the others take turns, with a waiting chat saying the model is
+busy instead of failing. A remote server has no limit unless you set one.
 
 **Usage limit.** When a backend says it is out of tokens, Prism reads that from its structured
 output, never from its text. The chat is then held: lists and the dashboard show "Held by a usage

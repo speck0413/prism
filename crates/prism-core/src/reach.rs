@@ -1,13 +1,13 @@
 //! Before a turn: can the chosen model be reached at all (D21), and the one-at-a-time lock of a
-//! local server with a single slot (D29).
+//! local server with a limited number of slots (D29).
 //!
 //! The probe is cheap and structured: a TCP connect to a model entry's `base_url`, whether the
 //! harness program is installed. It never sends a prompt. A failure is shown to the person as a
 //! card (or the fallback list's question); nothing switches by itself.
 //!
 //! The slot lock is a file lock in the user state folder, one per endpoint (`host:port`), so
-//! every chat, front end and process on this computer takes turns on a single-slot server and a
-//! waiting chat says the model is busy instead of waiting in silence.
+//! every chat, front end and process on this computer takes turns on a server with `slots = N`
+//! (at most N calls at once, N lock files per endpoint) and a waiting chat says the model is busy instead of waiting in silence.
 
 use crate::config::{Config, ModelEntry};
 use std::fs::File;
@@ -95,16 +95,17 @@ pub fn check(cfg: &Config, model: &str) -> Result<(), String> {
 
 // ---- the slot lock -------------------------------------------------------------------------
 
-/// The lock key of an entry whose server takes one call at a time (`slots = 1`, or `0` with a
-/// `base_url` on this computer); `None` when calls need not take turns.
-pub fn slot_key(entry: &ModelEntry) -> Option<String> {
+/// The lock key of an entry whose server takes a limited number of calls at once, with that
+/// number (`slots = N`; `0` means one with a `base_url` on this computer); `None` when calls
+/// need not take turns (`slots = 0` on a remote server).
+pub fn slot_key(entry: &ModelEntry) -> Option<(String, u32)> {
     let (host, port) = endpoint(&entry.base_url)?;
-    let single = match entry.slots {
-        0 => is_local(&host),
-        n => n == 1,
+    let count = match entry.slots {
+        0 => u32::from(is_local(&host)),
+        n => n,
     };
-    single.then(|| {
-        format!("{host}_{port}")
+    (count > 0).then(|| {
+        let key = format!("{host}_{port}")
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
@@ -113,15 +114,21 @@ pub fn slot_key(entry: &ModelEntry) -> Option<String> {
                     '_'
                 }
             })
-            .collect()
+            .collect();
+        (key, count)
     })
 }
 
-/// The lock file of `key` (`<state>/slots/<host>_<port>.lock`).
-pub fn slot_path(key: &str) -> PathBuf {
-    crate::registry::state_dir()
-        .join("slots")
-        .join(format!("{key}.lock"))
+/// The lock files of `key` with `count` slots: `<state>/slots/<host>_<port>.lock` for the first
+/// (the name older versions use) and `<host>_<port>.<i>.lock` for the others.
+pub fn slot_paths(key: &str, count: u32) -> Vec<PathBuf> {
+    let dir = crate::registry::state_dir().join("slots");
+    (0..count.max(1))
+        .map(|i| match i {
+            0 => dir.join(format!("{key}.lock")),
+            i => dir.join(format!("{key}.{i}.lock")),
+        })
+        .collect()
 }
 
 /// A held slot: released when dropped (or when the process ends).
@@ -129,9 +136,27 @@ pub struct Slot {
     _file: File,
 }
 
-/// Take the slot of `key` if it is free; `Ok(None)` when another call holds it.
-pub fn try_take(key: &str, holder: &str) -> std::io::Result<Option<Slot>> {
-    take_at(&slot_path(key), holder)
+/// Take a slot of `key` (one of `count`) if one is free; `Ok(None)` when other calls hold them all.
+pub fn try_take(key: &str, count: u32, holder: &str) -> std::io::Result<Option<Slot>> {
+    take_any(&slot_paths(key, count), holder)
+}
+
+/// Take the first free slot among `paths`, without blocking. An error counts only when no slot
+/// could be taken and none was seen busy.
+fn take_any(paths: &[PathBuf], holder: &str) -> std::io::Result<Option<Slot>> {
+    let mut failed = None;
+    let mut busy = false;
+    for path in paths {
+        match take_at(path, holder) {
+            Ok(Some(s)) => return Ok(Some(s)),
+            Ok(None) => busy = true,
+            Err(e) => failed = Some(e),
+        }
+    }
+    match failed {
+        Some(e) if !busy => Err(e),
+        _ => Ok(None),
+    }
 }
 
 fn take_at(path: &std::path::Path, holder: &str) -> std::io::Result<Option<Slot>> {
@@ -156,20 +181,21 @@ fn take_at(path: &std::path::Path, holder: &str) -> std::io::Result<Option<Slot>
     }
 }
 
-/// Run a turn on a server with one slot: take the slot (every chat, front end and process on this
+/// Run a turn on a server with `count` slots: take a slot (every chat, front end and process on this
 /// computer takes turns), saying `busy:<name>` while another call holds it, and keep it until
 /// the turn's events end. `start` begins the turn once the slot is held. A caller that stops
 /// listening while it waits gives up its place.
 pub fn in_turn(
     key: &str,
+    count: u32,
     name: &str,
     start: impl FnOnce() -> anyhow::Result<crate::backend::TurnHandle> + Send + 'static,
 ) -> anyhow::Result<crate::backend::TurnHandle> {
-    in_turn_at(slot_path(key), name, start)
+    in_turn_at(slot_paths(key, count), name, start)
 }
 
 fn in_turn_at(
-    path: PathBuf,
+    paths: Vec<PathBuf>,
     name: &str,
     start: impl FnOnce() -> anyhow::Result<crate::backend::TurnHandle> + Send + 'static,
 ) -> anyhow::Result<crate::backend::TurnHandle> {
@@ -179,7 +205,7 @@ fn in_turn_at(
     let holder = format!("{name} via prism");
     let busy = format!("busy:{name}");
     // A free slot: start at once, so the caller gets the turn's own handle (to stop it).
-    let first = take_at(&path, &holder);
+    let first = take_any(&paths, &holder);
     if let Err(_) | Ok(Some(_)) = first {
         let slot = first.ok().flatten();
         let h = start()?;
@@ -198,7 +224,7 @@ fn in_turn_at(
     std::thread::spawn(move || {
         let mut said = false;
         let slot = loop {
-            match take_at(&path, &holder) {
+            match take_any(&paths, &holder) {
                 Ok(Some(s)) => break Some(s),
                 // No state folder to lock in: run without the lock rather than not at all.
                 Err(_) => break None,
@@ -252,7 +278,7 @@ mod tests {
         let held = take_at(&path, "other").unwrap().unwrap();
         let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = started.clone();
-        let h = in_turn_at(path.clone(), "qwen", move || {
+        let h = in_turn_at(vec![path.clone()], "qwen", move || {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
             let (tx, rx) = std::sync::mpsc::channel();
             tx.send(Event::Status {
@@ -281,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_with_one_slot_takes_turns_whatever_harness_runs_it() {
+    fn an_entry_with_slots_takes_turns_whatever_harness_runs_it() {
         let entry = |backend: &str, slots: u32| ModelEntry {
             backend: backend.into(),
             base_url: "http://gpu.lan:8000/v1".into(),
@@ -293,15 +319,18 @@ mod tests {
             let mut cfg = Config::default();
             cfg.models.entries.insert("one".into(), entry(backend, 1));
             cfg.models.entries.insert("many".into(), entry(backend, 4));
+            cfg.models.entries.insert("free".into(), entry(backend, 0));
             let one = crate::backend::resolve(&cfg, "one");
             let many = crate::backend::resolve(&cfg, "many");
-            let (Ok(one), Ok(many)) = (one, many) else {
+            let free = crate::backend::resolve(&cfg, "free");
+            let (Ok(one), Ok(many), Ok(free)) = (one, many, free) else {
                 continue; // the harness program is not installed here
             };
             checked += 1;
             assert!(!one.capabilities().live_input, "{backend}: takes the slot");
+            assert!(!many.capabilities().live_input, "{backend}: takes a slot");
             assert_eq!(
-                many.capabilities().live_input,
+                free.capabilities().live_input,
                 backend == "claude",
                 "{backend}: no lock"
             );
@@ -332,12 +361,64 @@ mod tests {
             ..ModelEntry::default()
         };
         assert_eq!(
-            slot_key(&e("http://127.0.0.1:18766/v1", 0)).as_deref(),
-            Some("127.0.0.1_18766")
+            slot_key(&e("http://127.0.0.1:18766/v1", 0)),
+            Some(("127.0.0.1_18766".into(), 1))
         );
-        assert_eq!(slot_key(&e("http://127.0.0.1:18766/v1", 4)), None);
+        assert_eq!(
+            slot_key(&e("http://127.0.0.1:18766/v1", 4)),
+            Some(("127.0.0.1_18766".into(), 4))
+        );
         assert_eq!(slot_key(&e("http://gpu.lan:8000/v1", 0)), None);
-        assert!(slot_key(&e("http://gpu.lan:8000/v1", 1)).is_some());
+        assert_eq!(
+            slot_key(&e("http://gpu.lan:8000/v1", 1)),
+            Some(("gpu.lan_8000".into(), 1))
+        );
+    }
+
+    #[test]
+    fn a_server_with_three_slots_takes_three_turns_and_a_fourth_waits() {
+        use crate::backend::TurnHandle;
+        use crate::stream::Event;
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..3)
+            .map(|i| dir.path().join("slots").join(format!("k.{i}.lock")))
+            .collect();
+        // Each turn's events stay open until its sender is dropped.
+        let mut ends = Vec::new();
+        let mut turn = |paths: &[PathBuf]| {
+            let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+            let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = started.clone();
+            let h = in_turn_at(paths.to_vec(), "qwen", move || {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = end_rx.recv();
+                    drop(tx);
+                });
+                Ok(TurnHandle {
+                    child: None,
+                    events: rx,
+                })
+            })
+            .unwrap();
+            ends.push(end_tx);
+            (h, started)
+        };
+        let first: Vec<_> = (0..3).map(|_| turn(&paths)).collect();
+        assert!(first
+            .iter()
+            .all(|(_, s)| s.load(std::sync::atomic::Ordering::SeqCst)));
+        let (fourth, started) = turn(&paths);
+        let say = fourth.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(say, Event::Status { status: Some(s) } if s == "busy:qwen"));
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+        // One of the three ends: the fourth starts.
+        ends.remove(0);
+        drop(first);
+        let rest = fourth.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(rest, Event::Status { status: None }));
+        assert!(started.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

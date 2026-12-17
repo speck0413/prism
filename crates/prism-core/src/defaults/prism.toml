@@ -183,7 +183,7 @@ catalogue_ttl_hours = 24         # a cached catalogue is used this long before i
 # max_tokens = 32768                       # thinking counts toward this; raise it for long work
 # context_window = 131072
 # sampling = { temperature = 1.0, top_p = 0.95, top_k = 20, min_p = 0.0 }
-# slots = 0                                # calls its server takes at once; 0 = one for a server on this computer (chats take turns and say "qwen4 busy")
+# slots = 0                                # most calls its server takes at once; 0 = one for a server on this computer, no limit for a remote one (others wait and say "qwen4 busy")
 #
 # The same Claude Code CLI on a server that speaks Anthropic's /v1/messages (cost counts as 0 unless priced):
 # [models.local]

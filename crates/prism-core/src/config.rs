@@ -749,8 +749,8 @@ pub struct ModelEntry {
     pub price_in: f64,
     pub price_out: f64,
     /// How many calls its server takes at once. 0: one when `base_url` is on this computer
-    /// (a local server with a single slot), else no limit. With one, calls from every chat and
-    /// front end take turns, and a waiting chat says the model is busy.
+    /// (a local server with a single slot), else no limit. With N, at most N calls run at once
+    /// across every chat and front end; the others wait their turn and say the model is busy.
     pub slots: u32,
     /// A file holding the server's API key (one line, kept beside the user settings with only the
     /// owner allowed to read it). Only the user file may set it; the key is never in `prism.toml`.

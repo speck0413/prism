@@ -490,7 +490,12 @@ pub fn save(spec: &Spec, replace: bool) -> Result<String> {
     }
     if spec.one_at_a_time {
         entry.insert("slots", toml_edit::value(1));
-    } else {
+    } else if !entry
+        .get("slots")
+        .and_then(|v| v.as_integer())
+        .is_some_and(|n| n > 1)
+    {
+        // A hand-set limit above one is not this switch's to remove.
         entry.remove("slots");
     }
     let new_key = spec.key.trim();
@@ -741,6 +746,15 @@ mod tests {
         save(&again, true).unwrap();
         let t = std::fs::read_to_string(&file).unwrap();
         assert!(t.contains("model = \"other\"") && !t.contains("slots"));
+        // A hand-set limit above one survives an edit that leaves the switch off.
+        let kept = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("model = \"other\"", "model = \"other\"\nslots = 3");
+        std::fs::write(&file, kept).unwrap();
+        save(&again, true).unwrap();
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("slots = 3"));
         assert!(save(&spec("nope"), true).is_err());
         assert!(save(&spec("claude"), false).is_err());
     }

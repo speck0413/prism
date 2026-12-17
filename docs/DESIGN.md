@@ -535,7 +535,7 @@ backend = "claude"          # or "pi"
 base_url = "https://models.example.ts.net:8000"
 model = "qwen-35b"          # the id the server knows
 context_window = 131072     # the chat's context bar and Claude's auto-compact point (70%) use it
-slots = 1                   # the server takes one call at a time: chats and runs take turns
+slots = 1                   # the server takes N calls at once; the others take turns
 api_key_file = "~/.config/prism/keys/qwen-open.key"   # only with a key
 ```
 
@@ -854,10 +854,11 @@ cost), **Runs** (live dispatch table, totals by model),
   never sends a prompt. On failure: the fallback list's question when `[fallback] order` is set,
   else a card "qwen4 can't be reached (nothing answers at 127.0.0.1:18766). Nothing was sent."
   [Try again] [Stop here]. Never a silent switch.
-  **Single-slot lock (D29).** A model entry whose server takes one call at a time (`slots = 1`, or
-  `0` with a `base_url` on this computer) takes a file lock `<state>/slots/<host>_<port>.lock`
-  (`File::try_lock`, held for the turn, released on exit) before each pi turn, so every chat,
-  front end and process takes turns. A waiting chat emits `Status { "busy:<model>" }`; the web
+  **Slot lock (D29).** A model entry whose server takes N calls at once (`slots = N`; `0` means 1
+  with a `base_url` on this computer, no limit for a remote one) takes one of N file locks,
+  `<state>/slots/<host>_<port>.lock` and `<host>_<port>.<i>.lock` for i >= 1 (`File::try_lock`,
+  held for the turn, released on exit) before each turn, so at most N calls run at once across
+  every chat, front end and process. A waiting chat emits `Status { "busy:<model>" }`; the web
   status line says "qwen4 busy, waiting for its turn" in the running colour.
   **Out of room (pi).** When pi's structured `stopReason` is `length` and the answer has no text,
   the holder says so in plain words and tries the turn once more with thinking off, then puts the
