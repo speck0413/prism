@@ -96,3 +96,8 @@ crates/prism-core/src/docmodels/ :: *
 
 # State files: the sentences that tell a person a file of theirs could not be read and was kept.
 crates/prism-core/src/statefile.rs :: *
+# Errors of New project in Add a project: shown to the person in the sheet, never sent to a model.
+crates/prism/src/projrpc.rs :: A project name is one plain folder name
+crates/prism/src/projrpc.rs :: A folder named {name} is already here.
+crates/prism/src/projrpc.rs :: The folder {name} could not be made
+crates/prism/src/projrpc.rs :: A project is an app or a chat.
