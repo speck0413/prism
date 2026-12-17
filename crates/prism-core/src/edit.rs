@@ -252,7 +252,7 @@ mod tests {
         std::fs::create_dir_all(&prefs).unwrap();
         std::fs::write(
             prefs.join("prism.toml"),
-            "[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"qwen4-35b-a3b\"\n[models.qwen3]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\nthinking = \"high\"\nthinking_format = \"qwen-chat-template\"\n[models.work]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:2\"\n",
+            "[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"qwen4-35b-a3b\"\n[models.qwen3]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\nthinking = \"high\"\nthinking_format = \"qwen-chat-template\"\n[models.qwen5]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\nthinking_format = \"qwen-effort\"\n[models.work]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:2\"\n",
         )
         .unwrap();
         crate::userprefs::TEST_PREFS.with(|t| *t.borrow_mut() = Some(prefs));
@@ -394,6 +394,11 @@ mod tests {
             effort_levels(&cfg, "qwen3"),
             ["off", "high"],
             "a server that only switches thinking on or off"
+        );
+        assert_eq!(
+            effort_levels(&cfg, "qwen5"),
+            ["off", "low", "high", "xhigh"],
+            "a server that takes a real level"
         );
         assert!(
             effort_levels(&cfg, "work").is_empty(),

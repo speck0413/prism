@@ -134,6 +134,30 @@ function check(cond, what) {
     check(await own.count() === 1 && (await own.innerText()).includes('fake-model-7b'), 'the new model is in the picker with its real model id');
     await shot(page, 'picker-390');
     await msheet.getByRole('button', { name: 'Done' }).click();
+    // A pi model whose server takes a real level (thinking_format "qwen-effort"): four levels,
+    // and not the sentence for a server that only turns thinking on or off.
+    const userText = fs.readFileSync(USER, 'utf8');
+    fs.appendFileSync(USER, '\n[models.qweff]\nbackend = "pi"\nbase_url = "http://127.0.0.1:1/v1"\nmodel = "qweff-35b"\nthinking_format = "qwen-effort"\n[models.qwonoff]\nbackend = "pi"\nbase_url = "http://127.0.0.1:1/v1"\nmodel = "qwonoff-35b"\nthinking_format = "qwen-chat-template"\n');
+    await page.reload();
+    await page.evaluate(() => newChat());
+    await page.locator('#model-chip').click();
+    await msheet.waitFor();
+    await msheet.getByLabel('Harness', { exact: true }).selectOption('pi');
+    await msheet.getByRole('menuitemradio', { name: /qweff/ }).click();
+    const effMenu = msheet.getByRole('menu', { name: 'Effort' });
+    await effMenu.waitFor();
+    const effWords = (await effMenu.getByRole('menuitemradio').allInnerTexts()).map((t) => t.replace(/✓/g, '').trim().split('\n')[0].trim()).filter(Boolean);
+    check(JSON.stringify(effWords) === JSON.stringify(['Default', 'Off', 'Low', 'High', 'Extra high']), `a qwen-effort model offers Default, Off, Low, High, Extra high (${effWords})`);
+    check(!/only turns thinking on or off/.test(await msheet.innerText()), 'no on/off sentence for a model that takes levels');
+    await msheet.getByRole('menuitemradio', { name: /qwonoff/ }).click();
+    await msheet.getByText('only turns thinking on or off').waitFor();
+    check(true, 'a qwen-chat-template model still says it only turns thinking on or off');
+    fs.writeFileSync(USER, userText);
+    await msheet.getByRole('button', { name: 'Done' }).click();
+    // The reload closed the section: open it again for the rest.
+    await page.reload();
+    await toSettings();
+    await sec.locator('summary').click();
     await toSettings();
     await page.locator('details[data-sec=harnesses] summary').click();
     check(await page.locator('[data-fallback-add="open-cc"]').count() === 1, 'it can join the fallback order');

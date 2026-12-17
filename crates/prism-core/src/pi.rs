@@ -78,9 +78,12 @@ impl PiCli {
     /// effort a picker offers for a pi model is pi's thinking level), else the entry's own
     /// `thinking`. Only ever passed as `--thinking`.
     fn thinking(&self, spec: &crate::backend::CallSpec) -> String {
-        self.levels()
-            .to_send(&spec.effort)
-            .unwrap_or_else(|| self.entry.thinking.clone())
+        let own = if self.entry.thinking.is_empty() && self.entry.thinking_format == "qwen-effort" {
+            "high".to_string()
+        } else {
+            self.entry.thinking.clone()
+        };
+        self.levels().to_send(&spec.effort).unwrap_or(own)
     }
 
     /// The levels the pickers show for this model, the ones a call is held to: a model pi lists
@@ -164,7 +167,10 @@ impl PiCli {
         let mut model = json!({
             "id": spec.model,
             "name": spec.model,
-            "reasoning": !matches!(self.thinking(spec).as_str(), "" | "off"),
+            // A model whose server takes a level stays a reasoning model at off: pi then still
+            // sends the level word the map gives for off.
+            "reasoning": e.thinking_format == "qwen-effort"
+                || !matches!(self.thinking(spec).as_str(), "" | "off"),
             "input": ["text"],
         });
         if e.context_window > 0 {
@@ -176,7 +182,21 @@ impl PiCli {
         if !e.sampling.is_empty() {
             model["samplingParams"] = serde_json::to_value(&e.sampling)?;
         }
-        if !e.thinking_format.is_empty() {
+        if e.thinking_format == "qwen-effort" {
+            // The server's chat template takes the level (`reasoning_effort`); pi's levels map
+            // onto the four it has, and off is the word the server takes for no thinking.
+            model["compat"] = json!({
+                "thinkingFormat": "chat-template",
+                "chatTemplateKwargs": {
+                    "reasoning_effort": {"$var": "thinking.effort"},
+                    "preserve_thinking": true,
+                },
+            });
+            model["thinkingLevelMap"] = json!({
+                "off": "none", "minimal": "low", "low": "low", "medium": "high",
+                "high": "high", "xhigh": "xhigh", "max": "xhigh",
+            });
+        } else if !e.thinking_format.is_empty() {
             model["compat"] = json!({ "thinkingFormat": e.thinking_format });
         }
         let file = json!({"providers": {PROVIDER: {
@@ -754,6 +774,151 @@ mod tests {
             chosen.effort = level.into();
             let a = onoff.args(&chosen);
             assert_eq!(a[at(&a, "--thinking") + 1], sent, "{level}");
+        }
+    }
+
+    fn effort_entry(base_url: &str) -> crate::config::ModelEntry {
+        crate::config::ModelEntry {
+            backend: "pi".into(),
+            base_url: base_url.into(),
+            model: "qwen4-35b".into(),
+            thinking_format: "qwen-effort".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_qwen_effort_model_has_four_levels_and_pi_is_told_to_send_them() {
+        let entry = effort_entry("http://127.0.0.1:1/v1");
+        let pi = PiCli::new("qwen4", &entry, &Default::default());
+        let lv = pi.levels();
+        assert_eq!(lv.levels, ["off", "low", "high", "xhigh"]);
+        assert!(!lv.on_off);
+        let dir = tempfile::tempdir().unwrap();
+        let mut sp = spec();
+        sp.ws = crate::workspace::Workspace::at(dir.path());
+        let at = |a: &[String]| a.iter().position(|x| x == "--thinking").unwrap();
+        // No level chosen and none set on the entry: High.
+        let a = pi.args(&sp);
+        assert_eq!(a[at(&a) + 1], "high");
+        for (chosen, sent) in [
+            ("off", "off"),
+            ("low", "low"),
+            ("xhigh", "xhigh"),
+            ("max", "xhigh"),
+        ] {
+            sp.effort = chosen.into();
+            let a = pi.args(&sp);
+            assert_eq!(a[at(&a) + 1], sent, "{chosen}");
+        }
+        let agent = pi.agent_dir(&sp).unwrap();
+        let file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(agent.join("models.json")).unwrap())
+                .unwrap();
+        let m = &file["providers"][PROVIDER]["models"][0];
+        assert_eq!(m["compat"]["thinkingFormat"], "chat-template");
+        assert_eq!(
+            m["compat"]["chatTemplateKwargs"]["reasoning_effort"]["$var"],
+            "thinking.effort"
+        );
+        assert_eq!(m["compat"]["chatTemplateKwargs"]["preserve_thinking"], true);
+        assert_eq!(m["thinkingLevelMap"]["xhigh"], "xhigh");
+        assert_eq!(m["thinkingLevelMap"]["off"], "none");
+        // The older on/off format is written as it always was.
+        let mut old = effort_entry("http://127.0.0.1:1/v1");
+        old.thinking_format = "qwen-chat-template".into();
+        let pi = PiCli::new("qwen3", &old, &Default::default());
+        let agent = pi.agent_dir(&sp).unwrap();
+        let file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(agent.join("models.json")).unwrap())
+                .unwrap();
+        let m = &file["providers"][PROVIDER]["models"][0];
+        assert_eq!(
+            m["compat"],
+            serde_json::json!({"thinkingFormat": "qwen-chat-template"})
+        );
+        assert!(m.get("thinkingLevelMap").is_none());
+    }
+
+    /// The request pi really sends: a stub server keeps the body of the first request. Skipped
+    /// where no `pi` is installed.
+    #[test]
+    fn pi_sends_the_chosen_level_as_reasoning_effort() {
+        use std::io::{Read, Write};
+        let have_pi = std::process::Command::new(binary())
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !have_pi {
+            eprintln!("skipped: no pi binary");
+            return;
+        }
+        for (chosen, expect) in [("low", "low"), ("xhigh", "xhigh"), ("off", "none")] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut st) = stream else { return };
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        let n = st.read(&mut chunk).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some(at) = text.find("\r\n\r\n") {
+                            let len = text[..at]
+                                .to_lowercase()
+                                .lines()
+                                .find_map(|l| {
+                                    l.strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= at + 4 + len {
+                                let body = text[at + 4..].to_string();
+                                if body.contains("reasoning_effort") || body.contains("messages") {
+                                    let _ = tx.send(body);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    let _ = st.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+                }
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let entry = effort_entry(&format!("http://127.0.0.1:{port}/v1"));
+            let pi = PiCli::new("qwen4", &entry, &Default::default());
+            let mut sp = spec();
+            sp.ws = crate::workspace::Workspace::at(dir.path());
+            sp.effort = chosen.into();
+            let agent = pi.agent_dir(&sp).unwrap();
+            let sessions = dir.path().join("sessions");
+            let mut child = std::process::Command::new(binary())
+                .args(pi.args_in(&sp, &sessions))
+                .arg("hello")
+                .env("PI_CODING_AGENT_DIR", &agent)
+                .env("HOME", dir.path())
+                .current_dir(dir.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let body = rx.recv_timeout(std::time::Duration::from_secs(60));
+            let _ = child.kill();
+            let _ = child.wait();
+            let body = body.unwrap_or_else(|_| panic!("no request for {chosen}"));
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let got = v["reasoning_effort"]
+                .as_str()
+                .or_else(|| v["chat_template_kwargs"]["reasoning_effort"].as_str());
+            assert_eq!(got, Some(expect), "{chosen}: {body}");
         }
     }
 

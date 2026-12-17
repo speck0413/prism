@@ -457,7 +457,7 @@ prism writes a one-provider pi configuration under `.prism/tmp/pi/<name>/` and p
 the user's own pi configuration) says where the model is. Per request: `thinking` (`--thinking`),
 `max_tokens`, `context_window`, `sampling` (any request fields: `temperature`, `top_p`, `top_k`,
 `min_p`, ...) and `thinking_format` (how the server takes the thinking switch, e.g.
-`qwen-chat-template`) go into the provider file. pi's events become the same normalized events
+`qwen-chat-template` for on/off only, or `qwen-effort` for the levels off/low/high/xhigh) go into the provider file. pi's events become the same normalized events
 Claude's stream does (text, tool uses with Claude's tool names so edits are counted, results, usage
 summed over the call, one `done`), so the flow, stats and dispatch records do not care which ran.
 pi reports its own cost (0 for a model without a price in its file); `price_in`/`price_out` here

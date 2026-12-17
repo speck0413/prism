@@ -388,6 +388,10 @@ pub const PI_THINKING: [&str; 7] = ["off", "minimal", "low", "medium", "high", "
 /// levels that make a difference are offered.
 pub const ON_OFF_THINKING: [&str; 2] = ["off", "high"];
 
+/// A pi model on a server that takes a real level (`thinking_format = "qwen-effort"`: pi sends
+/// `reasoning_effort`): the four levels it has.
+pub const QWEN_EFFORT_THINKING: [&str; 4] = ["off", "low", "high", "xhigh"];
+
 /// An effort or thinking level some model takes.
 pub fn is_level(level: &str) -> bool {
     EFFORTS.contains(&level)
@@ -423,6 +427,7 @@ impl Levels {
     pub fn of_entry(backend: &str, base_url: &str, thinking_format: &str) -> Self {
         match backend {
             "pi" if thinking_format == "qwen-chat-template" => Self::of(&ON_OFF_THINKING, true),
+            "pi" if thinking_format == "qwen-effort" => Self::of(&QWEN_EFFORT_THINKING, false),
             "pi" => Self::of(&PI_THINKING, false),
             "" | "claude" if base_url.is_empty() => Self::claude(),
             _ => Self::default(),
