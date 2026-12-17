@@ -490,10 +490,10 @@ pub fn save(spec: &Spec, replace: bool) -> Result<String> {
     }
     if spec.one_at_a_time {
         entry.insert("slots", toml_edit::value(1));
-    } else if !entry
+    } else if entry
         .get("slots")
         .and_then(|v| v.as_integer())
-        .is_some_and(|n| n > 1)
+        .is_none_or(|n| n <= 1)
     {
         // A hand-set limit above one is not this switch's to remove.
         entry.remove("slots");
