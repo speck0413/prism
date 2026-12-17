@@ -2190,6 +2190,7 @@ let page;
     const sbox = sp.getByRole('textbox', { name: 'Message' });
     await sbox.waitFor();
     await require('./scroll-checks.cjs').scrollChecks(sp, async (text) => { await sbox.fill(text); await enter(sbox); }, check, (name) => shot(sp, name));
+    await require('./scroll-checks.cjs').popinChecks(sp, check);
     console.log('web e2e passed');
   } catch (e) {
     console.error(e);

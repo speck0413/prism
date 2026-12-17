@@ -323,7 +323,7 @@ function show(tab) {
   }
   for (const s of document.querySelectorAll('#main > section')) s.hidden = s.dataset.view !== tab;
   if (tab === 'home') renderHome();
-  if (tab === 'chat') openChat();
+  if (tab === 'chat') { const t = chat.el; if (t && chat.follow && t.clientHeight) t.scrollTop = t.scrollHeight; openChat(); }
   if (tab === 'runs') openRuns();
   if (tab === 'files') openFiles();
   if (tab === 'settings') openSettings();
@@ -1644,6 +1644,37 @@ function hello(choices = chat.path === models.path ? models.choices : null) {
 // The conversation follows its latest message until the person scrolls up. History arrives in
 // pieces and grows after it is drawn (markdown, images, code), so each change of the content or
 // of the room re-pins the bottom while following; the scroll position alone decides that.
+// A chat opened from its record is not painted while its history streams in: the transcript is
+// invisible (still laid out, so the bottom stays pinned) until the session says the history is
+// out, then it shows in one frame already at the latest message. A short timer shows it anyway
+// should that word never come.
+function hideHistory() {
+  const t = chat.el;
+  if (!t || chat.loading || chat.seq || t.querySelector('.app-msg')) return;
+  chat.loading = true; chat.follow = true;
+  t.classList.add('loading');
+  chat.loadTimers = [setTimeout(() => { if (chat.loading && chat.el === t) t.append(h('div', { class: 'app-loadhint ui-secondary' }, 'Opening the chat…')); }, 150)];
+  watchHistory();
+}
+// The fallback: nothing came for 1.5 s and no word that the history is out.
+function watchHistory() {
+  const gen = chat.gen;
+  clearTimeout(chat.loadIdle);
+  chat.loadIdle = setTimeout(() => { if (chat.gen === gen) showHistory(); }, 1500);
+}
+function showHistory() {
+  const t = chat.el;
+  for (const x of chat.loadTimers || []) clearTimeout(x);
+  clearTimeout(chat.loadIdle);
+  chat.loadTimers = null;
+  if (!chat.loading) return;
+  chat.loading = false;
+  if (!t) return;
+  t.querySelectorAll('.app-loadhint').forEach((x) => x.remove());
+  if (chat.follow) { t.scrollTop = t.scrollHeight; chat.pinned = t.scrollTop; }
+  t.classList.remove('loading');
+  jumpButton();
+}
 function pinBottom() {
   const t = chat.el;
   if (!t) return;
@@ -1752,6 +1783,9 @@ function resetChat(path, want) {
   }
   for (const a of chat.attach) { if (chat.restored) dropPreview(a); else discardUpload(a); }
   chat.gen++;
+  for (const x of chat.loadTimers || []) clearTimeout(x);
+  clearTimeout(chat.loadIdle);
+  chat.loadTimers = null; chat.loading = false;
   cancelAnimationFrame(chat.frame);
   Object.assign(chat, {
     path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], waiting: false, attached: false,
@@ -1804,8 +1838,10 @@ async function join() {
 function attach(gen) {
   chat.attached = true;
   const id = chat.id;
-  rpc.call('session.attach', { path: chat.path, id, from_seq: chat.seq }, (method, p) => {
+  hideHistory();
+  rpc.call('session.attach', { path: chat.path, id, from_seq: chat.seq, sync: true }, (method, p) => {
     if (gen !== chat.gen || p.id !== id) return;
+    if (method === 'session.synced') { showHistory(); return; }
     // The model the holder keeps: the picker shows what will answer (unless this page just chose).
     if (method === 'session.model') {
       if (!chat.pick && !chat.outbox.some((m) => m.model !== undefined) && (pick().model || 'auto') !== (p.model || 'auto')) {
@@ -1817,11 +1853,13 @@ function attach(gen) {
     if (method !== 'session.event') return;
     if (p.seq <= chat.seq) return;
     chat.seq = p.seq;
+    if (chat.loading) watchHistory();
     onEvent(p.event);
   }).then((r) => {
     // A chat that moved on to another session meanwhile (its holder was replaced) keeps it.
     if (gen !== chat.gen || chat.id !== id) return;
     chat.attached = false;
+    showHistory();
     if (r && (r.end === 'stopped' || r.end === 'gone')) {
       chat.id = null; chat.seq = 0; chat.busy = false; chat.status = null;
       if (chat.topics && chat.topics.chat) chat.want = chat.topics.chat;
@@ -1843,6 +1881,7 @@ function attach(gen) {
   }, (e) => {
     if (gen !== chat.gen || chat.id !== id) return;
     chat.attached = false;
+    showHistory();
     if (!e.link) { chat.id = null; chat.seq = 0; failed(e); }
   });
   status();

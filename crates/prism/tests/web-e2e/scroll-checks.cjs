@@ -56,4 +56,79 @@ async function scrollChecks(page, send, check, shot) {
   await page.waitForTimeout(500);
   check(await gap() < 5, 'after jumping, new messages are followed again');
 }
-module.exports = { scrollChecks };
+
+// A reopened chat pops in: no frame shows the history scrolling by. A sampler records, on every
+// animation frame from the start of each page load, whether the transcript is visible, how many
+// messages it holds and how far it is from the bottom.
+const SAMPLER = () => {
+  // A phone's link brings the history in pieces: every frame from the server reaches the page a
+  // few milliseconds after the one before it.
+  const Real = window.WebSocket;
+  const queue = []; let busy = false;
+  const pump = () => {
+    const next = queue.shift();
+    if (!next) { busy = false; return; }
+    busy = true;
+    next();
+    setTimeout(pump, 5);
+  };
+  window.WebSocket = class extends Real {
+    constructor(...a) {
+      super(...a);
+      const handlers = new Set();
+      super.addEventListener('message', (ev) => { queue.push(() => { for (const h of handlers) h.call(this, ev); }); if (!busy) pump(); });
+      this.addEventListener = (type, fn, o) => (type === 'message' ? handlers.add(fn) : super.addEventListener(type, fn, o));
+      Object.defineProperty(this, 'onmessage', { set: (fn) => { handlers.clear(); if (fn) handlers.add(fn); }, get: () => null });
+    }
+  };
+  window.__frames = [];
+  const tick = () => {
+    const t = document.querySelector('#transcript');
+    if (t && window.__frames.length < 4000) {
+      const sec = t.closest('section');
+      const vis = getComputedStyle(t).visibility === 'visible' && !(sec && sec.hidden) && t.clientHeight > 0;
+      window.__frames.push({ vis, msgs: t.querySelectorAll('.app-msg').length, h: t.scrollHeight, gap: Math.round(t.scrollHeight - t.scrollTop - t.clientHeight), ch: t.clientHeight });
+    }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+};
+async function frames(page) { return page.evaluate(() => window.__frames || []); }
+// Visible frames that hold messages must already sit at the bottom, and the first of them must
+// already be as tall as the finished chat (nothing grows in front of the person).
+function judge(check, what, fr) {
+  const shown = fr.filter((f) => f.vis && f.msgs > 0);
+  const last = fr[fr.length - 1] || { h: 0, ch: 1 };
+  check(shown.length > 0 && last.h > last.ch * 2, `${what}: the history becomes visible`);
+  const worst = shown.reduce((m, f) => Math.max(m, f.gap), 0);
+  check(worst <= 6, `${what}: no visible frame is away from the bottom (worst ${worst}px of ${shown.length} frames)`);
+  const first = shown[0] || { h: 0 };
+  check(first.h >= last.h * 0.95, `${what}: the first visible frame is already the whole chat (${first.h} of ${last.h}px)`);
+}
+async function popinChecks(page, check) {
+  await page.addInitScript(SAMPLER);
+  const t0 = Date.now();
+  await page.reload();
+  await page.getByRole('log', { name: 'Conversation' }).locator('.app-msg').first().waitFor({ timeout: 20000 });
+  await page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+  await page.waitForTimeout(800);
+  judge(check, 'a reloaded chat', await frames(page));
+  check(Date.now() - t0 < 10000, 'and it appears within a reasonable time');
+  // Another chat and back.
+  const old = await page.evaluate(() => ({ id: chat.topics && chat.topics.chat, session: chat.id }));
+  await page.evaluate(() => { newChat(); });
+  await page.waitForTimeout(500);
+  await page.evaluate(() => { window.__frames = []; });
+  await page.evaluate((o) => { switchChat(o); }, old);
+  await page.getByRole('log', { name: 'Conversation' }).locator('.app-msg').first().waitFor({ timeout: 20000 });
+  await page.waitForTimeout(800);
+  judge(check, 'a chat switched to', await frames(page));
+  // Away from the Chat tab and back.
+  await page.evaluate(() => { show('home'); });
+  await page.waitForTimeout(300);
+  await page.evaluate(() => { window.__frames = []; });
+  await page.evaluate(() => { show('chat'); });
+  await page.waitForTimeout(800);
+  judge(check, 'returning to the Chat tab', await frames(page));
+}
+module.exports = { scrollChecks, popinChecks, SAMPLER };

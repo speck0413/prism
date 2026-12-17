@@ -291,6 +291,19 @@ function check(cond, what) {
       const shots = process.env.SCROLL_SHOTS;
       await require('./scroll-checks.cjs').scrollChecks(sp, async (text) => { await sb.fill(text); await sp.locator('#send').tap(); }, check,
         shots ? async (name) => { require('fs').mkdirSync(shots, { recursive: true }); await sp.screenshot({ path: `${shots}/${name}-iphone.png` }); } : null);
+      if (!process.env.POPIN_VIDEO_ONLY) await require('./scroll-checks.cjs').popinChecks(sp, check);
+      // POPIN_VIDEO=dir: a short recording of this chat opened again over a slow link.
+      if (process.env.POPIN_VIDEO) {
+        const vctx = await browser.newContext({ ...devices['iPhone 15'], colorScheme: 'light', recordVideo: { dir: process.env.POPIN_VIDEO, size: { width: 393, height: 659 } } });
+        const vp = await vctx.newPage();
+        await vp.addInitScript(require('./scroll-checks.cjs').SAMPLER);
+        await visit(vp, `http://127.0.0.1:${port}/`);
+        await vp.waitForTimeout(800);
+        await vp.getByRole('button', { name: /^Open project acts \([^)]*iroot\/acts\)/ }).tap();
+        await vp.getByRole('log', { name: 'Conversation' }).locator('.app-msg').first().waitFor({ timeout: 20000 });
+        await vp.waitForTimeout(2500);
+        await vctx.close();
+      }
       await sctx.close();
     }
 
