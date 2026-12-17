@@ -905,3 +905,22 @@ body.app-viewing .ui-app { visibility: hidden; }
 .app-jump[hidden], .app-jump-dot[hidden] { display: none; }
 .app-jump .app-icon { width: 20px; height: 20px; }
 .app-jump-dot { position: absolute; top: 4px; right: 4px; width: 9px; height: 9px; border-radius: 50%; background: var(--ui-accent-fg); }
+/* One banner when a folder could not be set up for Prism: red edge, icon, the reason, Try again. */
+.app-setupbanner { display: flex; align-items: center; gap: var(--ui-space-2); padding: var(--ui-space-2) var(--ui-space-3); font: var(--ui-type-body);
+  background: var(--ui-status-error-bg); color: var(--ui-status-error-fg); border-bottom: 1px solid var(--ui-status-error-border); border-left: 4px solid var(--ui-status-error-solid); }
+.app-setupbanner svg { width: 16px; height: 16px; flex: none; }
+.app-setupbanner .grow { flex: 1 1 0; min-width: 0; }
+/* What needs the setup is greyed (still tappable: it says why). */
+[data-tab][aria-disabled='true'] { color: var(--ui-text-disabled); opacity: 0.55; }
+.app-setupoff { color: var(--ui-text-disabled); }
+#message:disabled { opacity: 0.6; }
+/* The folder choices of Remove. */
+.app-radios { display: flex; flex-direction: column; gap: var(--ui-space-2); }
+.app-radio { display: flex; gap: var(--ui-space-2); align-items: flex-start; min-height: 44px; }
+.app-radio input { margin-top: 3px; }
+.app-radio > span { display: flex; flex-direction: column; }
+/* A long press on a project in the menu opens Remove, not the phone's own callout. */
+.app-navproject { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+.app-setupbanner[data-status='info'] { background: var(--ui-surface-raised, var(--ui-bg-secondary)); color: var(--ui-text-primary); border-left-color: var(--ui-text-secondary); border-bottom-color: var(--app-border-control); }
+.app-setupbanner { flex-wrap: wrap; }
+.app-setupacts { display: flex; flex-wrap: wrap; gap: var(--ui-space-2); flex-basis: 100%; padding-left: 24px; }

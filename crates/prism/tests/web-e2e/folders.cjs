@@ -4,7 +4,7 @@
 // added. `node folders.cjs tree DIR` only makes the folder tree (the demo uses it too).
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 
 const DOCS = ['art', 'bank', 'books', 'budget', 'cars', 'class-notes', 'contracts', 'cooking', 'design', 'drafts',
   'ebooks', 'family', 'fitness', 'garden', 'gifts', 'health', 'house', 'insurance', 'journal', 'letters', 'manuals',
@@ -33,7 +33,7 @@ let server = null;
 function start() {
   return new Promise((resolve, reject) => {
     const p = spawn(BIN, ['web', '--listen', '127.0.0.1:0', '--root', path.join(HOME, 'Documents', 'projects')],
-      { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, HOME } });
+      { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, HOME, XDG_DATA_HOME: path.join(HOME, '.local', 'share') } });
     let out = '';
     const timer = setTimeout(() => reject(new Error('prism web did not start: ' + out)), 15000);
     p.stdout.on('data', (d) => {
@@ -49,8 +49,30 @@ function check(cond, what) {
   console.log('ok', what);
 }
 
+// The folders the setup and remove checks use: a git repo, an older .prism with no .gitignore
+// (blog), a person's own .prism/.gitignore (shop), a folder Prism cannot write in, and three to
+// remove (kept, to the trash, deleted). They sit on the Desktop, out of the browsing checks' way.
+const P = (...x) => path.join(HOME, 'Documents', ...x);
+const D = (...x) => path.join(HOME, 'Desktop', ...x);
+function more() {
+  fs.mkdirSync(D('gitproj'), { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: D('gitproj') });
+  fs.writeFileSync(P('projects', 'shop', '.prism', '.gitignore'), 'mine/\n');
+  fs.mkdirSync(D('locked'), { recursive: true });
+  fs.chmodSync(D('locked'), 0o555);
+  for (const d of ['keepme', 'binme', 'dropme']) fs.mkdirSync(D(d), { recursive: true });
+  fs.writeFileSync(D('dropme', 'notes.txt'), 'x');
+  // An umbrella: not a repo itself, two repos inside.
+  for (const r of ['poc', 'lib']) {
+    fs.mkdirSync(D('umbrella', r), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: D('umbrella', r) });
+  }
+}
+const GITIGNORE = "# Prism's own folder stays out of git: chats, uploads, runs, memory and settings.\n*\n!.gitignore\n";
+
 (async () => {
   tree(HOME);
+  more();
   const browser = await webkit.launch();
   const port = await start();
   try {
@@ -147,10 +169,13 @@ function check(cond, what) {
     await page.waitForFunction(() => document.querySelector('#add-project [aria-current="page"]')?.textContent.trim() === 'haunted-house');
     check(true, 'Enter on the single match opens it');
     await ap.getByRole('button', { name: 'Add this folder: haunted-house' }).tap();
-    await page.locator('#setup-sheet').getByText("This folder isn't set up yet").waitFor();
-    check(true, 'the folder is added (it asks to set it up)');
+    await page.locator('#view-chat').waitFor({ state: 'visible' });
+    await page.waitForTimeout(300);
+    check(await page.locator('#setup-sheet').count() === 0, 'adding a folder asks nothing (no setup sheet)');
+    check(fs.readFileSync(P('work', 'haunted-house', '.prism', '.gitignore'), 'utf8') === GITIGNORE
+      && fs.existsSync(P('work', 'haunted-house', '.prism', 'prism.toml')), 'the folder is set up at once, its .prism/.gitignore keeping everything out of git');
+    check(await page.locator('#setup-banner').count() === 0, 'a folder that is set up shows no banner');
     // Start a new project in the folder being browsed: name it, Create, land on Plan with New app.
-    await page.locator('#setup-sheet').getByRole('button', { name: 'Not now' }).tap();
     await page.locator('#nav-open').tap();
     await page.locator('#nav .app-navtop', { hasText: 'Add a project' }).tap();
     await ap.getByRole('button', { name: 'New project' }).tap();
@@ -216,6 +241,150 @@ function check(cond, what) {
     const w1 = await where();
     check(w1.list > 0 && w1.body === w0.body && w1.head === w0.head && w1.foot === w0.foot, `a wheel over the list scrolls the list only (${JSON.stringify([w0, w1])})`);
     await ctx2.close();
+
+    // ---- set up by itself, nothing of .prism in git, the failure banner, and removing ----
+    const ctx3 = await browser.newContext({ ...devices['iPhone 15'], deviceScaleFactor: 2, colorScheme: 'light' });
+    const p3 = await ctx3.newPage();
+    p3.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });
+    const shot3 = async (name) => { if (SHOTS) await p3.screenshot({ path: `${SHOTS}/${name}.png` }); };
+    await p3.goto(`http://127.0.0.1:${port}/`).catch(() => p3.goto(`http://127.0.0.1:${port}/`));
+    await p3.waitForFunction(() => rpc.up && app.loaded);
+    const addRpc = (dir) => p3.evaluate(async (dir) => { const r = await rpc.call('projects.add', { path: dir }); await loadProjects(); return r; }, dir);
+    const openProject = async (name) => {
+      await p3.locator('#nav-open').tap();
+      await p3.locator('#nav .app-navproject', { hasText: new RegExp(`^${name}$`) }).tap();
+      await p3.locator('#view-chat').waitFor({ state: 'visible' });
+    };
+    // A git repo: added and chatted in, git sees only .prism/.gitignore.
+    await addRpc(D('gitproj'));
+    await openProject('gitproj');
+    await p3.locator('#message').fill('hello there');
+    await p3.locator('#send').tap();
+    await p3.locator('#transcript').getByText('echo hello there').waitFor({ timeout: 20000 });
+    const porcelain = execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: D('gitproj') }).toString().trim();
+    check(porcelain === '?? .prism/.gitignore', `after a chat, git sees nothing of .prism but its .gitignore (${JSON.stringify(porcelain)})`);
+    // An older .prism without a .gitignore gets one when opened; a person's own is left alone.
+    await openProject('blog');
+    await p3.waitForFunction(() => app.summaries.get(app.project)?.setup === true);
+    check(fs.readFileSync(P('projects', 'blog', '.prism', '.gitignore'), 'utf8') === GITIGNORE, 'an older .prism gets its .gitignore when the project is opened');
+    await openProject('shop');
+    await p3.waitForTimeout(500);
+    check(fs.readFileSync(P('projects', 'shop', '.prism', '.gitignore'), 'utf8') === 'mine/\n', "a person's own .prism/.gitignore is left untouched");
+    // A folder Prism cannot write in: one banner with the reason, the app screens greyed, the
+    // message box greyed with the same reason, and no stacked errors however often the link drops.
+    const lr = await addRpc(D('locked'));
+    check(lr.initialised === false && /can't write in this folder/.test(lr.setup_error), `a read-only folder is listed but not set up (${lr.setup_error})`);
+    await openProject('locked');
+    const banner = p3.locator('#setup-banner');
+    await banner.waitFor();
+    check((await banner.innerText()).includes("Prism can't write in this folder"), 'the banner names the reason');
+    for (let i = 0; i < 3; i++) {
+      await p3.evaluate(() => { window.__old = rpc.ws; rpc.ws.close(); });
+      await p3.waitForFunction(() => rpc.up && rpc.ws !== window.__old, null, { timeout: 15000 });
+      await p3.waitForTimeout(400);
+    }
+    check(await p3.locator('#setup-banner').count() === 1, 'one banner after three reconnects');
+    check(await p3.locator('#transcript .app-note.error').count() === 0, 'no error rows in the chat after three reconnects');
+    const off = await p3.evaluate(() => [...document.querySelectorAll('#bottomtabs [data-tab]')].filter((b) => b.getAttribute('aria-disabled') === 'true').map((b) => b.dataset.tab).sort());
+    check(JSON.stringify(off) === '["board","plan","runs"]', `Plan, Board and Runs are greyed (${off})`);
+    check(await p3.locator('#message').isDisabled() && /can't write in this folder/.test(await p3.locator('#message').getAttribute('placeholder')), 'the message box is greyed with the reason');
+    await shot3('setup-failed');
+    // Greyed with aria-disabled, so Playwright calls it not enabled; a finger still taps it.
+    await p3.locator('#bottomtabs [data-tab="plan"]').tap({ force: true });
+    const why = p3.locator('#setup-why');
+    await why.waitFor();
+    check((await why.innerText()).includes("can't write in this folder") && await why.getByRole('button', { name: 'Try again' }).count() === 1, 'a greyed tab says why and offers Try again');
+    check(await p3.evaluate(() => app.tab) === 'chat', 'the greyed tab does not open');
+    await shot3('setup-why');
+    fs.chmodSync(D('locked'), 0o755);
+    await why.getByRole('button', { name: 'Try again' }).tap();
+    await banner.waitFor({ state: 'detached' });
+    check(fs.existsSync(D('locked', '.prism', 'prism.toml')), 'Try again sets the folder up once it can be written');
+    const off2 = await p3.evaluate(() => [...document.querySelectorAll('#bottomtabs [data-tab]')].filter((b) => b.getAttribute('aria-disabled') === 'true').length);
+    check(off2 === 0 && !(await p3.locator('#message').isDisabled()), 'the tabs and the message box come alive');
+    // A folder of repos: set up, one note naming the repos, what needs git at the top greyed,
+    // a chat works and never makes the folder a repo, and a repo is added as its own project.
+    await addRpc(D('umbrella'));
+    await openProject('umbrella');
+    await banner.waitFor();
+    const ub = await banner.innerText();
+    check(ub.includes('This folder holds git repos: lib, poc') && await banner.getByRole('button', { name: /^Add (lib|poc) as a project$/ }).count() === 2, `the banner lists both repos with an Add button each (${ub})`);
+    const offU = await p3.evaluate(() => [...document.querySelectorAll('#bottomtabs [data-tab]')].filter((b) => b.getAttribute('aria-disabled') === 'true').map((b) => b.dataset.tab).sort());
+    check(JSON.stringify(offU) === '["board","plan","runs"]', `Plan, Board and Runs are greyed in a folder of repos (${offU})`);
+    await p3.locator('#message').fill('look around');
+    await p3.locator('#send').tap();
+    await p3.locator('#transcript').getByText('echo look around').waitFor({ timeout: 20000 });
+    check(!fs.existsSync(D('umbrella', '.git')), 'a chat turn never makes the folder of repos a repo');
+    check(await p3.locator('#setup-banner').count() === 1, 'still one banner');
+    await p3.locator('#bottomtabs [data-tab="files"]').tap();
+    const chg = p3.locator('#view-files .app-segbtn', { hasText: 'Changes' });
+    await chg.waitFor();
+    check(await chg.getAttribute('aria-disabled') === 'true', 'Changes is greyed in a folder of repos');
+    await shot3('umbrella');
+    await banner.getByRole('button', { name: 'Add poc as a project' }).tap();
+    await p3.waitForFunction(() => app.projects.some((p) => p.name === 'poc') && app.project.endsWith('/poc'));
+    check(fs.existsSync(D('umbrella', 'poc', '.prism', 'prism.toml')), 'Add poc as a project adds it, set up');
+    await p3.waitForTimeout(300);
+    check(await p3.locator('#setup-banner').count() === 0 && !fs.existsSync(D('umbrella', '.git')), 'the repo shows no banner; the folder of repos is still not a repo');
+    // Remove by a long press on the project in the menu: three choices, "leave it" picked.
+    for (const d of ['keepme', 'binme', 'dropme']) await addRpc(D(d));
+    const touch = (loc, type) => loc.evaluate((el, type) => {
+      const r = el.getBoundingClientRect();
+      const t = { identifier: 5, target: el, clientX: r.x + 20, clientY: r.y + r.height / 2 };
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      ev.touches = type === 'touchend' ? [] : [t]; ev.changedTouches = [t];
+      el.dispatchEvent(ev);
+    }, type);
+    const longPress = async (name) => {
+      // The menu stays open after a remove (the list is drawn again in place).
+      if (await p3.locator('#nav').isHidden()) await p3.locator('#nav-open').tap();
+      const it = p3.locator('#nav .app-navproject', { hasText: new RegExp(`^${name}$`) });
+      await it.waitFor();
+      await touch(it, 'touchstart'); await p3.waitForTimeout(650); await touch(it, 'touchend');
+      const rm = p3.locator('#remove-project');
+      await rm.waitFor({ timeout: 3000 });
+      return rm;
+    };
+    let rm = await longPress('keepme');
+    const choices = await rm.getByRole('radio').evaluateAll((rs) => rs.map((r) => [r.closest('label').innerText.split('\n')[0].trim(), r.checked]));
+    check(JSON.stringify(choices) === JSON.stringify([['Leave the folder as it is', true], ['Move the folder to the trash', false], ['Delete the folder permanently', false]]), `a long press opens Remove with three choices, leave it picked (${JSON.stringify(choices)})`);
+    await shot3('remove-dialog');
+    await rm.getByRole('button', { name: 'Remove', exact: true }).tap();
+    await p3.waitForFunction(() => !app.projects.some((p) => p.name === 'keepme'));
+    check(fs.existsSync(D('keepme', '.prism')), 'leave it: off the list, the folder stays');
+    rm = await longPress('binme');
+    await rm.getByRole('radio', { name: /Move the folder to the trash/ }).check();
+    await rm.getByRole('button', { name: 'Remove', exact: true }).tap();
+    await p3.waitForFunction(() => !app.projects.some((p) => p.name === 'binme'));
+    const trash = path.join(HOME, '.local', 'share', 'Trash');
+    check(!fs.existsSync(D('binme')) && fs.existsSync(path.join(trash, 'files', 'binme', '.prism'))
+      && fs.readFileSync(path.join(trash, 'info', 'binme.trashinfo'), 'utf8').includes(`Path=${fs.realpathSync(D())}/binme`), 'trash: the folder is in the trash with its .trashinfo');
+    rm = await longPress('dropme');
+    await rm.getByRole('radio', { name: /Delete the folder permanently/ }).check();
+    await rm.getByRole('button', { name: 'Remove', exact: true }).tap();
+    const sure = p3.locator('#confirm');
+    await sure.waitFor();
+    const sureText = await sure.innerText();
+    check(sureText.includes('dropme') && sureText.includes(fs.realpathSync(D('dropme'))), 'deleting asks again, naming the folder and its path');
+    await shot3('remove-delete-confirm');
+    await sure.getByRole('button', { name: 'Delete permanently' }).tap();
+    await p3.waitForFunction(() => !app.projects.some((p) => p.name === 'dropme'));
+    check(!fs.existsSync(D('dropme')), 'delete: the folder is gone');
+    await ctx3.close();
+    // A right-click on a project in the menu (a mouse) opens the same dialog.
+    const ctx4 = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
+    const p4 = await ctx4.newPage();
+    p4.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });
+    await p4.goto(`http://127.0.0.1:${port}/`).catch(() => p4.goto(`http://127.0.0.1:${port}/`));
+    await p4.waitForFunction(() => rpc.up && app.loaded);
+    await p4.locator('#nav-open').click();
+    await p4.locator('#nav .app-navproject', { hasText: /^gitproj$/ }).click({ button: 'right' });
+    const rm4 = p4.locator('#remove-project');
+    await rm4.waitFor({ timeout: 3000 });
+    check(await rm4.getByRole('radio').count() === 3 && await rm4.getByRole('radio', { name: /Leave the folder as it is/ }).isChecked(), 'a right-click opens Remove with three choices, leave it picked');
+    await rm4.getByRole('button', { name: 'Cancel' }).click();
+    check(await p4.evaluate(() => app.projects.some((p) => p.name === 'gitproj')), 'Cancel removes nothing');
+    await ctx4.close();
   } finally {
     await browser.close();
     if (server) server.kill();

@@ -246,8 +246,73 @@ function buildTabs() {
 // A chat project is a folder to talk in: the screens for building an app stay out of its way.
 const APP_ONLY = ['plan', 'runs', 'board'];
 function isChatProject(path) { const s = app.summaries.get(path); return !!s && s.kind === 'chat'; }
+// A project is set up for Prism when it is added (or first used). When that failed (a folder
+// Prism cannot write in), the sentence why: one banner says it, and what needs the setup is greyed.
+function setupFailed(path) { const s = path && app.summaries.get(path); return s && s.setup === false ? (s.setup_error || "This folder isn't set up for Prism.") : null; }
+const setupHidden = new Set(); // banners closed with ×: back after a reload
+// A folder of git repos that is not one itself (an umbrella): builds, runs, Undo and Changes work
+// per repo, so those wait for a repo added as its own project.
+function innerRepos(path) { const s = path && app.summaries.get(path); return (s && s.setup !== false && s.inner_repos) || []; }
+const UMBRELLA_WHY = 'This folder holds git repos but is not one itself. Builds, runs and Changes work per repo: add a repo as its own project.';
+// Why Plan, Board and Runs are greyed here, if they are.
+function appOff(path) { return setupFailed(path) || (innerRepos(path).length ? UMBRELLA_WHY : null); }
+async function addRepo(r) {
+  let a;
+  try { a = await rpc.call('projects.add', { path: r.path }); } catch (e) { toast(e.link ? 'Reconnecting. Try again in a moment.' : e.message || "That folder couldn't be added."); return; }
+  const d = $('#setup-why');
+  if (d) d.close();
+  await loadProjects();
+  toast(`${a.name} added`); setProject(a.path); renderNav(); show('chat');
+}
+async function retrySetup() {
+  const path = app.project;
+  const d = $('#setup-why');
+  if (d) d.close();
+  await loadProjects();
+  const why = setupFailed(path);
+  if (why) { toast(why); return; }
+  toast('This folder is set up for Prism');
+  show(app.tab);
+}
+// One banner per project, at most: setup failed (red, Try again), or a folder of repos (a note,
+// one Add button per repo). Drawn again only when its words change, so it never stacks.
+function setupBanner() {
+  const here = app.tab !== 'home' && app.project;
+  const why = here && setupFailed(app.project);
+  const repos = here && !why ? innerRepos(app.project) : [];
+  let b = $('#setup-banner');
+  if ((!why && !repos.length) || setupHidden.has(app.project)) { if (b) b.remove(); return; }
+  const text = why ? `${why} Plans, runs, the board and chats need it.`
+    : `This folder holds git repos: ${repos.map((r) => r.name).join(', ')}. Builds, Undo and Changes work per repo — add a repo as its own project to use them.`;
+  if (b && b.dataset.text === text) return;
+  if (b) b.remove();
+  const acts = why ? [h('button', { class: 'ui-btn', type: 'button', onclick: retrySetup }, 'Try again')]
+    : repos.map((r) => h('button', { class: 'ui-btn', type: 'button', onclick: () => addRepo(r) }, `Add ${r.name} as a project`));
+  b = h('div', { id: 'setup-banner', class: 'app-setupbanner', role: 'status', 'data-status': why ? 'error' : 'info', 'data-text': text },
+    icon(why ? 'warning' : 'info'), h('span', { class: 'grow' }, text),
+    h('button', { class: 'ui-btn ui-btn-quiet app-round', type: 'button', 'aria-label': 'Hide this message', onclick: () => { setupHidden.add(app.project); setupBanner(); } }, '×'),
+    h('span', { class: 'app-setupacts' }, acts));
+  $('#main').prepend(b);
+}
+// A greyed tab tapped: why, and what to do about it.
+function setupWhy() {
+  const why = setupFailed(app.project);
+  if (why) {
+    sheet('setup-why', 'Set up for Prism first', h('p', {}, why),
+      [h('button', { class: 'ui-btn', type: 'button', onclick: () => $('#setup-why').close() }, 'Close'),
+        h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: retrySetup }, 'Try again')]);
+    return;
+  }
+  sheet('setup-why', 'This works per repo', h('p', {}, UMBRELLA_WHY),
+    [h('button', { class: 'ui-btn', type: 'button', onclick: () => $('#setup-why').close() }, 'Close'),
+      ...innerRepos(app.project).map((r) => h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => addRepo(r) }, `Add ${r.name}`))]);
+}
 function show(tab) {
   if (APP_ONLY.includes(tab) && isChatProject(app.project)) tab = 'chat';
+  if (APP_ONLY.includes(tab) && appOff(app.project)) {
+    if (app.tab !== tab && app.loaded && document.querySelector(`[data-tab="${tab}"][aria-disabled="true"]`)) setupWhy();
+    tab = 'chat';
+  }
   // A harness notice from Check setup is about Settings: the chat has its own setup card.
   if (tab !== 'settings') for (const t of document.querySelectorAll('#toasts .app-toast-setup')) t.remove();
   app.tab = tab;
@@ -342,8 +407,8 @@ function renderNav() {
       })] : [];
     return h('div', { class: 'app-navgroup' },
       h('div', { class: 'app-navrow' }, fold(p.path, p.name),
-        item(p.name, 'app-navproject', p.path === app.project && app.tab !== 'home' && app.tab !== 'settings', pst,
-          () => { navShow(false); setProject(p.path); show('chat'); })),
+        projectPress(item(p.name, 'app-navproject', p.path === app.project && app.tab !== 'home' && app.tab !== 'settings', pst,
+          () => { navShow(false); setProject(p.path); show('chat'); }), p)),
       open ? h('div', { class: 'app-navkids' }, rows) : null);
   });
   setKids(el, 
@@ -399,7 +464,13 @@ function crumbs() {
   setKids(el, h('span', { class: 'app-crumb' }, title), sub ? h('span', { class: 'app-crumb-sub' }, sub) : null);
   el.setAttribute('aria-label', `${title}${sub ? `, ${sub}` : ''}. Open the menu`);
   const noApp = isChatProject(app.project);
-  for (const el of document.querySelectorAll('[data-tab]')) if (APP_ONLY.includes(el.dataset.tab)) el.hidden = noApp;
+  const why = appOff(app.project);
+  for (const el of document.querySelectorAll('[data-tab]')) {
+    if (!APP_ONLY.includes(el.dataset.tab)) continue;
+    el.hidden = noApp;
+    if (why) { el.setAttribute('aria-disabled', 'true'); el.title = why; } else { el.removeAttribute('aria-disabled'); el.removeAttribute('title'); }
+  }
+  setupBanner();
   const more = $('#chat-more');
   if (more) more.hidden = !(app.tab === 'chat' && app.project);
   const panel = $('#side-open');
@@ -616,7 +687,9 @@ async function loadProjects() {
     }
   }));
   app.loaded = true;
-  if (APP_ONLY.includes(app.tab) && isChatProject(app.project)) show('chat');
+  if (APP_ONLY.includes(app.tab) && (isChatProject(app.project) || appOff(app.project))) show('chat');
+  crumbs();
+  if (app.tab === 'chat') updateSend();
   if (app.tab === 'home') renderHome();
   if (!$('#nav').hidden) renderNav();
 }
@@ -644,12 +717,12 @@ function card(s) {
   const dup = sameName(s);
   const st = STATE[s.state] || STATE.unknown;
   const reason = s.state === 'needs_you' && REASON[s.needs_you_reason];
-  const word = s.state === 'unknown' && (s.detail || '').includes('not set up') ? 'Not set up' : st.word;
+  const word = s.setup === false || (s.state === 'unknown' && (s.detail || '').includes('not set up')) ? 'Not set up' : st.word;
   const text = activity(s);
   return h('button', {
     class: 'ui-card app-card', type: 'button', 'data-status': st.status, 'data-state': s.state,
     'aria-label': `Open project ${s.name}${dup ? ` (${folderWords(s.path)})` : ''}, ${word}${text ? ', ' + text : ''}`,
-    onclick: () => { if (word === 'Not set up') setUpSheet(s.path, s.name); else { setProject(s.path); show('chat'); } },
+    onclick: () => { setProject(s.path); show('chat'); },
   },
   h('div', { class: 'app-card-top' },
     h('span', { class: 'app-card-name' }, s.name),
@@ -1276,6 +1349,10 @@ function updateSend() {
   }
   b.disabled = !stop && !has;
   box.placeholder = chat.busy ? 'Queue a message' : modeNow() === 'plan' ? 'What do you want to plan?' : 'Message';
+  // A chat keeps its sessions in .prism: a folder that could not be set up cannot run one.
+  const why = setupFailed(chat.path);
+  box.disabled = !!why;
+  if (why) { box.placeholder = why; b.disabled = true; }
 }
 function chip() {
   const el = $('#model-chip');
@@ -1779,14 +1856,24 @@ function failed(e) {
     status();
     return;
   }
+  // Not set up: the banner says it once (never a row in the chat, which a reconnect would repeat).
+  if (e.type === 'not_initialised') {
+    const s = app.summaries.get(chat.path);
+    if (s && s.setup !== false) app.summaries.set(chat.path, { ...s, setup: false, setup_error: e.message });
+    crumbs();
+    status();
+    return;
+  }
   const words = {
     not_signed_in: 'Claude is not signed in on the computer that runs Prism. Sign in there, then try again.',
-    not_initialised: 'This folder is not set up for Prism yet.',
     bad_path: 'This project folder was not found.',
     not_found: 'That chat is gone.',
     reopen_failed: 'This chat could not be opened again, so the message was not sent. Try again in a moment.',
   };
-  note(words[e.type] || 'That did not work. Try again.', true, words[e.type] ? null : e.message);
+  // The same failure again (each reconnect asks again) replaces the row it left, never stacks.
+  const key = `${e.type || 'other'}:${words[e.type] ? '' : e.message}`;
+  if (chat.el) for (const old of chat.el.querySelectorAll('.app-note.error[data-fail]')) if (old.dataset.fail === key) old.remove();
+  note(words[e.type] || 'That did not work. Try again.', true, words[e.type] ? null : e.message).dataset.fail = key;
   status();
 }
 
@@ -3074,7 +3161,7 @@ async function loadRuns() {
     runs.error = null;
   } catch (e) {
     if (e.link || path !== runs.path) return;
-    runs.error = e.type === 'not_initialised' ? 'This folder is not set up for Prism yet.' : "The list of runs couldn't be read.";
+    runs.error = e.type === 'not_initialised' ? null : "The list of runs couldn't be read.";
     runs.loaded = true;
   }
   watchRuns(path);
@@ -3431,7 +3518,7 @@ async function loadSettings() {
     }
   } catch (e) {
     if (e.link || read !== settingsRead) return;
-    settings.failed = e.type === 'not_initialised' ? 'This folder is not set up for Prism yet.' : "The settings couldn't be read.";
+    settings.failed = e.type === 'not_initialised' ? 'setup' : "The settings couldn't be read.";
   }
   if (app.tab === 'settings') renderSettings();
   if (!settings.failed) return settings.checkup;
@@ -4502,7 +4589,10 @@ function renderSettings(force) {
   }
   for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
   const kids = [themeSetting(), remoteSection(), notifSection(), harnessSection(), updatesSection(), docModelsSection()];
-  if (settings.failed) kids.push(errorBox(settings.failed));
+  if (settings.failed === 'setup' || (settings.failed && setupFailed(app.project))) {
+    // Greyed, not an error: the banner above says why and offers Try again.
+    kids.push(h('p', { class: 'ui-secondary app-setupoff', 'aria-disabled': 'true' }, "This project's own settings (checks, rules, memory, helpers) need Prism set up in this folder."));
+  } else if (settings.failed) kids.push(errorBox(settings.failed));
   else if (!settings.data) kids.push(h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
   else kids.push(checkupSection(), sizesSection(), modelsSection(), ...Object.keys(LISTS).map(listSection), userLevelNote());
   setKids(view, h('div', { class: 'app-page' }, kids));
@@ -4724,11 +4814,14 @@ function treeRows(dir, depth, out) {
   if (!list.length && depth > 0) out.push(h('div', { class: 'app-fempty', style: `padding-left:${24 + depth * 16}px` }, 'Empty folder'));
 }
 function segBar() {
-  const seg = (id, label) => h('button', {
-    class: 'app-segbtn', type: 'button', 'aria-pressed': String(files.seg === id),
-    onclick: () => { files.seg = id; files.view = null; renderFiles(); openFiles(); },
+  // A folder of repos has no Changes of its own: greyed, and a tap says why.
+  const off = innerRepos(files.path).length > 0;
+  if (off && files.seg === 'changes') files.seg = 'files';
+  const seg = (id, label, greyed) => h('button', {
+    class: 'app-segbtn', type: 'button', 'aria-pressed': String(files.seg === id), 'aria-disabled': greyed ? 'true' : null, title: greyed ? UMBRELLA_WHY : null,
+    onclick: () => { if (greyed) { setupWhy(); return; } files.seg = id; files.view = null; renderFiles(); openFiles(); },
   }, label);
-  return h('div', { class: 'app-seg', role: 'group', 'aria-label': 'Files or changes' }, seg('files', 'Files'), seg('changes', 'Changes'));
+  return h('div', { class: 'app-seg', role: 'group', 'aria-label': 'Files or changes' }, seg('files', 'Files'), seg('changes', 'Changes', off));
 }
 function renderFiles() {
   const view = $('#view-files');
@@ -4944,7 +5037,7 @@ async function loadPlans() {
     plan.list = l; plan.loadError = null;
   } catch (e) {
     if (e.link || path !== plan.path) return;
-    plan.loadError = e.type === 'not_initialised' ? 'This folder is not set up for Prism yet.' : "The plans couldn't be read.";
+    plan.loadError = e.type === 'not_initialised' ? null : "The plans couldn't be read.";
   }
   plan.loaded = true;
   if (plan.cur) await refreshPlan(); else if (app.tab === 'plan') renderPlan();
@@ -5822,7 +5915,7 @@ function likelyBox(close) {
     folders.cloning = false;
     close();
     await loadProjects();
-    setUpSheet(r.path, r.name);
+    toast(`${r.name} added`); setProject(r.path); renderNav(); show('chat');
   };
   const draw = () => {
     const l = folders.likely;
@@ -5898,7 +5991,6 @@ function addProjectSheet() {
     creating = false;
     $('#add-project').close();
     nameIn.value = '';
-    if (r.kind !== 'chat') { try { await rpc.call('init', { path: r.path }); } catch (e) { /* the plan screen says so */ } }
     await loadProjects();
     navShow(false);
     setProject(r.path);
@@ -5971,39 +6063,53 @@ async function addFolder(path) {
   const d = $('#add-project');
   if (d) d.close();
   await loadProjects();
-  if (r.initialised) { toast(`${r.name} added`); setProject(r.path); renderNav(); show('chat'); return; }
-  setUpSheet(r.path, r.name);
+  // Set up already by the server (a folder it cannot write in shows the banner instead).
+  toast(`${r.name} added`); setProject(r.path); renderNav(); show('chat');
 }
-// A folder Prism has not set up: set it up, then plan it or open its chat.
-function setUpSheet(path, name) {
-  const body = h('div', { class: 'app-sheet-list' });
-  const foot = h('div', { class: 'app-actions' });
-  const ready = () => {
-    setKids(body, h('p', {}, `"${name}" is ready.`), h('p', { class: 'ui-secondary' }, 'Plan what to change with Prism first, or talk to Claude about it.'));
-    setKids(foot, 
-      h('button', { class: 'ui-btn', type: 'button', onclick: () => { d.close(); setProject(path); show('chat'); } }, 'Open chat'),
-      h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => { d.close(); setProject(path); plan.wantMode = 'import'; show('plan'); } }, 'Plan it with me for this project'));
+// Take a project off the list, and say what happens to its folder: left as it is (the default),
+// moved to the trash, or deleted for good (asked again, naming the folder).
+function removeProject(p) {
+  const pick = (value, label, sub) => h('label', { class: 'app-radio' },
+    h('input', { type: 'radio', name: 'remove-folder', value, checked: value === 'keep' }),
+    h('span', {}, h('span', {}, label), h('span', { class: 'app-choice-cap' }, sub)));
+  const body = h('div', { class: 'app-sheet-list' },
+    h('p', {}, `What should happen to the folder ${p.name}?`),
+    h('div', { role: 'radiogroup', 'aria-label': 'The folder', class: 'app-radios' },
+      pick('keep', 'Leave the folder as it is', 'Only the list changes. You can add it again any time.'),
+      pick('trash', 'Move the folder to the trash', 'You can get it back from the trash.'),
+      pick('delete', 'Delete the folder permanently', 'The folder and every file in it are gone for good.')));
+  const go = async () => {
+    const folder = d.querySelector('input[name=remove-folder]:checked')?.value || 'keep';
+    d.close();
+    if (folder === 'delete' && !(await confirmIt(`Delete ${p.name} permanently?`, `The folder ${p.path} and every file in it will be deleted. This can't be undone.`, 'Delete permanently'))) return;
+    try { await rpc.call('projects.remove', { path: p.path, folder }); } catch (e) { toast(e.link ? 'Reconnecting. Try again in a moment.' : e.message || "It couldn't be removed."); return; }
+    toast(folder === 'trash' ? `${p.name} moved to the trash` : folder === 'delete' ? `${p.name} deleted` : 'Removed from the list');
+    app.summaries.delete(p.path);
+    if (app.project === p.path) setProject('');
+    await loadProjects();
+    if (app.tab === 'home') renderHome();
+    if (!$('#nav').hidden) renderNav();
   };
-  body.append(h('p', {}, `Prism will keep its notes and settings in a hidden folder called .prism inside "${name}". Nothing else in the folder is changed.`));
-  foot.append(h('button', { class: 'ui-btn', type: 'button', onclick: () => d.close() }, 'Not now'),
-    h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: async (e) => {
-      e.target.disabled = true;
-      try { await rpc.call('init', { path }); } catch (er) { e.target.disabled = false; toast(er.link ? 'Reconnecting. Try again in a moment.' : "We couldn't set up this folder. Check that you're allowed to write to it."); return; }
-      toast('This folder is ready');
-      await loadProjects();
-      ready();
-    } }, 'Set up this folder'));
-  const d = sheet('setup-sheet', "This folder isn't set up yet", body, foot);
+  const d = sheet('remove-project', `Remove ${p.name} from the list`, body, [
+    h('button', { class: 'ui-btn', type: 'button', onclick: () => d.close() }, 'Cancel'),
+    h('button', { class: 'ui-btn ui-btn-danger', type: 'button', onclick: go }, 'Remove')]);
 }
-// Take a project off the list; its folder stays as it is.
-async function removeProject(p) {
-  if (!(await confirmIt(`Remove ${p.name} from the list?`, 'The folder and its files stay on this computer. You can add it again any time.', 'Remove'))) return;
-  try { await rpc.call('projects.remove', { path: p.path }); } catch (e) { toast(e.link ? 'Reconnecting. Try again in a moment.' : "It couldn't be removed."); return; }
-  toast('Removed from the list');
-  app.summaries.delete(p.path);
-  if (app.project === p.path) setProject('');
-  await loadProjects();
-  renderHome();
+// A long press (touch) or a right-click (mouse) on a project in the menu: Remove.
+function projectPress(btn, p) {
+  let timer = 0; let fired = false; let x = 0; let y = 0;
+  btn.addEventListener('touchstart', (e) => {
+    const t = e.touches[0]; x = t.clientX; y = t.clientY; fired = false;
+    clearTimeout(timer);
+    timer = setTimeout(() => { timer = 0; fired = true; removeProject(p); }, 500);
+  }, { passive: true });
+  btn.addEventListener('touchmove', (e) => { const t = e.touches[0]; if (t && Math.hypot(t.clientX - x, t.clientY - y) > 10) { clearTimeout(timer); timer = 0; } }, { passive: true });
+  const end = (e) => { clearTimeout(timer); timer = 0; if (fired && e.cancelable) e.preventDefault(); };
+  btn.addEventListener('touchend', end);
+  btn.addEventListener('touchcancel', end);
+  // The tap that ends a long press does not open the project.
+  btn.addEventListener('click', (e) => { if (fired) { fired = false; e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+  btn.addEventListener('contextmenu', (e) => { e.preventDefault(); if (fired || timer || $('#remove-project')) return; removeProject(p); });
+  return btn;
 }
 // A chat project becomes an app: the kind is cleared, then Plan offers what it offers for the folder.
 async function startApp(path) {
@@ -6016,7 +6122,7 @@ async function startApp(path) {
 function projectSheet(s) {
   menuSheet('project-menu', s.name, [
     s.kind === 'chat' ? ['Start an app here', true, '', () => startApp(s.path)] : null,
-    s.state === 'unknown' && (s.detail || '').includes('not set up') ? ['Set up this folder', true, '', () => setUpSheet(s.path, s.name)] : null,
+    s.setup === false ? ['Try setting it up again', true, '', () => { setProject(s.path); retrySetup(); }] : null,
     s.kind === 'chat' ? null : ['Plan it with me', s.state !== 'missing', '', () => { setProject(s.path); plan.wantMode = 'new'; show('plan'); }],
     ['Remove from the list', true, '', () => removeProject(s), true],
   ]);
