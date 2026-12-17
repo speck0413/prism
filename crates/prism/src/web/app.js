@@ -45,6 +45,7 @@ const ICONS = {
   image: '<rect x="4" y="5" width="16" height="14" rx="1.5"/><circle cx="9" cy="10" r="1.5"/><path d="M4 17l5-4 4 3 3-2 4 3"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7a2 2 0 002 2h3"/>',
   back: '<path d="M15 5l-7 7 7 7"/>',
+  down: '<path d="M12 5v13"/><path d="M6 13l6 6 6-6"/>',
   up: '<path d="M12 19V6"/><path d="M6 11l6-6 6 6"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
@@ -1092,7 +1093,7 @@ function handoffCard(e) {
 const chat = {
   path: null, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null,
   drafts: [], outbox: [], attach: [], own: new Set(), attached: false, starting: false, progress: null, ended: false, gen: 0,
-  tools: new Map(), partial: null, partialText: '', frame: 0, el: null, asks: new Map(), lastAnswer: null,
+  tools: new Map(), partial: null, partialText: '', frame: 0, el: null, follow: true, unseen: false, pinned: 0, asks: new Map(), lastAnswer: null,
   // What the next session opens: `auto` (no preference: the project was opened, so a running
   // session of it is attached), `new` (a new chat was asked for: never an existing session), or
   // a saved chat's id; and what the session says.
@@ -1430,6 +1431,8 @@ function chatView() {
       h('div', { class: 'app-chatrow app-chatstat', id: 'chat-status' })),
     h('div', { class: 'app-transcript', id: 'transcript', role: 'log', 'aria-live': 'polite', 'aria-label': 'Conversation' }),
     h('form', { class: 'app-composer', onsubmit: (e) => { e.preventDefault(); const m = $('#send').dataset.mode; if (m === 'wait') stopWaiting(); else if (m === 'stop') askStop(); else submit(); } },
+      h('button', { class: 'app-jump', type: 'button', id: 'jump-latest', 'aria-label': 'Jump to the latest message', hidden: true,
+        onclick: () => jumpLatest() }, icon('down'), h('span', { class: 'app-jump-dot', hidden: true })),
       h('div', { class: 'app-slash ui-menu', id: 'slash', role: 'listbox', 'aria-label': 'Commands', hidden: true }),
       h('div', { class: 'app-box' },
         h('div', { class: 'app-editbar', id: 'editbar', hidden: true }),
@@ -1450,6 +1453,7 @@ function chatView() {
           h('button', { class: 'app-sendbtn', type: 'submit', id: 'send', 'aria-label': 'Send (Enter)', disabled: true }, icon('send'))))),
     h('div', { class: 'app-hint' }, onScreenKeys() ? 'Return adds a line. Tap send to send. / lists the commands.' : 'Enter sends. Shift+Enter or Ctrl+J adds a line. / lists the commands.'));
   chat.el = $('#transcript');
+  followBottom(chat.el);
   chat.el.addEventListener('touchstart', pressStart, { passive: true });
   chat.el.addEventListener('touchmove', pressMove, { passive: false });
   chat.el.addEventListener('touchend', pressEnd);
@@ -1560,14 +1564,57 @@ function hello(choices = chat.path === models.path ? models.choices : null) {
     chat.el.append(h('div', { class: 'app-hello' }, h('strong', {}, `${chatWords.ask} ${projectName(chat.path)}`), `Type below and ${onScreenKeys() ? 'tap send' : 'press Enter'}. Type / for the commands.`));
   }
 }
+// The conversation follows its latest message until the person scrolls up. History arrives in
+// pieces and grows after it is drawn (markdown, images, code), so each change of the content or
+// of the room re-pins the bottom while following; the scroll position alone decides that.
+function pinBottom() {
+  const t = chat.el;
+  if (!t) return;
+  if (chat.follow) { t.scrollTop = t.scrollHeight; chat.pinned = t.scrollTop; jumpButton(); return; }
+  chat.unseen = true;
+  jumpButton();
+}
+function jumpButton() {
+  const b = $('#jump-latest'), t = chat.el;
+  if (!b || !t || !t.clientHeight) return;
+  const far = t.scrollHeight - t.scrollTop - t.clientHeight > t.clientHeight;
+  if (!far && chat.follow) chat.unseen = false;
+  b.hidden = !(far || (chat.unseen && !chat.follow));
+  $('.app-jump-dot', b).hidden = !chat.unseen;
+}
+function jumpLatest() {
+  const t = chat.el;
+  if (!t) return;
+  chat.follow = true; chat.unseen = false; chat.pinned = 0;
+  t.scrollTo({ top: t.scrollHeight, behavior: 'smooth' });
+  jumpButton();
+}
+function followBottom(t) {
+  chat.follow = true; chat.unseen = false; chat.pinned = 0;
+  let raf = 0;
+  const pin = () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { if (chat.el === t && chat.follow && t.clientHeight) { t.scrollTop = t.scrollHeight; chat.pinned = t.scrollTop; } jumpButton(); }); };
+  t.addEventListener('scroll', () => {
+    if (!t.clientHeight) return; // hidden: its position means nothing
+    const gap = t.scrollHeight - t.scrollTop - t.clientHeight;
+    // Our own scroll to the bottom lands after the content grew again: only a move up from where
+    // we pinned (the person's finger) leaves the bottom.
+    if (gap < 40) { chat.follow = true; chat.unseen = false; } else if (t.scrollTop < chat.pinned - 4) chat.follow = false;
+    jumpButton();
+  }, { passive: true });
+  // A finger or wheel moving up leaves the bottom at once, before the next scroll event.
+  t.addEventListener('wheel', (e) => { if (e.deltaY < 0) chat.follow = false; }, { passive: true });
+  new MutationObserver(pin).observe(t, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'open', 'hidden'] });
+  new ResizeObserver(pin).observe(t);
+  t.addEventListener('load', pin, true);
+  t.addEventListener('toggle', pin, true);
+}
 function add(el) {
   const t = chat.el;
   if (!t) return el;
   const hi = $('.app-hello, .app-install', t);
   if (hi) hi.remove();
-  const stick = t.scrollHeight - t.scrollTop - t.clientHeight < 80;
   if (chat.partial && chat.partial.isConnected && el !== chat.partial) t.insertBefore(el, chat.partial); else t.append(el);
-  if (stick) t.scrollTop = t.scrollHeight;
+  pinBottom();
   return el;
 }
 function note(text, error, details) {
@@ -1631,7 +1678,7 @@ function resetChat(path, want) {
   cancelAnimationFrame(chat.frame);
   Object.assign(chat, {
     path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], waiting: false, attached: false,
-    starting: false, progress: null, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], drafts: [], restored: false, pick: null, modelError: null, reopened: false,
+    follow: true, unseen: false, pinned: 0, starting: false, progress: null, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], drafts: [], restored: false, pick: null, modelError: null, reopened: false,
     want: want || 'auto', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
     changed: new Set(), shared: new Set(), mode: 'ask', modeWant: null, modeQueued: null, limit: null,
     turn: null, turnTexts: [], lastGroup: null, checkpoints: new Map(),
@@ -1772,8 +1819,7 @@ function keyboard(on) {
   const vv = window.visualViewport;
   const up = on && phone && (!vv || vv.height < innerHeight - 80 || isBox(document.activeElement));
   document.body.classList.toggle('app-typing', !!up);
-  const t = app.tab === 'plan' ? $('#plan-log') : $('#transcript');
-  if (t) t.scrollTop = t.scrollHeight;
+  if (app.tab === 'plan') { const t = $('#plan-log'); if (t) t.scrollTop = t.scrollHeight; } else pinBottom();
 }
 const isBox = (el) => !!el && (el.id === 'message' || el.id === 'plan-answer');
 if (window.visualViewport) visualViewport.addEventListener('resize', () => keyboard(isBox(document.activeElement)));
@@ -2514,7 +2560,7 @@ function actAdd(el) {
   b.append(el);
   if (stick) b.scrollTop = b.scrollHeight;
   const tr = chat.el;
-  if (tr && tr.scrollHeight - tr.scrollTop - tr.clientHeight < 200) tr.scrollTop = tr.scrollHeight;
+  if (tr && chat.follow) pinBottom();
   return el;
 }
 function groupEl(open) {
@@ -2656,9 +2702,8 @@ function drawPartial() {
   chat.frame = 0;
   if (!chat.partial || !chat.partial.isConnected) return;
   const t = chat.el;
-  const stick = t.scrollHeight - t.scrollTop - t.clientHeight < 80;
   setKids(chat.partial, ...markdown(stripRule(chat.partialText)));
-  if (stick) t.scrollTop = t.scrollHeight;
+  pinBottom();
 }
 function dropPartial() {
   if (chat.partial) { chat.partial.remove(); chat.partial = null; }

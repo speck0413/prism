@@ -2180,6 +2180,15 @@ let page;
     const allCols = await dp.locator('#board-cols').evaluate((el) => { const r = el.getBoundingClientRect(); return [...el.querySelectorAll('.app-board-col')].filter((c) => { const b = c.getBoundingClientRect(); return b.width > 100 && b.left >= r.left - 1 && b.right <= r.right + 1; }).length; });
     check(allCols === 6, `desktop: all six columns (${allCols})`);
     await shot(dp, 'desktop-board');
+
+    // A long chat opens at its latest message; a round button jumps back to it.
+    const sctx = await browser.newContext({ ...devices['iPhone 13'], colorScheme: 'light' });
+    const sp = await sctx.newPage();
+    await sp.goto(url);
+    await sp.getByRole('button', { name: /^Open project demo/ }).click();
+    const sbox = sp.getByRole('textbox', { name: 'Message' });
+    await sbox.waitFor();
+    await require('./scroll-checks.cjs').scrollChecks(sp, async (text) => { await sbox.fill(text); await enter(sbox); }, check, (name) => shot(sp, name));
     console.log('web e2e passed');
   } catch (e) {
     console.error(e);

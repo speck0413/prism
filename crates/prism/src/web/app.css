@@ -878,3 +878,9 @@ body.app-viewing .ui-app { visibility: hidden; }
 .app-newbtns { justify-content: flex-end; }
 [data-tab][hidden] { display: none !important; }
 .app-fixrow [hidden] { display: none !important; }
+
+/* Jump to the latest message: a small round button above the message box, shown when the conversation is scrolled up. */
+.app-jump { position: absolute; right: var(--ui-space-3); bottom: calc(100% + var(--ui-space-2)); z-index: 5; width: 40px; height: 40px; padding: 0; display: grid; place-items: center; border-radius: 50%; border: 1px solid var(--ui-border-hairline); background: var(--ui-surface-paper); color: var(--ui-text-primary); box-shadow: 0 2px 8px rgba(0,0,0,.2); cursor: pointer; }
+.app-jump[hidden], .app-jump-dot[hidden] { display: none; }
+.app-jump .app-icon { width: 20px; height: 20px; }
+.app-jump-dot { position: absolute; top: 4px; right: 4px; width: 9px; height: 9px; border-radius: 50%; background: var(--ui-accent-fg); }

@@ -279,6 +279,21 @@ function check(cond, what) {
       await tctx.close();
     }
 
+    // A long chat opens at its latest message; a round button jumps back to it.
+    {
+      const sctx = await browser.newContext({ ...devices['iPhone 15'], deviceScaleFactor: 2, colorScheme: 'light' });
+      const sp = await sctx.newPage();
+      sp.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });
+      await visit(sp, `http://127.0.0.1:${port}/`);
+      await sp.getByRole('button', { name: /^Open project acts \([^)]*iroot\/acts\)/ }).tap();
+      const sb = sp.getByRole('textbox', { name: 'Message' });
+      await sb.waitFor();
+      const shots = process.env.SCROLL_SHOTS;
+      await require('./scroll-checks.cjs').scrollChecks(sp, async (text) => { await sb.fill(text); await sp.locator('#send').tap(); }, check,
+        shots ? async (name) => { require('fs').mkdirSync(shots, { recursive: true }); await sp.screenshot({ path: `${shots}/${name}-iphone.png` }); } : null);
+      await sctx.close();
+    }
+
     // A desktop keyboard keeps its rule: Enter sends, Shift+Enter adds a line.
     {
       const dctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
