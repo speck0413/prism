@@ -337,6 +337,10 @@ fn an_upload_is_saved_ignored_by_git_and_named_by_a_safe_project_path() {
         let (head, _) = get(bad);
         assert!(head.starts_with("HTTP/1.1 404"), "{bad}: {head}");
     }
+    // The folder's .gitignore is shown, so a person can see what stays out of git.
+    let (head, body) = get(".prism/.gitignore");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("!.gitignore"), "{body}");
 }
 
 #[test]

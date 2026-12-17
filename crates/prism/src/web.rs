@@ -630,7 +630,8 @@ fn project(req: &Request, root: &Path) -> Option<prism_core::workspace::Workspac
 }
 
 /// Whether a project path may be served to the page: any file of the project, but under `.prism`
-/// only a chat's uploads (a draft or a saved one) and the text copies of documents.
+/// only a chat's uploads (a draft or a saved one), the text copies of documents and the folder's
+/// `.gitignore` (so a person can see what stays out of git).
 fn servable(file: &str) -> bool {
     let file = file.trim_start_matches('/');
     if !file.starts_with(".prism/") {
@@ -640,6 +641,7 @@ fn servable(file: &str) -> bool {
     (file.starts_with(".prism/uploads/") && parts == 4)
         || prism_core::attachments::stored(file)
         || file.starts_with(".prism/converted/")
+        || file == ".prism/.gitignore"
 }
 
 /// The project and file of a request from this app's own page (another site's request, made with

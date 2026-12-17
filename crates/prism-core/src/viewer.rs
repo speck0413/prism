@@ -63,8 +63,10 @@ pub fn resolve(root: &Path, text: &str) -> Result<Target> {
 pub fn confined(root: &Path, rel: &str) -> Option<PathBuf> {
     let rel = rel.trim_start_matches('/');
     let parts: Vec<&str> = rel.split('/').collect();
+    // Prism's own files a person may open: uploads, document text and the folder's .gitignore.
     let uploads = rel.starts_with(".prism/uploads/")
         || rel.starts_with(".prism/converted/")
+        || rel == ".prism/.gitignore"
         || crate::attachments::stored(rel);
     let bad = parts.iter().enumerate().any(|(i, p)| {
         p.is_empty()
