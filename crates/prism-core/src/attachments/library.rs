@@ -111,6 +111,8 @@ pub fn of_upload(ws: &Workspace, rel: &str) -> Option<PathBuf> {
         [".prism", "chats", chat, "uploads", _, _] => {
             Some(crate::topics::chats_dir(ws).join(chat).join(FILE))
         }
+        // A chat project keeps one library for every chat of the project.
+        ["files", _] => Some(ws.dir().join("converted").join("files.docs")),
         _ => None,
     }
 }
@@ -126,7 +128,17 @@ pub fn ensure(ws: &Workspace, rel: &str) -> Result<DocumentInfo> {
     if let Some(d) = find(&lib, &name, &sha) {
         return Ok(d);
     }
-    let own = file.with_file_name(FILE);
+    if let Some(dir) = lib.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let own = if super::in_files(rel) {
+        ws.dir().join("converted/files").join(format!(
+            "{}.docs",
+            file.file_name().unwrap_or_default().to_string_lossy()
+        ))
+    } else {
+        file.with_file_name(FILE)
+    };
     if let Some(d) = find(&own, &name, &sha) {
         if !lib.exists() && fs::rename(&own, &lib).is_ok() {
             return Ok(d);
@@ -184,10 +196,33 @@ pub(super) fn markdown(
         .context("missing file name")?
         .to_string_lossy()
         .into_owned();
-    let copy = dir.join(format!("{name}.md"));
-    let count = dir.join(".pages");
+    markdown_at(
+        file,
+        &dir.join(format!("{name}.md")),
+        &dir.join(".pages"),
+        mode,
+        cancel,
+        progress,
+    )
+}
+
+/// [`markdown`] writing the copy to `copy` and the page count to `count`.
+pub(super) fn markdown_at(
+    file: &Path,
+    copy: &Path,
+    count: &Path,
+    mode: Mode,
+    cancel: Option<Arc<AtomicBool>>,
+    progress: Option<docmill::Progress>,
+) -> Result<usize> {
+    let dir = file.parent().context("no folder")?;
+    let name = file
+        .file_name()
+        .context("missing file name")?
+        .to_string_lossy()
+        .into_owned();
     if copy.is_file() {
-        if let Some(n) = fs::read_to_string(&count)
+        if let Some(n) = fs::read_to_string(count)
             .ok()
             .and_then(|s| s.trim().parse().ok())
         {
@@ -196,8 +231,8 @@ pub(super) fn markdown(
     }
     let (bytes, source_name) = source(file)?;
     if source_name != name {
-        crate::statefile::write(&copy, &bytes)?;
-        crate::statefile::write(&count, b"0")?;
+        crate::statefile::write(copy, &bytes)?;
+        crate::statefile::write(count, b"0")?;
         return Ok(0);
     }
     if mode == Mode::Lopdf && super::ext(&name) == "pdf" {
@@ -217,8 +252,8 @@ pub(super) fn markdown(
     let doc = docmill::convert_bytes(&bytes, Path::new(&name), &opts)
         .map_err(|e| anyhow!(reason(&e.into())))?;
     let (md, index) = doc.markdown_with_index();
-    crate::statefile::write(&copy, md.as_bytes())?;
-    crate::statefile::write(&count, index.counts.pages.to_string().as_bytes())?;
+    crate::statefile::write(copy, md.as_bytes())?;
+    crate::statefile::write(count, index.counts.pages.to_string().as_bytes())?;
     Ok(index.counts.pages)
 }
 

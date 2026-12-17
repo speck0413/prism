@@ -285,6 +285,80 @@ pub fn stored(path: &str) -> bool {
     matches!(parts.as_slice(), [".prism","chats",_,"uploads",id,_] if token(id) || number(id))
 }
 
+/// Whether the project is a chat project (`[project] kind = "chat"`): its attachments live in a
+/// visible `files/` folder instead of the chat's hidden uploads.
+pub fn chat_project(ws: &Workspace) -> bool {
+    crate::config::Config::load(ws).is_ok_and(|c| c.project.is_chat())
+}
+
+/// `files/<name>`: where a chat project keeps what people attach.
+pub fn in_files(path: &str) -> bool {
+    path.strip_prefix("files/")
+        .is_some_and(|n| !n.is_empty() && !n.contains('/'))
+}
+
+/// Whether a path is an attachment Prism handles for the agent: a draft, a chat's saved upload,
+/// or (in a chat project) a file of `files/`.
+fn attached(ws: &Workspace, path: &str) -> bool {
+    stored(path) || path.starts_with(".prism/uploads/") || (in_files(path) && chat_project(ws))
+}
+
+/// Where the converted text of `rel` is cached under `.prism` (the original stays where it is).
+fn converted(rel: &str) -> String {
+    let key = rel
+        .strip_prefix(".prism/")
+        .map_or(rel.to_string(), |r| format!("_prism/{r}"));
+    format!(".prism/converted/{key}.md")
+}
+
+/// The Markdown copy of an attachment, as a project path: beside a chat's saved upload, under
+/// `.prism/converted` for a file of a chat project's `files/` (so `files/` stays clean).
+pub fn companion(path: &str) -> String {
+    if in_files(path) {
+        converted(path)
+    } else {
+        format!("{path}.md")
+    }
+}
+
+/// `<root>/<companion>` and the file that holds its page count.
+fn companion_files(ws: &Workspace, path: &str) -> (PathBuf, PathBuf) {
+    let copy = ws.root.join(companion(path));
+    let count = match copy.to_string_lossy().strip_suffix(".md") {
+        Some(base) if in_files(path) => PathBuf::from(format!("{base}.pages")),
+        _ => copy.with_file_name(".pages"),
+    };
+    (copy, count)
+}
+
+/// The text of a project file as Markdown, for the viewer's preview of a document: the copy
+/// beside it or under `.prism/converted` when there is one that is not older than the file,
+/// otherwise docmill converts it now and the result is kept under `.prism/converted`.
+pub fn preview(ws: &Workspace, rel: &str) -> Result<String> {
+    let file = crate::viewer::confined(&ws.root, rel).ok_or_else(|| anyhow::anyhow!("missing"))?;
+    let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let newer = |copy: &Path| match (modified(copy), modified(&file)) {
+        (Some(c), Some(f)) => c >= f,
+        _ => false,
+    };
+    let kept = converted(rel);
+    for candidate in [format!("{rel}.md"), kept.clone()] {
+        if let Some(copy) = crate::viewer::confined(&ws.root, &candidate).filter(|c| newer(c)) {
+            return Ok(fs::read_to_string(copy)?);
+        }
+    }
+    ensure!(library::supported(&ext(rel)), words("attach_type"));
+    let copy = ws.root.join(&kept);
+    let count = PathBuf::from(format!(
+        "{}.pages",
+        kept.strip_suffix(".md").unwrap_or(&kept)
+    ));
+    let count = ws.root.join(count);
+    let _ = crate::init::ensure_ignored(ws, "converted/");
+    library::markdown_at(&file, &copy, &count, Mode::Markdown, None, None)?;
+    Ok(fs::read_to_string(copy)?)
+}
+
 /// Remove a cancelled draft. Never follow links or accept a saved path here.
 pub fn discard(ws: &Workspace, path: &str) -> Result<()> {
     let parts: Vec<_> = path.split('/').collect();
@@ -351,6 +425,9 @@ pub fn claim(ws: &Workspace, chat: &str, path: &str) -> Result<String> {
     };
     ensure!(safe_name(name) == name, "invalid attachment");
     sweep(ws);
+    if draft && chat_project(ws) {
+        return claim_into_files(ws, id, name);
+    }
     let uploads = directory(ws, &[".prism", "chats", chat, "uploads"])?;
     // Older chats kept the draft name. A saved path can only reopen an existing file.
     let id = if draft && !uploads.join(id).exists() {
@@ -367,6 +444,77 @@ pub fn claim(ws: &Workspace, chat: &str, path: &str) -> Result<String> {
         "invalid attachment"
     );
     Ok(format!(".prism/chats/{chat}/uploads/{id}/{name}"))
+}
+
+/// A chat project's draft goes to `files/<name>` (`name (2).ext` when that is taken); its
+/// conversions move under `.prism/converted`. A note left in the draft's folder lets a retry after
+/// a lost acknowledgement find the same file.
+fn claim_into_files(ws: &Workspace, id: &str, name: &str) -> Result<String> {
+    let uploads = directory(ws, &[".prism", "uploads"])?;
+    let from = uploads.join(id);
+    let note = from.join(".claimed");
+    if let Ok(done) = fs::read_to_string(&note) {
+        let done = done.trim().to_string();
+        ensure!(
+            in_files(&done) && ws.root.join(&done).is_file(),
+            "missing attachment"
+        );
+        return Ok(done);
+    }
+    // Never move a folder a conversion is still writing to.
+    library::finish(&from);
+    ensure!(
+        from.canonicalize()? == from && from.join(name).is_file(),
+        "missing attachment"
+    );
+    let files = directory(ws, &["files"])?;
+    let (stem, dot_ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    let mut n = 1;
+    let final_name = loop {
+        let candidate = if n == 1 {
+            name.to_string()
+        } else {
+            format!("{stem} ({n}){dot_ext}")
+        };
+        // Reserve the name first, so two uploads never take the same one.
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(files.join(&candidate))
+        {
+            Ok(_) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if let Err(e) = fs::rename(from.join(name), files.join(&final_name)) {
+        let _ = fs::remove_file(files.join(&final_name));
+        return Err(e.into());
+    }
+    let kept = directory(ws, &[".prism", "converted", "files"])?;
+    let _ = crate::init::ensure_ignored(ws, "converted/");
+    for (from_name, to_name) in [
+        (format!("{name}.md"), format!("{final_name}.md")),
+        (".pages".to_string(), format!("{final_name}.pages")),
+        (library::FILE.to_string(), format!("{final_name}.docs")),
+    ] {
+        let src = from.join(&from_name);
+        if src.is_file() {
+            let _ = fs::rename(&src, kept.join(&to_name));
+        }
+    }
+    let rel = format!("files/{final_name}");
+    // What is left of the draft is only the note.
+    if let Ok(entries) = fs::read_dir(&from) {
+        for e in entries.flatten() {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+    crate::statefile::write(&note, rel.as_bytes())?;
+    Ok(rel)
 }
 
 /// How a backend gets the pictures of a message.
@@ -435,7 +583,7 @@ pub fn image_files(ws: &Workspace, prompt: &str) -> Vec<PathBuf> {
             continue;
         };
         if !matches!(ext(path).as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
-            || (!stored(path) && !path.starts_with(".prism/uploads/"))
+            || !attached(ws, path)
         {
             continue;
         }
@@ -449,7 +597,7 @@ pub fn image_files(ws: &Workspace, prompt: &str) -> Vec<PathBuf> {
 }
 
 fn expand(ws: &Workspace, prompt: &str, pictures: Pictures) -> String {
-    if !prompt.contains(".prism/") {
+    if !prompt.contains(".prism/") && !prompt.contains("files/") {
         return prompt.into();
     }
     let template = message(Some(ws), "attached_file", &[("path", "\x01")]);
@@ -466,7 +614,7 @@ fn expand(ws: &Workspace, prompt: &str, pictures: Pictures) -> String {
             let Some(path) = line.strip_prefix(pre).and_then(|l| l.strip_suffix(post)) else {
                 return line.into();
             };
-            if !stored(path) && !path.starts_with(".prism/uploads/") {
+            if !attached(ws, path) {
                 return line.into();
             }
             last = Some(i);
@@ -505,6 +653,10 @@ fn describe(
     let msg = |key, vars: &[(&str, &str)]| message(Some(ws), key, vars);
     let read = |p: &str| msg("attached_read", &[("file", p)]);
     let kind = ext(path);
+    let markdown = || {
+        let (copy, count) = companion_files(ws, path);
+        library::markdown_at(file, &copy, &count, mode, None, None)
+    };
     let original = |reason: Option<String>| {
         let how = match kind.as_str() {
             "pdf" if claude => msg("attached_pdf_source", &[]),
@@ -527,7 +679,7 @@ fn describe(
         ),
         "doc" | "xls" | "ppt" | "zip" | "heic" => msg("attached_missing", &[]),
         k if !library::supported(k) => read(path),
-        _ if !stored(path) => msg("attached_missing", &[]),
+        _ if !stored(path) && !attached(ws, path) => msg("attached_missing", &[]),
         _ if mode == Mode::Source => original(None),
         _ if mode == Mode::Library => match library::ensure(ws, path) {
             Ok(doc) => {
@@ -550,9 +702,9 @@ fn describe(
             }
             Err(e) => original(Some(e.to_string())),
         },
-        _ => match library::markdown(file, mode, None, None) {
+        _ => match markdown() {
             Ok(pages) => {
-                let how = read(&format!("{path}.md"));
+                let how = read(&companion(path));
                 if pages > 1 {
                     msg(
                         "attached_pdf_text",

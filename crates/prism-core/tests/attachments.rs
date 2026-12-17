@@ -621,3 +621,160 @@ fn a_heic_photo_on_a_mac_is_stored_as_a_jpeg() {
         &[0xff, 0xd8]
     );
 }
+
+// ---- chat projects keep attachments in a visible files/ folder ----
+
+fn chat_project(mode: Option<&str>) -> (tempfile::TempDir, Workspace) {
+    let (t, ws) = workspace();
+    let attach = mode.map_or(String::new(), |m| {
+        format!("[attachments]\nmode = \"{m}\"\n")
+    });
+    std::fs::write(
+        ws.dir().join("prism.toml"),
+        format!("[project]\nkind = \"chat\"\n{attach}"),
+    )
+    .unwrap();
+    (t, ws)
+}
+
+#[test]
+fn a_chat_projects_attachment_lands_in_files_and_a_clash_gets_a_number() {
+    let (_t, ws) = chat_project(None);
+    let one = stage(&ws, "notes.txt", b"one").unwrap();
+    let a = claim(&ws, "chat1", &one).unwrap();
+    assert_eq!(a, "files/notes.txt");
+    assert_eq!(std::fs::read(ws.root.join(&a)).unwrap(), b"one");
+    // A retry after a lost acknowledgement finds the same file, not a second copy.
+    assert_eq!(claim(&ws, "chat1", &one).unwrap(), a);
+    let two = stage(&ws, "notes.txt", b"two").unwrap();
+    assert_eq!(claim(&ws, "chat2", &two).unwrap(), "files/notes (2).txt");
+    let three = stage(&ws, "notes.txt", b"three").unwrap();
+    assert_eq!(claim(&ws, "chat1", &three).unwrap(), "files/notes (3).txt");
+    assert_eq!(
+        std::fs::read(ws.root.join("files/notes.txt")).unwrap(),
+        b"one"
+    );
+    // Any chat of the project reads it by its path.
+    let m = modes::with_attachments(Some(&ws), std::slice::from_ref(&a), "ask");
+    let told = for_backend(&ws, &m, false);
+    assert!(
+        told.contains("files/notes.txt") && told.contains("3 bytes"),
+        "{told}"
+    );
+    // The saved file is a project file (the viewer serves it), the draft is gone.
+    assert!(prism_core::viewer::confined(&ws.root, &a).is_some());
+    assert!(!ws
+        .dir()
+        .join("chats")
+        .join("chat1")
+        .join("uploads")
+        .exists());
+}
+
+#[test]
+fn a_chat_projects_conversions_live_under_prism_not_in_files() {
+    let bytes = pdf(3, (2, "Reset pin RST active low."));
+    let (_t, ws) = chat_project(Some("markdown"));
+    let draft = stage(&ws, "a.pdf", &bytes).unwrap();
+    wait_ready(&ws, &draft);
+    let p = claim(&ws, "chat1", &draft).unwrap();
+    assert_eq!(p, "files/a.pdf");
+    let m = modes::with_attachments(Some(&ws), std::slice::from_ref(&p), "ask");
+    let told = for_backend(&ws, &m, false);
+    let md = attachments::companion(&p);
+    assert_eq!(md, ".prism/converted/files/a.pdf.md");
+    assert!(told.contains(&md) && told.contains("3 pages"), "{told}");
+    assert!(std::fs::read_to_string(ws.root.join(&md))
+        .unwrap()
+        .contains("RST active low"));
+    let names: Vec<_> = std::fs::read_dir(ws.root.join("files"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["a.pdf"]);
+    // The viewer can open the companion (under .prism/converted).
+    assert!(prism_core::viewer::confined(&ws.root, &md).is_some());
+    assert_eq!(
+        attachments::companion(".prism/chats/c/uploads/1/a.pdf"),
+        ".prism/chats/c/uploads/1/a.pdf.md"
+    );
+}
+
+#[test]
+fn a_chat_projects_library_is_shared_by_every_chat() {
+    let (_t, ws) = chat_project(None);
+    let draft = stage(
+        &ws,
+        "a.pdf",
+        &pdf(2, (2, "Quiescent current 35 uA typical.")),
+    )
+    .unwrap();
+    wait_ready(&ws, &draft);
+    let p = claim(&ws, "chat1", &draft).unwrap();
+    assert_eq!(p, "files/a.pdf");
+    let m = modes::with_attachments(Some(&ws), std::slice::from_ref(&p), "ask");
+    let told = for_backend(&ws, &m, false);
+    assert!(
+        told.contains("prism docs search") && told.contains(".prism/"),
+        "{told}"
+    );
+    let lib = ws.dir().join("converted/files.docs");
+    assert!(
+        library::search(&lib, "quiescent current", &all())
+            .unwrap()
+            .contains("a.pdf"),
+        "{told}"
+    );
+    // A second chat sending the same project file adds nothing new.
+    let again = for_backend(&ws, &m, false);
+    assert!(again.contains("prism docs search"), "{again}");
+}
+
+#[test]
+fn an_app_projects_attachment_stays_in_the_chats_uploads() {
+    let (_t, ws) = workspace();
+    let draft = stage(&ws, "notes.txt", b"one").unwrap();
+    let p = claim(&ws, "chat1", &draft).unwrap();
+    assert_eq!(p, ".prism/chats/chat1/uploads/1/notes.txt");
+    assert!(!ws.root.join("files").exists());
+}
+
+#[test]
+fn a_file_the_agent_made_previews_as_text_and_the_conversion_is_cached() {
+    let (_t, ws) = workspace();
+    let deck = archive(&[
+        (
+            "ppt/presentation.xml",
+            "<presentation xmlns:r='rel'><sldId id='5' r:id='x'/></presentation>",
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            "<R><Relationship Id='x' Target='slides/slide1.xml'/></R>",
+        ),
+        (
+            "ppt/slides/slide1.xml",
+            "<sld><sp><p><r><t>Roadmap milestone</t></r></p></sp></sld>",
+        ),
+    ]);
+    std::fs::create_dir_all(ws.root.join("out")).unwrap();
+    std::fs::write(ws.root.join("out/deck.pptx"), &deck).unwrap();
+    let md = attachments::preview(&ws, "out/deck.pptx").unwrap();
+    assert!(md.contains("Roadmap milestone"), "{md}");
+    let cached = ws.root.join(".prism/converted/out/deck.pptx.md");
+    assert!(cached.is_file());
+    // Cached: the file's text is read back even when the source can no longer be converted.
+    std::fs::write(&cached, "cached words").unwrap();
+    assert_eq!(
+        attachments::preview(&ws, "out/deck.pptx").unwrap(),
+        "cached words"
+    );
+    assert!(attachments::preview(&ws, "out/none.pptx").is_err());
+    assert!(attachments::preview(&ws, "../x.pptx").is_err());
+    // A companion that already exists beside the file is used as it is.
+    std::fs::write(ws.root.join("out/deck.pptx.md"), "beside").unwrap();
+    std::fs::remove_file(&cached).unwrap();
+    assert_eq!(
+        attachments::preview(&ws, "out/deck.pptx").unwrap(),
+        "beside"
+    );
+}
