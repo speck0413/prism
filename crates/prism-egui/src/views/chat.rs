@@ -176,6 +176,8 @@ pub struct ChatState {
     topic_card: Option<Box<prism_core::topics::Card>>,
     offer: Option<Vec<(String, String)>>,
     restore_blocks: bool,
+    /// The chat was shown from its saved copy while the holder was still saving the last answer.
+    blocks_behind: bool,
     follow_branch: bool,
     branch_notice: Option<String>,
     running: bool,
@@ -819,6 +821,9 @@ impl App {
                     c.topic_card = card;
                     c.offer = offer;
                     self.update_topics(&chat, choices);
+                    if std::mem::take(&mut self.chat.blocks_behind) {
+                        self.read_blocks();
+                    }
                 }
             }
             Event::Interrupted { text } => {

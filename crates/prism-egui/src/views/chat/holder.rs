@@ -66,6 +66,21 @@ impl App {
                 self.chat.items.clear();
                 self.chat.acts = Default::default();
                 self.chat.running = false;
+                // The last answer the log has, when the log says the turn is over.
+                let finished = history.iter().rev().find_map(|e| match e {
+                    Event::Text { text } => Some(Some(text.trim().to_string())),
+                    Event::User { .. } => Some(None),
+                    _ => None,
+                });
+                let ended = history
+                    .iter()
+                    .rev()
+                    .find_map(|e| match e {
+                        Event::Done(_) | Event::Interrupted { .. } => Some(true),
+                        Event::User { .. } => Some(false),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
                 for event in history {
                     self.on_chat_event(gen, event);
                 }
@@ -76,6 +91,15 @@ impl App {
                 self.chat.busy = busy;
                 if !busy && self.chat.restore_blocks {
                     self.read_blocks();
+                    // A turn's end reaches the log before its answer is saved to the chat. If
+                    // the saved chat is behind, it is read again when the holder says it saved.
+                    self.chat.blocks_behind = ended
+                        && finished.flatten().is_some_and(|answer| {
+                            !answer.is_empty()
+                                && !self.chat.items.iter().any(|i| {
+                                    matches!(i, Item::Assistant { text, .. } if text.contains(&answer))
+                                })
+                        });
                 }
                 if let Some(note) = self.chat.branch_notice.take() {
                     self.chat.notice(note, false);

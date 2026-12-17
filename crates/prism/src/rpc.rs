@@ -1080,6 +1080,9 @@ fn session_attach(c: &Call) -> Res {
     let mut sync = c.flag("sync", false);
     // The holder ended after `over` was read: its last events go out first.
     let mut ended = false;
+    // Whether the last turn event sent says the turn is over. A turn's end is logged before the
+    // state file says Idle, so a viewer syncing in between must not be told it is still busy.
+    let mut turn_over = false;
     let end = loop {
         if beat.elapsed() >= Duration::from_secs(2) {
             beat = Instant::now();
@@ -1122,6 +1125,11 @@ fn session_attach(c: &Call) -> Res {
             if seq <= from {
                 continue;
             }
+            match event.get("type").and_then(Value::as_str) {
+                Some("done" | "interrupted") => turn_over = true,
+                Some("user") => turn_over = false,
+                _ => {}
+            }
             if !c.notify(
                 "session.event",
                 json!({ "id": sid, "seq": seq, "event": event }),
@@ -1137,7 +1145,8 @@ fn session_attach(c: &Call) -> Res {
         if std::mem::take(&mut sync) {
             let busy = paths
                 .read_state()
-                .is_some_and(|s| s.status == detached::Status::Working);
+                .is_some_and(|s| s.status == detached::Status::Working)
+                && !turn_over;
             if !c.notify("session.synced", json!({"id":sid,"busy":busy})) {
                 return Ok(json!({"end":"closed"}));
             }
